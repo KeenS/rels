@@ -1,0 +1,461 @@
+//! Closed key rules. An operator that is not listed has unknown keys.
+//!
+//! `None` is unknown. `Some` is the candidate keys that the rule produces, in
+//! result ordinals. The empty key (`[[]]`) is the key of a one-tuple result.
+//! Join never builds `(KL ∪ KR) − J`.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use crate::value::Heading;
+
+use super::{Bound, BoundKind};
+
+/// Candidate keys of `kind`. `Get` is filled by the caller from the catalog.
+pub(crate) fn infer_keys(kind: &BoundKind) -> Option<Vec<Vec<u16>>> {
+    match kind {
+        BoundKind::Get { .. }
+        | BoundKind::Literal { .. }
+        | BoundKind::Dum
+        | BoundKind::Let { .. }
+        | BoundKind::WithRef { .. }
+        | BoundKind::Times { .. }
+        | BoundKind::Union(_, _)
+        | BoundKind::Ungroup { .. }
+        | BoundKind::Unwrap { .. }
+        | BoundKind::Insert { .. }
+        | BoundKind::Delete { .. }
+        | BoundKind::Update { .. }
+        | BoundKind::Assign { .. }
+        | BoundKind::Writes { .. } => None,
+        BoundKind::Dee => Some(vec![vec![]]),
+        BoundKind::Project { input, keep } => project_keys(input, keep),
+        BoundKind::Restrict { input, .. }
+        | BoundKind::Rename { input }
+        | BoundKind::Extend { input, .. }
+        | BoundKind::Minus(input, _)
+        | BoundKind::Matching { left: input, .. }
+        | BoundKind::NotMatching { left: input, .. } => input.keys.clone(),
+        BoundKind::Join { left, right, on } => join_keys(left, right, on),
+        BoundKind::Intersect(left, right) => intersect_keys(left, right),
+        BoundKind::Summarize { group, .. } => Some(group_key(group.len())),
+        BoundKind::Group { input, cols } => {
+            let grouped = input.heading.len().saturating_sub(cols.len());
+            Some(group_key(grouped))
+        }
+        BoundKind::Wrap { input, cols } => wrap_keys(input, cols),
+    }
+}
+
+/// Sort and deduplicate declared keys. Order inside a key is not significant.
+pub(crate) fn declared(keys: &[Vec<u16>]) -> Vec<Vec<u16>> {
+    canon(keys.iter().cloned())
+}
+
+fn project_keys(input: &Bound, keep: &[u16]) -> Option<Vec<Vec<u16>>> {
+    let keys = input.keys.as_ref()?;
+    let mut out = Vec::new();
+    for key in keys {
+        let mut mapped = Vec::with_capacity(key.len());
+        let mut kept = true;
+        for ord in key {
+            let Some(pos) = keep.iter().position(|item| item == ord) else {
+                kept = false;
+                break;
+            };
+            let Ok(pos) = u16::try_from(pos) else {
+                return None;
+            };
+            mapped.push(pos);
+        }
+        if kept {
+            out.push(mapped);
+        }
+    }
+    if out.is_empty() {
+        None
+    } else {
+        Some(canon(out))
+    }
+}
+
+fn wrap_keys(input: &Bound, cols: &[u16]) -> Option<Vec<Vec<u16>>> {
+    let keys = input.keys.as_ref()?;
+    let packed: BTreeSet<u16> = cols.iter().copied().collect();
+    let survivors: Vec<u16> = input
+        .heading
+        .attrs()
+        .iter()
+        .map(|attr| attr.ordinal)
+        .filter(|ord| !packed.contains(ord))
+        .collect();
+    let mut out = Vec::new();
+    for key in keys {
+        if key.iter().any(|ord| packed.contains(ord)) {
+            continue;
+        }
+        let mut mapped = Vec::with_capacity(key.len());
+        let mut kept = true;
+        for ord in key {
+            let Some(pos) = survivors.iter().position(|item| item == ord) else {
+                kept = false;
+                break;
+            };
+            let Ok(pos) = u16::try_from(pos) else {
+                return None;
+            };
+            mapped.push(pos);
+        }
+        if kept {
+            out.push(mapped);
+        }
+    }
+    if out.is_empty() {
+        None
+    } else {
+        Some(canon(out))
+    }
+}
+
+fn join_keys(left: &Bound, right: &Bound, on: &[(u16, u16)]) -> Option<Vec<Vec<u16>>> {
+    let left_shared: BTreeSet<u16> = on.iter().map(|(ord, _)| *ord).collect();
+    let right_shared: BTreeSet<u16> = on.iter().map(|(_, ord)| *ord).collect();
+    let take_left = right
+        .keys
+        .as_ref()
+        .is_some_and(|keys| contains_key(&right_shared, keys));
+    let take_right = left
+        .keys
+        .as_ref()
+        .is_some_and(|keys| contains_key(&left_shared, keys));
+    if !take_left && !take_right {
+        return None;
+    }
+    let mut out = Vec::new();
+    if take_left {
+        out.extend(left.keys.clone()?);
+    }
+    if take_right {
+        let mapped = map_right_keys(right.keys.as_ref()?, &right.heading, on, left.heading.len())?;
+        out.extend(mapped);
+    }
+    Some(canon(out))
+}
+
+fn intersect_keys(left: &Bound, right: &Bound) -> Option<Vec<Vec<u16>>> {
+    match (&left.keys, &right.keys) {
+        (None, None) => None,
+        (Some(keys), None) => non_empty(keys.clone()),
+        (None, Some(keys)) => non_empty(align_keys(keys, &right.heading, &left.heading)?),
+        (Some(left_keys), Some(right_keys)) => {
+            let mut out = left_keys.clone();
+            out.extend(align_keys(right_keys, &right.heading, &left.heading)?);
+            Some(canon(out))
+        }
+    }
+}
+
+fn non_empty(keys: Vec<Vec<u16>>) -> Option<Vec<Vec<u16>>> {
+    if keys.is_empty() {
+        None
+    } else {
+        Some(canon(keys))
+    }
+}
+
+fn group_key(width: usize) -> Vec<Vec<u16>> {
+    if width == 0 {
+        return vec![vec![]];
+    }
+    let mut key = Vec::with_capacity(width);
+    for ord in 0..width {
+        let Ok(ord) = u16::try_from(ord) else {
+            return Vec::new();
+        };
+        key.push(ord);
+    }
+    vec![key]
+}
+
+fn contains_key(shared: &BTreeSet<u16>, keys: &[Vec<u16>]) -> bool {
+    keys.iter()
+        .any(|key| key.iter().all(|ord| shared.contains(ord)))
+}
+
+fn map_right_keys(
+    keys: &[Vec<u16>],
+    right: &Heading,
+    on: &[(u16, u16)],
+    left_len: usize,
+) -> Option<Vec<Vec<u16>>> {
+    let shared: BTreeMap<u16, u16> = on.iter().map(|(left, right)| (*right, *left)).collect();
+    let mut right_only = BTreeMap::new();
+    let mut next = left_len;
+    for attr in right.attrs() {
+        if shared.contains_key(&attr.ordinal) {
+            continue;
+        }
+        right_only.insert(attr.ordinal, u16::try_from(next).ok()?);
+        next += 1;
+    }
+    let mut out = Vec::with_capacity(keys.len());
+    for key in keys {
+        let mut mapped = Vec::with_capacity(key.len());
+        for ord in key {
+            if let Some(left) = shared.get(ord) {
+                mapped.push(*left);
+            } else {
+                mapped.push(*right_only.get(ord)?);
+            }
+        }
+        out.push(mapped);
+    }
+    Some(out)
+}
+
+fn align_keys(keys: &[Vec<u16>], from: &Heading, to: &Heading) -> Option<Vec<Vec<u16>>> {
+    let mut out = Vec::with_capacity(keys.len());
+    for key in keys {
+        let mut mapped = Vec::with_capacity(key.len());
+        for ord in key {
+            let name = from
+                .attrs()
+                .iter()
+                .find(|attr| attr.ordinal == *ord)
+                .map(|attr| &attr.name)?;
+            mapped.push(to.get(name)?.ordinal);
+        }
+        out.push(mapped);
+    }
+    Some(out)
+}
+
+fn canon(keys: impl IntoIterator<Item = Vec<u16>>) -> Vec<Vec<u16>> {
+    let mut out: Vec<Vec<u16>> = keys
+        .into_iter()
+        .map(|mut key| {
+            key.sort_unstable();
+            key.dedup();
+            key
+        })
+        .collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::bind::bind_query;
+    use super::super::{Bound, CatalogSnapshot, RelId, RelKind, StoredRel};
+    use crate::ast::{AggFunc, AggItem};
+    use crate::builder::{TupleBuilder, dee, dum, lit_int, rel, relation};
+    use crate::value::{Heading, Ident, TypeRef};
+
+    fn id(name: &str) -> Ident {
+        Ident::new(name).expect(name)
+    }
+
+    fn int_ty() -> TypeRef {
+        TypeRef::named(Ident::builtin("Int"))
+    }
+
+    fn ints(names: &[&str]) -> Heading {
+        Heading::try_new(names.iter().map(|name| (id(name), int_ty())).collect()).expect("heading")
+    }
+
+    fn base(snap: &mut CatalogSnapshot, name: &str, heading: Heading, keys: &[&[u16]]) {
+        let offset = u32::try_from(snap.rels.len()).expect("rel id");
+        snap.rels.insert(
+            id(name),
+            StoredRel {
+                id: RelId(15 + offset),
+                heading,
+                kind: RelKind::Base,
+                view: None,
+                keys: keys.iter().map(|key| key.to_vec()).collect(),
+            },
+        );
+    }
+
+    fn bound(snap: &mut CatalogSnapshot, query: crate::builder::RelBuilder) -> Bound {
+        bind_query(&mut *snap, &query.finish().expect("query")).expect("bind")
+    }
+
+    fn names(bound: &Bound) -> Vec<&str> {
+        bound
+            .heading
+            .attrs()
+            .iter()
+            .map(|attr| attr.name.as_str())
+            .collect()
+    }
+
+    fn needs_distinct(keys: &Option<Vec<Vec<u16>>>) -> bool {
+        keys.as_ref().is_none_or(|keys| keys.is_empty())
+    }
+
+    #[test]
+    fn a_key_preserving_project_does_not_need_distinct() {
+        let mut snap = CatalogSnapshot::new();
+        base(&mut snap, "R", ints(&["a", "b", "c"]), &[&[0], &[1, 2]]);
+        let kept = bound(&mut snap, rel("R").project(["c", "a"]));
+        assert_eq!(names(&kept), ["c", "a"]);
+        assert_eq!(kept.keys, Some(vec![vec![1]]));
+        assert!(!needs_distinct(&kept.keys));
+        let both = bound(&mut snap, rel("R").project(["b", "c"]));
+        assert_eq!(both.keys, Some(vec![vec![0, 1]]));
+        assert!(!needs_distinct(&both.keys));
+    }
+
+    #[test]
+    fn a_project_that_drops_every_key_needs_distinct() {
+        let mut snap = CatalogSnapshot::new();
+        base(&mut snap, "R", ints(&["a", "b", "c"]), &[&[0], &[1, 2]]);
+        let dropped = bound(&mut snap, rel("R").project(["b"]));
+        assert_eq!(names(&dropped), ["b"]);
+        assert!(dropped.keys.is_none());
+        assert!(needs_distinct(&dropped.keys));
+        let but = bound(&mut snap, rel("R").all_but(["a"]));
+        assert_eq!(names(&but), ["b", "c"]);
+        assert_eq!(but.keys, Some(vec![vec![0, 1]]));
+    }
+
+    #[test]
+    fn join_does_not_invent_a_key_from_the_union_minus_the_join() {
+        let mut snap = CatalogSnapshot::new();
+        base(&mut snap, "S", ints(&["sno", "city"]), &[&[0]]);
+        base(&mut snap, "SP", ints(&["sno", "pno", "qty"]), &[&[0, 1]]);
+        let joined = bound(&mut snap, rel("S").join(rel("SP")));
+        assert_eq!(names(&joined), ["sno", "city", "pno", "qty"]);
+        // Shared `sno` contains S's key, so SP's key survives as {sno, pno}.
+        // `{pno}` is `(KL ∪ KR) − J` and is not a key.
+        assert_eq!(joined.keys, Some(vec![vec![0, 2]]));
+
+        let mut snap = CatalogSnapshot::new();
+        base(&mut snap, "S", ints(&["sno", "city"]), &[&[1]]);
+        base(&mut snap, "SP", ints(&["sno", "pno", "qty"]), &[&[1]]);
+        let missed = bound(&mut snap, rel("S").join(rel("SP")));
+        assert!(missed.keys.is_none());
+    }
+
+    #[test]
+    fn projection_list_order_is_the_ordinal_order() {
+        let mut snap = CatalogSnapshot::new();
+        base(&mut snap, "SP", ints(&["sno", "pno", "qty"]), &[&[0, 1]]);
+        let projected = bound(&mut snap, rel("SP").project(["sno", "qty", "pno"]));
+        assert_eq!(names(&projected), ["sno", "qty", "pno"]);
+        assert_eq!(
+            projected
+                .heading
+                .attrs()
+                .iter()
+                .map(|attr| attr.ordinal)
+                .collect::<Vec<_>>(),
+            vec![0, 1, 2]
+        );
+        let literal = bound(
+            &mut snap,
+            relation(vec![
+                TupleBuilder::new()
+                    .field("qty", lit_int(1))
+                    .field("sno", lit_int(2)),
+            ]),
+        );
+        assert_eq!(names(&literal), ["qty", "sno"]);
+        assert!(literal.keys.is_none());
+    }
+
+    #[test]
+    fn the_closed_rules_cover_the_remaining_operators() {
+        let mut snap = CatalogSnapshot::new();
+        base(&mut snap, "S", ints(&["sno", "city"]), &[&[0]]);
+        base(&mut snap, "T", ints(&["sno", "status"]), &[&[0], &[1]]);
+        base(&mut snap, "U", ints(&["city", "sno"]), &[&[1]]);
+        base(&mut snap, "P", ints(&["pno"]), &[&[0]]);
+
+        let restricted = bound(
+            &mut snap,
+            rel("S").restrict(crate::ast::BoolExpr::Lit(true)),
+        );
+        assert_eq!(restricted.keys, Some(vec![vec![0]]));
+
+        let renamed = bound(&mut snap, rel("S").rename("sno", "supplier"));
+        assert_eq!(names(&renamed), ["supplier", "city"]);
+        assert_eq!(renamed.keys, Some(vec![vec![0]]));
+
+        let extended = bound(&mut snap, rel("S").extend("n", lit_int(1)));
+        assert_eq!(names(&extended), ["sno", "city", "n"]);
+        assert_eq!(extended.keys, Some(vec![vec![0]]));
+
+        let difference = bound(&mut snap, rel("S").minus(rel("S")));
+        assert_eq!(difference.keys, Some(vec![vec![0]]));
+        let unioned = bound(&mut snap, rel("S").union(rel("S")));
+        assert!(unioned.keys.is_none());
+
+        let matched = bound(&mut snap, rel("S").matching(rel("T")));
+        assert_eq!(matched.keys, Some(vec![vec![0]]));
+        let excluded = bound(&mut snap, rel("T").not_matching(rel("S")));
+        assert_eq!(excluded.keys, Some(vec![vec![0], vec![1]]));
+
+        let both = bound(&mut snap, rel("S").join(rel("T")));
+        assert_eq!(names(&both), ["sno", "city", "status"]);
+        assert_eq!(both.keys, Some(vec![vec![0], vec![2]]));
+
+        let common = bound(&mut snap, rel("S").intersect(rel("U")));
+        assert_eq!(names(&common), ["sno", "city"]);
+        assert_eq!(common.keys, Some(vec![vec![0]]));
+
+        let product = bound(&mut snap, rel("S").times(rel("P")));
+        assert_eq!(names(&product), ["sno", "city", "pno"]);
+        assert!(product.keys.is_none());
+        let with_dee = bound(&mut snap, rel("S").join(dee()));
+        assert_eq!(names(&with_dee), ["sno", "city"]);
+        assert_eq!(with_dee.keys, Some(vec![vec![0]]));
+
+        let counted = AggItem {
+            name: id("n"),
+            func: AggFunc::Count,
+            arg: None,
+        };
+        let summary = bound(
+            &mut snap,
+            rel("S").summarize(&["city"], vec![counted.clone()]),
+        );
+        assert_eq!(names(&summary), ["city", "n"]);
+        assert_eq!(summary.keys, Some(vec![vec![0]]));
+        let grand = bound(&mut snap, rel("S").summarize(&[], vec![counted]));
+        assert_eq!(grand.keys, Some(vec![vec![]]));
+
+        let grouped = bound(&mut snap, rel("S").group(&["city"], "g"));
+        assert_eq!(names(&grouped), ["sno", "g"]);
+        assert_eq!(grouped.keys, Some(vec![vec![0]]));
+        let whole = bound(&mut snap, rel("S").group(&["sno", "city"], "g"));
+        assert_eq!(names(&whole), ["g"]);
+        assert_eq!(whole.keys, Some(vec![vec![]]));
+
+        let wrapped = bound(&mut snap, rel("S").wrap(&["city"], "w"));
+        assert_eq!(names(&wrapped), ["sno", "w"]);
+        assert_eq!(wrapped.keys, Some(vec![vec![0]]));
+        let lost = bound(&mut snap, rel("S").wrap(&["sno"], "w"));
+        assert!(lost.keys.is_none());
+
+        let dee = bound(&mut snap, dee());
+        assert_eq!(dee.keys, Some(vec![vec![]]));
+        let dum = bound(&mut snap, dum());
+        assert!(dum.keys.is_none());
+        let with = bound(&mut snap, rel("S").with("t", rel("t")));
+        assert!(with.keys.is_none());
+
+        let mut nested = CatalogSnapshot::new();
+        let parts = TypeRef::Relation(ints(&["pno", "qty"]));
+        base(
+            &mut nested,
+            "G",
+            Heading::try_new(vec![(id("sno"), int_ty()), (id("parts"), parts)]).expect("heading"),
+            &[&[0]],
+        );
+        let flat = bound(&mut nested, rel("G").ungroup("parts"));
+        assert_eq!(names(&flat), ["sno", "pno", "qty"]);
+        assert!(flat.keys.is_none());
+    }
+}

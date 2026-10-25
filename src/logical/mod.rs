@@ -1,13 +1,14 @@
-//! Bound algebra. Bind names to ordinals. Lowering and rewrite come later.
+//! Bound algebra. Bind names to ordinals and infer the keys those ordinals preserve.
 //!
 //! [`Bound`] keeps sugar writes (`Insert`, `Delete`, `Update`, `Assign`, `Writes`).
-//! [`Op`] is the form after lowering. Query arms match. Keys stay `None` until
-//! key inference. `WITH` is [`BoundKind::Let`]: the design operator list has no
-//! `Let`, and a value must still be evaluated when the body never names it.
+//! [`Op`] is the form after lowering. Query arms match. `WITH` is [`BoundKind::Let`]:
+//! the design operator list has no `Let`, and a value must still be evaluated when
+//! the body never names it. `Let` is not in the key table, so its keys are unknown.
 
 #![cfg_attr(not(test), allow(dead_code))]
 
 mod bind;
+mod keys;
 mod types;
 
 pub(crate) use bind::{bind_constraint, bind_query};
@@ -129,7 +130,7 @@ pub(crate) struct BoundAgg {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Bound {
     pub(crate) heading: Heading,
-    /// `None` means the keys are not known yet.
+    /// `None` means the keys are unknown.
     pub(crate) keys: Option<Vec<Vec<u16>>>,
     pub(crate) kind: BoundKind,
 }
@@ -356,6 +357,8 @@ pub(crate) struct StoredRel {
     pub(crate) heading: Heading,
     pub(crate) kind: RelKind,
     pub(crate) view: Option<crate::ast::RelExpr>,
+    /// Declared candidate keys, as heading ordinals. Empty means none were declared.
+    pub(crate) keys: Vec<Vec<u16>>,
 }
 
 /// What a catalog name denotes. `WITH` bindings are not stored here.

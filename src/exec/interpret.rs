@@ -140,6 +140,7 @@ fn catalog(env: &Env) -> Result<(BTreeMap<Ident, StoredRel>, HashMap<RelId, Rela
                 heading: relation.heading().clone(),
                 kind: RelKind::Base,
                 view: None,
+                keys: Vec::new(),
             },
         );
         by_id.insert(id, relation);

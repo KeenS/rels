@@ -311,7 +311,9 @@ impl<'a> Ctx<'a> {
             .ok_or_else(|| type_err(format!("unknown relation `{name}`")))?;
         match stored.kind {
             RelKind::Base | RelKind::System => {
-                Ok(finished(stored.heading, BoundKind::Get { rel: stored.id }))
+                let mut bound = finished(stored.heading, BoundKind::Get { rel: stored.id });
+                bound.keys = Some(super::keys::declared(&stored.keys));
+                Ok(bound)
             }
             RelKind::View => {
                 let Some(body) = stored.view else {
@@ -1401,9 +1403,10 @@ enum SetKind {
 }
 
 fn finished(heading: Heading, kind: BoundKind) -> Bound {
+    let keys = super::keys::infer_keys(&kind);
     Bound {
         heading,
-        keys: None,
+        keys,
         kind,
     }
 }
@@ -1877,6 +1880,7 @@ mod tests {
                 heading,
                 kind: RelKind::Base,
                 view: None,
+                keys: Vec::new(),
             },
         );
     }
@@ -1991,8 +1995,9 @@ mod tests {
         ));
         // `$1` is index 0. The caller supplies the type; the binder does not invent one.
         snap.params = vec![int_ty()];
+        snap.rels.get_mut(&id("R")).expect("r").keys = vec![vec![0]];
         let bound = bind_query(&mut snap, &positional).expect("bind");
-        assert!(bound.keys.is_none());
+        assert_eq!(bound.keys, Some(vec![vec![0]]));
         match &bound.kind {
             BoundKind::Restrict { pred, .. } => {
                 assert!(matches!(
@@ -2048,7 +2053,7 @@ mod tests {
         )
         .expect("some");
         let bound = extend_scalar(&mut snap, some).expect("bind");
-        assert!(bound.keys.is_none());
+        assert_eq!(bound.keys, Some(vec![vec![]]));
         let BoundScalar::Construct {
             type_id,
             variant_ord,
@@ -2168,7 +2173,7 @@ mod tests {
             wild_arm(0),
         ]);
         let bound = extend_scalar(&mut snap, covered).expect("guarded then total");
-        assert!(bound.keys.is_none());
+        assert_eq!(bound.keys, Some(vec![vec![]]));
 
         let omitted = case_expr(
             construct(type_app("Option", &[int_ty()]).expect("app"), "None", &[]).expect("none"),
@@ -2319,7 +2324,7 @@ mod tests {
             .finish()
             .expect("query");
         let bound = bind_query(&mut snap, &inner).expect("inner name");
-        assert!(bound.keys.is_none());
+        assert_eq!(bound.keys, Some(Vec::new()));
     }
 
     #[test]
@@ -2422,6 +2427,7 @@ mod tests {
                 heading: ints(&["a"]),
                 kind: RelKind::System,
                 view: None,
+                keys: Vec::new(),
             },
         );
         let system = bind_query(&mut snap, &RelExpr::Var(id("sys.Relations"))).expect("system");
@@ -2433,6 +2439,7 @@ mod tests {
                 heading: ints(&["a"]),
                 kind: RelKind::Base,
                 view: None,
+                keys: Vec::new(),
             },
         );
         assert!(matches!(
@@ -2457,6 +2464,7 @@ mod tests {
                     input: Box::new(RelExpr::Var(id("R"))),
                     cols: ProjectList::Only(vec![id("a")]),
                 }),
+                keys: Vec::new(),
             },
         );
         let view = bind_query(&mut snap, &RelExpr::Var(id("V"))).expect("view");
@@ -2481,6 +2489,7 @@ mod tests {
                 heading: ints(&["a"]),
                 kind: RelKind::View,
                 view: Some(RelExpr::Var(id("Loop"))),
+                keys: Vec::new(),
             },
         );
         assert!(matches!(
