@@ -8,6 +8,7 @@
 #![cfg_attr(not(test), allow(dead_code))]
 
 mod bind;
+mod codec;
 mod keys;
 mod types;
 
