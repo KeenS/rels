@@ -20,7 +20,7 @@ use crate::error::{Error, ErrorKind, LimitKind, Result};
 use crate::exec::{self, QueryCursor};
 use crate::limits::{
     ALLOWED_PAGE_SIZES, DEFAULT_BUFFER_POOL, DEFAULT_CHECKPOINT_FRAMES, DEFAULT_FUEL,
-    DEFAULT_PAGE_SIZE, MAX_MEMORY_CAP,
+    DEFAULT_PAGE_SIZE, DEFAULT_SORT_MEMORY, MAX_MEMORY_CAP,
 };
 use crate::storage::pager::{Pager, PagerOptions};
 use crate::storage::vfs::{FileStorage, Storage};
@@ -49,6 +49,9 @@ pub struct OpenOptions {
     pub buffer_pages: usize,
     /// Tuples produced or read by one statement. `open` rejects a value outside `1..=2^40`.
     pub fuel: u64,
+    /// Encoded-tuple bytes a sort keeps before spilling a run.
+    /// `open` rejects zero and a value above 1 GiB.
+    pub sort_memory: usize,
     /// WAL frames, including the commit frame, before an automatic checkpoint.
     pub checkpoint_frames: u32,
     /// Follow a symlink in the final path component.
@@ -67,6 +70,7 @@ impl Default for OpenOptions {
             busy_timeout: Duration::ZERO,
             buffer_pages: DEFAULT_BUFFER_POOL / DEFAULT_PAGE_SIZE as usize,
             fuel: DEFAULT_FUEL,
+            sort_memory: DEFAULT_SORT_MEMORY,
             checkpoint_frames: DEFAULT_CHECKPOINT_FRAMES,
             allow_symlink: false,
             allow_insecure_permissions: false,
@@ -89,6 +93,9 @@ pub struct Database {
     fuel: u64,
     /// Polled between tuples. A later pass exposes this as `CancelToken`.
     cancel: Arc<AtomicBool>,
+    /// Database file. Sort runs are `{file}-tmp-{pid}-{seq}` beside it.
+    path: PathBuf,
+    sort_memory: usize,
     _not_sync: PhantomData<Cell<()>>,
 }
 
@@ -151,6 +158,8 @@ impl Database {
             poisoned: false,
             fuel: opts.fuel,
             cancel: Arc::new(AtomicBool::new(false)),
+            path,
+            sort_memory: opts.sort_memory,
             _not_sync: PhantomData,
         })
     }
@@ -283,14 +292,30 @@ impl<'db> Txn<'db> {
     }
 
     fn open_query(&mut self, expr: &RelExpr, params: &[Value]) -> Result<Cursor<'_>> {
-        let inner = exec::open_query(
-            &mut self.db.pager,
-            expr,
-            params,
-            self.db.fuel,
-            Arc::clone(&self.db.cancel),
-        )?;
+        let limits = self.limits();
+        let inner = exec::open_query(&mut self.db.pager, expr, params, limits)?;
         Ok(Cursor { inner })
+    }
+
+    /// Stream `src` ordered by these heading ordinals.
+    ///
+    /// The planner does not emit `Sort` yet. This wraps the planned tree so the
+    /// executor can be tested before merge join asks for an order.
+    #[cfg(test)]
+    pub(crate) fn query_sorted(&mut self, src: &str, keys: &[u16]) -> Result<Cursor<'_>> {
+        let expr = crate::parse::parse_expr(src)?;
+        let limits = self.limits();
+        let inner = exec::open_query_sorted(&mut self.db.pager, &expr, &[], limits, keys)?;
+        Ok(Cursor { inner })
+    }
+
+    fn limits(&self) -> exec::QueryLimits {
+        exec::QueryLimits {
+            fuel: self.db.fuel,
+            cancel: Arc::clone(&self.db.cancel),
+            sort_memory: self.db.sort_memory,
+            db_path: self.db.path.clone(),
+        }
     }
 }
 
@@ -507,6 +532,9 @@ fn checked(opts: &OpenOptions) -> Result<()> {
     }
     if opts.checkpoint_frames == 0 || opts.checkpoint_frames > 1_000_000 {
         return Err(memory("checkpoint frame cap is out of range"));
+    }
+    if opts.sort_memory == 0 || opts.sort_memory > MAX_MEMORY_CAP {
+        return Err(memory("sort memory cap is out of range"));
     }
     if opts.fuel == 0 || opts.fuel > (1_u64 << 40) {
         return Err(Error::new(
@@ -1009,6 +1037,24 @@ mod tests {
             },
         ));
         assert!(matches!(err.kind, ErrorKind::Limits(LimitKind::Fuel)));
+        let err = must_err(Database::open(
+            &path,
+            OpenOptions {
+                create: true,
+                sort_memory: 0,
+                ..OpenOptions::default()
+            },
+        ));
+        assert!(matches!(err.kind, ErrorKind::Limits(LimitKind::Memory)));
+        let err = must_err(Database::open(
+            &path,
+            OpenOptions {
+                create: true,
+                sort_memory: MAX_MEMORY_CAP + 1,
+                ..OpenOptions::default()
+            },
+        ));
+        assert!(matches!(err.kind, ErrorKind::Limits(LimitKind::Memory)));
         assert!(!path.exists());
         let err = must_err(Database::open(&path, OpenOptions::default()));
         assert!(matches!(
@@ -1642,6 +1688,7 @@ mod tests {
         while cur.next().expect("next").is_some() {
             streamed += 1;
         }
+        drop(cur);
         assert_eq!(streamed, 2);
         let view = txn.query("v").expect("view").collect().expect("view");
         let projected = txn
@@ -1762,6 +1809,7 @@ mod tests {
         assert!(cur.next().expect("row").is_some());
         flag.store(true, Ordering::Relaxed);
         assert_eq!(must_err(cur.next()).kind, ErrorKind::Aborted);
+        drop(cur);
         txn.rollback().expect("end");
     }
 
@@ -1788,6 +1836,158 @@ mod tests {
                 kind: ConstraintKind::Type,
             }
         );
+        txn.rollback().expect("end");
+    }
+
+    fn temp_runs(dir: &Path) -> Vec<PathBuf> {
+        let mut found = Vec::new();
+        for entry in std::fs::read_dir(dir).expect("dir") {
+            let entry = entry.expect("entry");
+            if entry
+                .file_name()
+                .as_encoded_bytes()
+                .windows(5)
+                .any(|window| window == b"-tmp-")
+            {
+                found.push(entry.path());
+            }
+        }
+        found
+    }
+
+    fn int_row(id: i64) -> Tuple {
+        Tuple::new(vec![Value::Int(id)])
+    }
+
+    #[test]
+    fn sort_spills_runs_and_merges_in_value_order() {
+        let tmp = TempDir::new();
+        let path = tmp.0.join("foo.rels");
+        let encoded = crate::storage::codec::encode_tuple(&int_row(1)).expect("encode");
+        let mut db = Database::open(
+            &path,
+            OpenOptions {
+                create: true,
+                sort_memory: encoded.len() * 2,
+                ..OpenOptions::default()
+            },
+        )
+        .expect("create");
+        exec(&mut db, "RELATION S { id Int } { KEY { id } };");
+        let mut txn = db.begin().expect("begin");
+        for id in [4, -1, 3, 0] {
+            txn.insert("S", &int_row(id)).expect("insert");
+        }
+        let mut cur = txn.query_sorted("S", &[0]).expect("sort");
+        let first = cur.next().expect("first").expect("row");
+        assert_eq!(first, int_row(-1));
+        let runs = temp_runs(&tmp.0);
+        assert_eq!(runs.len(), 2);
+        for run in &runs {
+            assert_eq!(mode_bits(run), 0o600);
+        }
+        let mut got = vec![first];
+        while let Some(tuple) = cur.next().expect("next") {
+            got.push(tuple);
+        }
+        assert_eq!(got, vec![int_row(-1), int_row(0), int_row(3), int_row(4)]);
+        drop(cur);
+        assert!(temp_runs(&tmp.0).is_empty());
+        txn.rollback().expect("end");
+    }
+
+    #[test]
+    fn dropping_a_sort_mid_scan_unlinks_its_runs() {
+        let tmp = TempDir::new();
+        let mut db = Database::open(
+            tmp.0.join("foo.rels"),
+            OpenOptions {
+                create: true,
+                sort_memory: 1,
+                ..OpenOptions::default()
+            },
+        )
+        .expect("create");
+        exec(&mut db, "RELATION S { id Int } { KEY { id } };");
+        let mut txn = db.begin().expect("begin");
+        for id in [2, 1] {
+            txn.insert("S", &int_row(id)).expect("insert");
+        }
+        let mut cur = txn.query_sorted("S", &[0]).expect("sort");
+        assert_eq!(cur.next().expect("row"), Some(int_row(1)));
+        assert!(!temp_runs(&tmp.0).is_empty());
+        drop(cur);
+        assert!(temp_runs(&tmp.0).is_empty());
+        txn.rollback().expect("end");
+    }
+
+    #[test]
+    fn sort_fuel_abort_unlinks_a_flushed_run() {
+        let tmp = TempDir::new();
+        let mut db = Database::open(
+            tmp.0.join("foo.rels"),
+            OpenOptions {
+                create: true,
+                fuel: 2,
+                sort_memory: 1,
+                ..OpenOptions::default()
+            },
+        )
+        .expect("create");
+        exec(&mut db, "RELATION S { id Int } { KEY { id } };");
+        let mut txn = db.begin().expect("begin");
+        for id in 1..=3 {
+            txn.insert("S", &int_row(id)).expect("insert");
+        }
+        let mut cur = txn.query_sorted("S", &[0]).expect("sort");
+        assert!(matches!(
+            must_err(cur.next()).kind,
+            ErrorKind::Limits(LimitKind::Fuel)
+        ));
+        assert!(!temp_runs(&tmp.0).is_empty());
+        drop(cur);
+        assert!(temp_runs(&tmp.0).is_empty());
+        txn.rollback().expect("end");
+    }
+
+    #[test]
+    fn sort_orders_a_composite_key_by_value_ord() {
+        let (tmp, mut db) = fresh();
+        exec(&mut db, "RELATION S { id Int, city Text } { KEY { id } };");
+        let mut txn = db.begin().expect("begin");
+        for (id, city) in [(2, "a"), (0, "b"), (1, "a")] {
+            txn.insert(
+                "S",
+                &Tuple::new(vec![Value::Int(id), Value::Text(city.to_owned())]),
+            )
+            .expect("insert");
+        }
+        let mut cur = txn.query_sorted("S", &[1, 0]).expect("sort");
+        let mut got = Vec::new();
+        while let Some(tuple) = cur.next().expect("next") {
+            got.push(tuple);
+        }
+        assert!(temp_runs(&tmp.0).is_empty());
+        assert_eq!(
+            got,
+            vec![
+                Tuple::new(vec![Value::Int(1), Value::Text("a".to_owned())]),
+                Tuple::new(vec![Value::Int(2), Value::Text("a".to_owned())]),
+                Tuple::new(vec![Value::Int(0), Value::Text("b".to_owned())]),
+            ]
+        );
+        drop(cur);
+        txn.rollback().expect("end");
+    }
+
+    #[test]
+    fn sort_rejects_an_ordinal_past_the_heading() {
+        let (_tmp, mut db) = fresh();
+        exec(&mut db, "RELATION S { id Int } { KEY { id } };");
+        let mut txn = db.begin().expect("begin");
+        txn.insert("S", &int_row(1)).expect("insert");
+        let err = must_err(txn.query_sorted("S", &[1]).expect("open").next());
+        assert_eq!(err.kind, ErrorKind::Internal("ordinal"));
         txn.rollback().expect("end");
     }
 }

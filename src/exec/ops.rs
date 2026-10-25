@@ -1,28 +1,36 @@
 //! Streaming physical operators.
 //!
-//! `IndexScan`, `IndexLookup`, `Filter`, `Project`, `HashDistinct`, `Literal`,
-//! and `Empty` produce tuples. Every other operator returns
+//! `IndexScan`, `IndexLookup`, `Filter`, `Project`, `HashDistinct`, `Sort`,
+//! `Literal`, and `Empty` produce tuples. Every other operator returns
 //! [`ErrorKind::Unsupported`]. A stored tuple or a literal row spends one unit
-//! of fuel. `IS` is evaluated by [`Filter`]; it is not an index bound.
+//! of fuel. Sort does not spend it again. It keeps encoded tuples up to
+//! `sort_memory`, then writes `{db}-tmp-{pid}-{seq}` runs and merges them.
+//! Dropping the cursor unlinks those runs. `IS` is evaluated by [`Filter`];
+//! it is not an index bound.
 //!
 //! [`ErrorKind::Unsupported`]: crate::error::ErrorKind::Unsupported
 //! [`Filter`]: crate::physical::PhysKind::Filter
 
-use std::collections::{HashMap, HashSet};
+use std::cmp::Ordering;
+use std::collections::{BinaryHeap, HashMap, HashSet};
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 
 use crate::ast::RelExpr;
 use crate::catalog::{catalog_rows, layout_of, load_snapshot, spell_type};
 use crate::error::{Error, ErrorKind, LimitKind, Result};
+use crate::limits::MAX_TUPLE_BYTES;
 use crate::logical::{
     BoundBool, BoundScalar, CatalogSnapshot, RelId, RelKind, TypeEnv, bind_query, lower, rewrite,
 };
-use crate::physical::{self, IndexStat, PhysCatalog, PhysKind, PhysOp, RelStat};
+use crate::physical::{self, IndexStat, Order, PhysCatalog, PhysKind, PhysOp, RelStat};
 use crate::storage::btree::{self, tuple_count};
-use crate::storage::codec::{Layout, decode_tuple, encode_tuple_key};
+use crate::storage::codec::{Layout, decode_tuple, encode_tuple, encode_tuple_key};
 use crate::storage::pager::Pager;
-use crate::storage::vfs::Storage;
+use crate::storage::vfs::{self, Storage};
 use crate::value::{Heading, Ident, RelationValue, Tuple, TypeRef, Value};
 
 use super::expr::{eval_bool, eval_scalar};
@@ -41,6 +49,10 @@ struct Ctx {
     params: Vec<Value>,
     types: TypeEnv,
     rels: HashMap<RelId, ExecRel>,
+    sort_memory: usize,
+    db_path: PathBuf,
+    /// Run files this cursor must unlink, including after an error.
+    runs: Vec<PathBuf>,
 }
 
 #[derive(Clone)]
@@ -99,13 +111,55 @@ enum Node {
         rows: Vec<Vec<BoundScalar>>,
         pos: usize,
     },
+    Sort {
+        input: Box<Node>,
+        keys: Vec<u16>,
+        heading: Heading,
+        state: Box<SortState>,
+    },
     Empty,
+}
+
+enum SortState {
+    Pending,
+    Memory { rows: Vec<Tuple>, pos: usize },
+    Merge(Box<Merge>),
+}
+
+struct Merge {
+    columns: Vec<Layout>,
+    runs: Vec<Run>,
+    heap: BinaryHeap<HeapItem>,
+}
+
+struct Run {
+    file: File,
+}
+
+struct Buffered {
+    tuple: Tuple,
+    bytes: Vec<u8>,
+}
+
+/// Smallest tuple first. `run` breaks ties so the heap order is total.
+struct HeapItem {
+    tuple: Tuple,
+    keys: Vec<u16>,
+    run: usize,
 }
 
 enum Once {
     Pending,
     Ready(Option<Tuple>),
     Done,
+}
+
+impl<'a, S: Storage> Drop for QueryCursor<'a, S> {
+    fn drop(&mut self) {
+        for path in &self.ctx.runs {
+            let _ = std::fs::remove_file(path);
+        }
+    }
 }
 
 impl<'a, S: Storage> QueryCursor<'a, S> {
@@ -118,12 +172,21 @@ impl<'a, S: Storage> QueryCursor<'a, S> {
     }
 
     pub(crate) fn collect(mut self) -> Result<RelationValue> {
+        let heading = self.heading.clone();
         let mut rows = Vec::new();
         while let Some(tuple) = self.next()? {
             rows.push(tuple);
         }
-        RelationValue::try_new(self.heading, rows)
+        RelationValue::try_new(heading, rows)
     }
+}
+
+/// Fuel, cancel, and the sort spill budget for one cursor.
+pub(crate) struct QueryLimits {
+    pub(crate) fuel: u64,
+    pub(crate) cancel: Arc<AtomicBool>,
+    pub(crate) sort_memory: usize,
+    pub(crate) db_path: PathBuf,
 }
 
 /// Bind, rewrite, and plan `expr`. The cursor borrows `pager`.
@@ -131,13 +194,45 @@ pub(crate) fn open_query<'a, S: Storage>(
     pager: &'a mut Pager<S>,
     expr: &RelExpr,
     params: &[Value],
-    fuel: u64,
-    cancel: Arc<AtomicBool>,
+    limits: QueryLimits,
+) -> Result<QueryCursor<'a, S>> {
+    open_query_in(pager, expr, params, limits, None)
+}
+
+/// [`open_query`] with a `Sort` wrapped around the planned tree.
+#[cfg(test)]
+pub(crate) fn open_query_sorted<'a, S: Storage>(
+    pager: &'a mut Pager<S>,
+    expr: &RelExpr,
+    params: &[Value],
+    limits: QueryLimits,
+    keys: &[u16],
+) -> Result<QueryCursor<'a, S>> {
+    open_query_in(pager, expr, params, limits, Some(keys))
+}
+
+fn open_query_in<'a, S: Storage>(
+    pager: &'a mut Pager<S>,
+    expr: &RelExpr,
+    params: &[Value],
+    limits: QueryLimits,
+    sort_keys: Option<&[u16]>,
 ) -> Result<QueryCursor<'a, S>> {
     let mut snap = load_snapshot(pager)?;
     snap.params = param_types(&snap.types, params)?;
     let bound = bind_query(&mut snap, expr)?;
-    let planned = physical::plan(&rewrite(&lower(&bound)?)?, &phys_catalog(pager, &snap)?)?;
+    let mut planned = physical::plan(&rewrite(&lower(&bound)?)?, &phys_catalog(pager, &snap)?)?;
+    if let Some(keys) = sort_keys {
+        planned = PhysOp {
+            heading: planned.heading.clone(),
+            order: Order::Keys(keys.to_vec()),
+            est_rows: planned.est_rows,
+            kind: PhysKind::Sort {
+                input: Box::new(planned),
+                keys: keys.to_vec(),
+            },
+        };
+    }
     check_supported(&planned)?;
     let heading = planned.heading.clone();
     let rels = exec_rels(pager, &snap)?;
@@ -146,11 +241,14 @@ pub(crate) fn open_query<'a, S: Storage>(
         pager,
         heading,
         ctx: Ctx {
-            fuel,
-            cancel,
+            fuel: limits.fuel,
+            cancel: limits.cancel,
             params: params.to_vec(),
             types: snap.types,
             rels,
+            sort_memory: limits.sort_memory,
+            db_path: limits.db_path,
+            runs: Vec::new(),
         },
         root,
     })
@@ -304,7 +402,8 @@ fn check_supported(op: &PhysOp) -> Result<()> {
     match &op.kind {
         PhysKind::Filter { input, .. }
         | PhysKind::Project { input, .. }
-        | PhysKind::HashDistinct { input } => check_supported(input),
+        | PhysKind::HashDistinct { input }
+        | PhysKind::Sort { input, .. } => check_supported(input),
         _ => Ok(()),
     }
 }
@@ -316,6 +415,7 @@ fn supported(kind: &PhysKind) -> Result<()> {
         | PhysKind::Filter { .. }
         | PhysKind::Project { .. }
         | PhysKind::HashDistinct { .. }
+        | PhysKind::Sort { .. }
         | PhysKind::Literal { .. }
         | PhysKind::Empty => return Ok(()),
         PhysKind::Extend { .. } => "extend",
@@ -331,7 +431,6 @@ fn supported(kind: &PhysKind) -> Result<()> {
         | PhysKind::HashMinus { .. }
         | PhysKind::HashIntersect { .. } => "set",
         PhysKind::HashAggregate { .. } | PhysKind::StreamAggregate { .. } => "aggregate",
-        PhysKind::Sort { .. } => "sort",
         PhysKind::Materialize { .. } | PhysKind::WithRead { .. } => "with",
         PhysKind::Group { .. }
         | PhysKind::Ungroup { .. }
@@ -402,6 +501,12 @@ fn build(op: &PhysOp) -> Result<Node> {
             rows: rows.clone(),
             pos: 0,
         },
+        PhysKind::Sort { input, keys } => Node::Sort {
+            heading: input.heading.clone(),
+            keys: keys.clone(),
+            input: Box::new(build(input)?),
+            state: Box::new(SortState::Pending),
+        },
         PhysKind::Empty => Node::Empty,
         _ => return Err(internal("operator")),
     })
@@ -461,7 +566,222 @@ fn step<S: Storage>(pager: &mut Pager<S>, ctx: &mut Ctx, node: &mut Node) -> Res
             *pos += 1;
             Ok(Some(Tuple::new(values)))
         }
+        Node::Sort {
+            input,
+            keys,
+            heading,
+            state,
+        } => sort_next(pager, ctx, input, keys, heading, state),
         Node::Empty => Ok(None),
+    }
+}
+
+fn sort_next<S: Storage>(
+    pager: &mut Pager<S>,
+    ctx: &mut Ctx,
+    input: &mut Node,
+    keys: &[u16],
+    heading: &Heading,
+    state: &mut SortState,
+) -> Result<Option<Tuple>> {
+    if let SortState::Pending = state {
+        *state = assemble_sort(pager, ctx, input, keys, heading)?;
+    }
+    match state {
+        SortState::Memory { rows, pos } => {
+            if *pos >= rows.len() {
+                return Ok(None);
+            }
+            let tuple = rows[*pos].clone();
+            *pos += 1;
+            Ok(Some(tuple))
+        }
+        SortState::Merge(merge) => merge_next(merge, keys),
+        SortState::Pending => Err(internal("sort")),
+    }
+}
+
+fn assemble_sort<S: Storage>(
+    pager: &mut Pager<S>,
+    ctx: &mut Ctx,
+    input: &mut Node,
+    keys: &[u16],
+    heading: &Heading,
+) -> Result<SortState> {
+    let mut batch = Vec::new();
+    let mut used = 0usize;
+    let mut runs = Vec::new();
+    while let Some(tuple) = step(pager, ctx, input)? {
+        check_keys(&tuple, keys)?;
+        let bytes = encode_tuple(&tuple)?;
+        let need = bytes.len();
+        if !batch.is_empty()
+            && used
+                .checked_add(need)
+                .is_none_or(|sum| sum > ctx.sort_memory)
+        {
+            runs.push(spill_run(ctx, &mut batch, keys)?);
+            used = 0;
+        }
+        used = used.saturating_add(need);
+        batch.push(Buffered { tuple, bytes });
+        // A single tuple larger than the cap is its own run.
+        if used > ctx.sort_memory {
+            runs.push(spill_run(ctx, &mut batch, keys)?);
+            used = 0;
+        }
+    }
+    if runs.is_empty() {
+        let mut rows: Vec<Tuple> = batch.into_iter().map(|item| item.tuple).collect();
+        rows.sort_by(|left, right| sort_ord(left, right, keys));
+        return Ok(SortState::Memory { rows, pos: 0 });
+    }
+    if !batch.is_empty() {
+        runs.push(spill_run(ctx, &mut batch, keys)?);
+    }
+    let columns = heading_layouts(pager, heading)?;
+    let mut heap = BinaryHeap::new();
+    for (index, run) in runs.iter_mut().enumerate() {
+        if let Some(tuple) = read_run(&mut run.file, &columns)? {
+            heap.push(HeapItem::new(tuple, keys, index));
+        }
+    }
+    Ok(SortState::Merge(Box::new(Merge {
+        columns,
+        runs,
+        heap,
+    })))
+}
+
+fn spill_run(ctx: &mut Ctx, batch: &mut Vec<Buffered>, keys: &[u16]) -> Result<Run> {
+    batch.sort_by(|left, right| sort_ord(&left.tuple, &right.tuple, keys));
+    let path = vfs::sort_run_path(&ctx.db_path);
+    let mut file = vfs::create_exclusive(&path)?;
+    ctx.runs.push(path);
+    for item in batch.iter() {
+        let len = u32::try_from(item.bytes.len()).map_err(|_| internal("run"))?;
+        file.write_all(&len.to_le_bytes())?;
+        file.write_all(&item.bytes)?;
+    }
+    batch.clear();
+    file.seek(SeekFrom::Start(0))?;
+    Ok(Run { file })
+}
+
+fn merge_next(merge: &mut Merge, keys: &[u16]) -> Result<Option<Tuple>> {
+    let Some(item) = merge.heap.pop() else {
+        return Ok(None);
+    };
+    if let Some(tuple) = read_run(&mut merge.runs[item.run].file, &merge.columns)? {
+        merge.heap.push(HeapItem::new(tuple, keys, item.run));
+    }
+    Ok(Some(item.tuple))
+}
+
+fn read_run(file: &mut File, columns: &[Layout]) -> Result<Option<Tuple>> {
+    let mut len_buf = [0u8; 4];
+    if !fill(file, &mut len_buf)? {
+        return Ok(None);
+    }
+    let len = usize::try_from(u32::from_le_bytes(len_buf)).map_err(|_| internal("run"))?;
+    if len > MAX_TUPLE_BYTES {
+        return Err(Error::new(
+            ErrorKind::Io {
+                kind: std::io::ErrorKind::InvalidData,
+            },
+            "sort run tuple is too large",
+        ));
+    }
+    let mut body = vec![0u8; len];
+    if !fill(file, &mut body)? {
+        return Err(Error::new(
+            ErrorKind::Io {
+                kind: std::io::ErrorKind::UnexpectedEof,
+            },
+            "sort run ended inside a tuple",
+        ));
+    }
+    decode_tuple(&body, columns).map(Some)
+}
+
+/// `false` is a clean end of file. A short read after some bytes is an I/O error.
+fn fill(file: &mut File, buf: &mut [u8]) -> Result<bool> {
+    let mut filled = 0;
+    while filled < buf.len() {
+        match file.read(&mut buf[filled..]) {
+            Ok(0) if filled == 0 => return Ok(false),
+            Ok(0) => {
+                return Err(Error::new(
+                    ErrorKind::Io {
+                        kind: std::io::ErrorKind::UnexpectedEof,
+                    },
+                    "sort run ended inside a tuple",
+                ));
+            }
+            Ok(n) => filled += n,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err.into()),
+        }
+    }
+    Ok(true)
+}
+
+fn heading_layouts<S: Storage>(pager: &mut Pager<S>, heading: &Heading) -> Result<Vec<Layout>> {
+    let mut columns = Vec::with_capacity(heading.len());
+    for attr in heading.attrs() {
+        columns.push(layout_of(pager, &spell_type(&attr.ty))?);
+    }
+    Ok(columns)
+}
+
+fn check_keys(tuple: &Tuple, keys: &[u16]) -> Result<()> {
+    if keys
+        .iter()
+        .any(|ordinal| usize::from(*ordinal) >= tuple.len())
+    {
+        Err(internal("ordinal"))
+    } else {
+        Ok(())
+    }
+}
+
+fn sort_ord(left: &Tuple, right: &Tuple, keys: &[u16]) -> Ordering {
+    for &ordinal in keys {
+        let order = left.values()[usize::from(ordinal)].cmp(&right.values()[usize::from(ordinal)]);
+        if order != Ordering::Equal {
+            return order;
+        }
+    }
+    left.cmp(right)
+}
+
+impl HeapItem {
+    fn new(tuple: Tuple, keys: &[u16], run: usize) -> Self {
+        Self {
+            tuple,
+            keys: keys.to_vec(),
+            run,
+        }
+    }
+}
+
+impl PartialEq for HeapItem {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == Ordering::Equal
+    }
+}
+
+impl Eq for HeapItem {}
+
+impl PartialOrd for HeapItem {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for HeapItem {
+    fn cmp(&self, other: &Self) -> Ordering {
+        sort_ord(&other.tuple, &self.tuple, &self.keys).then_with(|| other.run.cmp(&self.run))
     }
 }
 
@@ -636,7 +956,7 @@ fn index_of(rel: &ExecRel, id: u32) -> Result<ExecIndex> {
 }
 
 fn poll(ctx: &Ctx) -> Result<()> {
-    if ctx.cancel.load(Ordering::Relaxed) {
+    if ctx.cancel.load(AtomicOrdering::Relaxed) {
         Err(Error::new(ErrorKind::Aborted, "query was cancelled"))
     } else {
         Ok(())

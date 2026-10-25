@@ -6,4 +6,6 @@ mod expr;
 pub(crate) mod interpret;
 mod ops;
 
-pub(crate) use ops::{QueryCursor, open_query};
+#[cfg(test)]
+pub(crate) use ops::open_query_sorted;
+pub(crate) use ops::{QueryCursor, QueryLimits, open_query};

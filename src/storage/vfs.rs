@@ -8,6 +8,7 @@ use std::collections::BTreeMap;
 use std::fs::OpenOptions;
 use std::io::ErrorKind as IoKind;
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use std::os::unix::fs::{FileExt, OpenOptionsExt};
 
@@ -17,6 +18,31 @@ const O_NOFOLLOW: i32 = 0x20000;
 const FILE_MODE: u32 = 0o600;
 /// A torn write keeps this many bytes of the last `write_at`.
 const TEAR_PREFIX: usize = 512;
+/// Distinguishes sort runs created by this process.
+static SORT_RUN_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// `{db}-tmp-{pid}-{seq}`. A read-write open deletes orphans with this prefix.
+pub(crate) fn sort_run_path(db: &Path) -> PathBuf {
+    let seq = SORT_RUN_SEQ.fetch_add(1, Ordering::Relaxed);
+    let mut name = db
+        .file_name()
+        .unwrap_or(std::ffi::OsStr::new("rels"))
+        .to_os_string();
+    name.push(format!("-tmp-{}-{seq}", std::process::id()));
+    db.with_file_name(name)
+}
+
+/// Create `path` exclusively. Mode `0o600` and `O_NOFOLLOW`, same as a database file.
+pub(crate) fn create_exclusive(path: &Path) -> Result<std::fs::File> {
+    OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .mode(FILE_MODE)
+        .custom_flags(O_NOFOLLOW)
+        .open(path)
+        .map_err(Into::into)
+}
 
 /// Crash seam used by `FileStorage` and [`SimDisk`].
 pub trait Storage {
