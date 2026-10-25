@@ -340,9 +340,10 @@ impl<'a> Cursor<'a> {
 
     /// The next tuple, or `None` when the cursor is exhausted.
     ///
-    /// A stored tuple, a literal row, or a join, set, or aggregate output spends
-    /// one unit of fuel. Zero fuel is [`ErrorKind::Limits`] with [`LimitKind::Fuel`].
-    /// A set cancel flag is [`ErrorKind::Aborted`].
+    /// A stored tuple, a literal row, or a join, set, aggregate, group, or ungroup
+    /// output spends one unit of fuel. Extend, wrap, unwrap, sort, and a `WITH`
+    /// read do not spend it again. Zero fuel is [`ErrorKind::Limits`] with
+    /// [`LimitKind::Fuel`]. A set cancel flag is [`ErrorKind::Aborted`].
     ///
     /// Named `next` by the query API. [`Iterator::next`] cannot return [`Result`].
     #[allow(clippy::should_implement_trait)]
@@ -1758,8 +1759,7 @@ mod tests {
         assert_eq!(view, projected);
         agree(&mut txn, &mut env, "S EXTEND { n := 1 }");
         agree(&mut txn, &mut env, "S EXTEND { n := id, m := id }");
-        let err = must_err(txn.query("S GROUP { city } AS g"));
-        assert_eq!(err.kind, ErrorKind::Unsupported("group"));
+        agree(&mut txn, &mut env, "S GROUP { city } AS g");
         txn.rollback().expect("end");
     }
 
@@ -2099,6 +2099,171 @@ mod tests {
         };
         assert!(yielded >= 1);
         assert!(yielded < 3);
+        assert_eq!(err.kind, ErrorKind::Limits(LimitKind::Fuel));
+        drop(cur);
+        txn.rollback().expect("end");
+    }
+
+    #[test]
+    fn group_ungroup_wrap_and_with_match_the_interpreter() {
+        let (_tmp, mut db) = fresh();
+        exec(
+            &mut db,
+            "RELATION S { id Int, city Text } { KEY { id } };
+             RELATION E { id Int, city Text } { KEY { id } };",
+        );
+        let s_rows = vec![
+            row(vec![Value::Int(1), text("a")]),
+            row(vec![Value::Int(2), text("a")]),
+            row(vec![Value::Int(3), text("c")]),
+        ];
+        let types = load_type_env(&mut db.pager).expect("types");
+        let mut env = Env::with_types(types);
+        let s_heading = heading(vec![("id", int_ty()), ("city", text_ty())]);
+        env.insert_rel(
+            "S",
+            RelationValue::try_new(s_heading.clone(), s_rows.clone()).expect("S"),
+        )
+        .expect("S");
+        env.insert_rel("E", RelationValue::try_new(s_heading, []).expect("E"))
+            .expect("E");
+        let mut txn = db.begin().expect("begin");
+        load(&mut txn, "S", &s_rows);
+        for src in [
+            "S GROUP { city } AS g",
+            "S GROUP { city } AS g UNGROUP g",
+            "S GROUP { id, city } AS g",
+            "(S WHERE id = 99) GROUP { id, city } AS g",
+            "(S WHERE id = 99) GROUP { city } AS g",
+            "E GROUP { id, city } AS g",
+            "E GROUP { city } AS g",
+            "S WRAP { city } AS t",
+            "S WRAP { city } AS t UNWRAP t",
+            "E WRAP { city } AS t",
+            "WITH a := S : a",
+            "WITH a := S : a UNION a",
+            "WITH a := S : WITH b := a : b UNION b",
+        ] {
+            agree(&mut txn, &mut env, src);
+        }
+        let grouped = agree(&mut txn, &mut env, "S GROUP { city } AS g UNGROUP g");
+        let original = agree(&mut txn, &mut env, "S");
+        assert_eq!(grouped, original);
+        agree_outcome(
+            &mut txn,
+            &mut env,
+            "WITH a := (S WHERE 1 / 0 = 0) : TABLE_DUM",
+        );
+        txn.rollback().expect("end");
+    }
+
+    #[test]
+    fn nested_values_roundtrip_through_a_base_relation() {
+        let (_tmp, mut db) = fresh();
+        exec(
+            &mut db,
+            "RELATION N { id Int, g RELATION { city Text } } { KEY { id } };
+             RELATION W { id Int, t TUPLE { city Text } } { KEY { id } };",
+        );
+        let city = heading(vec![("city", text_ty())]);
+        let london = RelationValue::try_new(
+            city.clone(),
+            [row(vec![text("London")]), row(vec![text("Paris")])],
+        )
+        .expect("cities");
+        let empty = RelationValue::try_new(city.clone(), []).expect("empty");
+        let n_rows = vec![
+            row(vec![Value::Int(1), Value::Relation(london)]),
+            row(vec![Value::Int(2), Value::Relation(empty)]),
+        ];
+        let w_rows = vec![row(vec![
+            Value::Int(1),
+            Value::Tuple(Tuple::new(vec![text("London")])),
+        ])];
+        let types = load_type_env(&mut db.pager).expect("types");
+        let mut env = Env::with_types(types);
+        env.insert_rel(
+            "N",
+            RelationValue::try_new(
+                heading(vec![
+                    ("id", int_ty()),
+                    ("g", TypeRef::Relation(city.clone())),
+                ]),
+                n_rows.clone(),
+            )
+            .expect("N"),
+        )
+        .expect("N");
+        env.insert_rel(
+            "W",
+            RelationValue::try_new(
+                heading(vec![("id", int_ty()), ("t", TypeRef::Tuple(city))]),
+                w_rows.clone(),
+            )
+            .expect("W"),
+        )
+        .expect("W");
+        let mut txn = db.begin().expect("begin");
+        load(&mut txn, "N", &n_rows);
+        load(&mut txn, "W", &w_rows);
+        agree(&mut txn, &mut env, "N");
+        agree(&mut txn, &mut env, "N UNGROUP g");
+        agree(&mut txn, &mut env, "W");
+        agree(&mut txn, &mut env, "W UNWRAP t");
+        txn.rollback().expect("end");
+    }
+
+    #[test]
+    fn hash_memory_stops_a_group() {
+        let tmp = TempDir::new();
+        let mut db = Database::open(
+            tmp.0.join("foo.rels"),
+            OpenOptions {
+                create: true,
+                hash_memory: 1,
+                ..OpenOptions::default()
+            },
+        )
+        .expect("create");
+        exec(&mut db, "RELATION S { id Int, city Text } { KEY { id } };");
+        let mut txn = db.begin().expect("begin");
+        txn.insert("S", &row(vec![Value::Int(1), text("a")]))
+            .expect("S");
+        let err = must_err(txn.query("S GROUP { city } AS g").expect("open").collect());
+        assert_eq!(err.kind, ErrorKind::Limits(LimitKind::Memory));
+        assert_eq!(err.message, "hash memory is exhausted");
+        txn.rollback().expect("end");
+    }
+
+    #[test]
+    fn fuel_stops_a_group_after_a_group_is_yielded() {
+        let tmp = TempDir::new();
+        let mut db = Database::open(
+            tmp.0.join("foo.rels"),
+            OpenOptions {
+                create: true,
+                fuel: 4,
+                ..OpenOptions::default()
+            },
+        )
+        .expect("create");
+        exec(&mut db, "RELATION S { id Int, city Text } { KEY { id } };");
+        let mut txn = db.begin().expect("begin");
+        for (id, city) in [(1, "a"), (2, "b"), (3, "c")] {
+            txn.insert("S", &row(vec![Value::Int(id), text(city)]))
+                .expect("S");
+        }
+        let mut cur = txn.query("S GROUP { city } AS g").expect("group");
+        let mut yielded = 0;
+        let err = loop {
+            match cur.next() {
+                Ok(Some(_)) => yielded += 1,
+                Ok(None) => panic!("group finished inside the fuel cap"),
+                Err(err) => break err,
+            }
+        };
+        assert!(yielded >= 1, "yielded {yielded}");
+        assert!(yielded < 3, "yielded {yielded}");
         assert_eq!(err.kind, ErrorKind::Limits(LimitKind::Fuel));
         drop(cur);
         txn.rollback().expect("end");

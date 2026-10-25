@@ -1,16 +1,20 @@
 //! Streaming physical operators.
 //!
 //! `IndexScan`, `IndexLookup`, `Filter`, `Project`, `HashDistinct`, `Sort`,
-//! join, semi, set operators, `Extend`, aggregates, `Literal`, and `Empty`
-//! produce tuples. Group and writers return [`ErrorKind::Unsupported`]. A stored
-//! tuple, a literal row, a join or set output, or an aggregate output spends one
-//! unit of fuel. Extend and sort do not spend it again. Sort keeps encoded
-//! tuples up to `sort_memory`, then writes `{db}-tmp-{pid}-{seq}` runs and
-//! merges them. Dropping the cursor unlinks those runs. Hash tables count
-//! encoded bytes against `hash_memory` and do not spill. An empty extend does
-//! not evaluate its items. A grand aggregate is one row: `COUNT` is 0, and
-//! `SUM`, `MIN`, `MAX`, `AND`, and `OR` of that empty group are arithmetic
-//! errors. `IS` is evaluated by [`Filter`]; it is not an index bound.
+//! join, semi, set operators, `Extend`, aggregates, `Group`, `Ungroup`, `Wrap`,
+//! `Unwrap`, `WITH`, `Literal`, and `Empty` produce tuples. Writers return
+//! [`ErrorKind::Unsupported`]. A stored tuple, a literal row, a join or set
+//! output, an aggregate output, or a group or ungroup output spends one unit of
+//! fuel. Extend, wrap, unwrap, sort, and a `WITH` read do not spend it again.
+//! Sort keeps encoded tuples up to `sort_memory`, then writes
+//! `{db}-tmp-{pid}-{seq}` runs and merges them. Dropping the cursor unlinks
+//! those runs. Hash tables count encoded bytes against `hash_memory` and do not
+//! spill. An empty extend does not evaluate its items. A grand aggregate is one
+//! row: `COUNT` is 0, and `SUM`, `MIN`, `MAX`, `AND`, and `OR` of that empty
+//! group are arithmetic errors. An empty grouping key yields one tuple. An empty
+//! relation-valued attribute disappears on ungroup. `WITH` evaluates its value
+//! even when the body does not read it. `IS` is evaluated by [`Filter`]; it is
+//! not an index bound.
 //!
 //! [`ErrorKind::Unsupported`]: crate::error::ErrorKind::Unsupported
 //! [`Filter`]: crate::physical::PhysKind::Filter
@@ -26,7 +30,7 @@ use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use crate::ast::RelExpr;
 use crate::catalog::{catalog_rows, layout_of, load_snapshot, spell_type};
 use crate::error::{Error, ErrorKind, LimitKind, Result};
-use crate::limits::MAX_TUPLE_BYTES;
+use crate::limits::{MAX_TUPLE_BYTES, MAX_VALUE_NESTING};
 use crate::logical::{
     AttrRef, BoundAgg, BoundBool, BoundScalar, CatalogSnapshot, RelId, RelKind, TypeEnv,
     bind_query, lower, rewrite,
@@ -60,6 +64,8 @@ struct Ctx {
     runs: Vec<PathBuf>,
     hash_memory: usize,
     hash_used: usize,
+    /// Materialized `WITH` values, indexed by the planner slot. A hole is an inlined binding.
+    withs: Vec<Option<RelationValue>>,
 }
 
 #[derive(Clone)]
@@ -189,6 +195,43 @@ enum Node {
         stream: bool,
         state: Box<AggState>,
     },
+    Group {
+        input: Box<Node>,
+        cols: Vec<u16>,
+        nested: Heading,
+        keep: Vec<u16>,
+        state: Box<GroupState>,
+    },
+    Wrap {
+        input: Box<Node>,
+        cols: Vec<u16>,
+        keep: Vec<u16>,
+    },
+    Ungroup {
+        input: Box<Node>,
+        attr: u16,
+        name: Ident,
+        nested: Heading,
+        state: Box<UngroupState>,
+    },
+    Unwrap {
+        input: Box<Node>,
+        attr: u16,
+        name: Ident,
+        width: usize,
+    },
+    Materialize {
+        input: Box<Node>,
+        body: Box<Node>,
+        heading: Heading,
+        slot: u16,
+        state: Box<MatState>,
+    },
+    WithRead {
+        slot: u16,
+        rows: Option<Vec<Tuple>>,
+        pos: usize,
+    },
     Empty,
 }
 
@@ -267,6 +310,25 @@ struct AggState {
     pending: Option<Tuple>,
     saw: bool,
     done: bool,
+}
+
+struct GroupState {
+    ready: bool,
+    /// Keep-key tuple, then the input tuples that share it.
+    groups: Vec<(Tuple, Vec<Tuple>)>,
+    pos: usize,
+    pending: Option<Tuple>,
+}
+
+struct UngroupState {
+    outer: Option<Tuple>,
+    inner: Vec<Tuple>,
+    pos: usize,
+}
+
+struct MatState {
+    started: bool,
+    rows: Vec<Tuple>,
 }
 
 enum SortState {
@@ -401,6 +463,7 @@ fn open_query_in<'a, S: Storage>(
             runs: Vec::new(),
             hash_memory: limits.hash_memory,
             hash_used: 0,
+            withs: Vec::new(),
         },
         root,
     })
@@ -566,6 +629,10 @@ fn inputs(kind: &PhysKind) -> Vec<&PhysOp> {
         | PhysKind::Extend { input, .. }
         | PhysKind::HashAggregate { input, .. }
         | PhysKind::StreamAggregate { input, .. }
+        | PhysKind::Group { input, .. }
+        | PhysKind::Ungroup { input, .. }
+        | PhysKind::Wrap { input, .. }
+        | PhysKind::Unwrap { input, .. }
         | PhysKind::IndexNestedLoop { outer: input, .. }
         | PhysKind::IndexSemi { outer: input, .. }
         | PhysKind::IndexAnti { outer: input, .. } => vec![input],
@@ -594,6 +661,7 @@ fn inputs(kind: &PhysKind) -> Vec<&PhysOp> {
         PhysKind::HashSemi { outer, inner, .. } | PhysKind::HashAnti { outer, inner, .. } => {
             vec![outer, inner]
         }
+        PhysKind::Materialize { input, body, .. } => vec![input, body],
         _ => Vec::new(),
     }
 }
@@ -620,13 +688,14 @@ fn supported(kind: &PhysKind) -> Result<()> {
         | PhysKind::Extend { .. }
         | PhysKind::HashAggregate { .. }
         | PhysKind::StreamAggregate { .. }
-        | PhysKind::Literal { .. }
-        | PhysKind::Empty => return Ok(()),
-        PhysKind::Materialize { .. } | PhysKind::WithRead { .. } => "with",
-        PhysKind::Group { .. }
+        | PhysKind::Group { .. }
         | PhysKind::Ungroup { .. }
         | PhysKind::Wrap { .. }
-        | PhysKind::Unwrap { .. } => "group",
+        | PhysKind::Unwrap { .. }
+        | PhysKind::Materialize { .. }
+        | PhysKind::WithRead { .. }
+        | PhysKind::Literal { .. }
+        | PhysKind::Empty => return Ok(()),
         PhysKind::DeltaInsert { .. }
         | PhysKind::DeltaUnion { .. }
         | PhysKind::DeltaMinus { .. }
@@ -815,6 +884,37 @@ fn build(op: &PhysOp) -> Result<Node> {
         PhysKind::HashUnion { left, right } => hash_set(left, right, SetKind::Union)?,
         PhysKind::HashMinus { left, right } => hash_set(left, right, SetKind::Minus)?,
         PhysKind::HashIntersect { left, right } => hash_set(left, right, SetKind::Intersect)?,
+        PhysKind::Group { input, cols } => group_node(input, cols)?,
+        PhysKind::Ungroup { input, attr } => ungroup_node(input, *attr)?,
+        PhysKind::Wrap { input, cols } => Node::Wrap {
+            keep: keep_ords(&input.heading, cols),
+            cols: cols.clone(),
+            input: Box::new(build(input)?),
+        },
+        PhysKind::Unwrap { input, attr } => {
+            let (name, nested) = nested_type(&input.heading, *attr, false)?;
+            Node::Unwrap {
+                name,
+                width: nested.len(),
+                attr: *attr,
+                input: Box::new(build(input)?),
+            }
+        }
+        PhysKind::Materialize { input, body, slot } => Node::Materialize {
+            heading: input.heading.clone(),
+            slot: *slot,
+            input: Box::new(build(input)?),
+            body: Box::new(build(body)?),
+            state: Box::new(MatState {
+                started: false,
+                rows: Vec::new(),
+            }),
+        },
+        PhysKind::WithRead { slot } => Node::WithRead {
+            slot: *slot,
+            rows: None,
+            pos: 0,
+        },
         PhysKind::Empty => Node::Empty,
         _ => return Err(internal("operator")),
     })
@@ -971,6 +1071,35 @@ fn step<S: Storage>(pager: &mut Pager<S>, ctx: &mut Ctx, node: &mut Node) -> Res
                 hash_agg_next(pager, ctx, input, spec, state)
             }
         }
+        Node::Group {
+            input,
+            cols,
+            nested,
+            keep,
+            state,
+        } => group_next(pager, ctx, input, cols, nested, keep, state),
+        Node::Wrap { input, cols, keep } => wrap_next(pager, ctx, input, cols, keep),
+        Node::Ungroup {
+            input,
+            attr,
+            name,
+            nested,
+            state,
+        } => ungroup_next(pager, ctx, input, *attr, name, nested, state),
+        Node::Unwrap {
+            input,
+            attr,
+            name,
+            width,
+        } => unwrap_next(pager, ctx, input, *attr, name, *width),
+        Node::Materialize {
+            input,
+            body,
+            heading,
+            slot,
+            state,
+        } => materialize_next(pager, ctx, input, body, heading, *slot, state),
+        Node::WithRead { slot, rows, pos } => with_read_next(ctx, *slot, rows, pos),
         Node::HashSet {
             left,
             right,
@@ -1620,6 +1749,324 @@ fn extend_next<S: Storage>(
         )?);
     }
     Ok(Some(Tuple::new(values)))
+}
+
+fn group_node(input: &PhysOp, cols: &[u16]) -> Result<Node> {
+    Ok(Node::Group {
+        nested: heading_ords(&input.heading, cols)?,
+        keep: keep_ords(&input.heading, cols),
+        cols: cols.to_vec(),
+        input: Box::new(build(input)?),
+        state: Box::new(GroupState {
+            ready: false,
+            groups: Vec::new(),
+            pos: 0,
+            pending: None,
+        }),
+    })
+}
+
+fn ungroup_node(input: &PhysOp, attr: u16) -> Result<Node> {
+    let (name, nested) = nested_type(&input.heading, attr, true)?;
+    Ok(Node::Ungroup {
+        name,
+        nested,
+        attr,
+        input: Box::new(build(input)?),
+        state: Box::new(UngroupState {
+            outer: None,
+            inner: Vec::new(),
+            pos: 0,
+        }),
+    })
+}
+
+fn group_next<S: Storage>(
+    pager: &mut Pager<S>,
+    ctx: &mut Ctx,
+    input: &mut Node,
+    cols: &[u16],
+    nested: &Heading,
+    keep: &[u16],
+    state: &mut GroupState,
+) -> Result<Option<Tuple>> {
+    loop {
+        if state.pending.is_some() {
+            charge(ctx)?;
+            state.pos += 1;
+            return Ok(state.pending.take());
+        }
+        if !state.ready {
+            let mut map: HashMap<Vec<u8>, (Tuple, Vec<Tuple>)> = HashMap::new();
+            while let Some(tuple) = step(pager, ctx, input)? {
+                let key_tuple = Tuple::new(key_values(&tuple, keep)?);
+                let key = encode_tuple_key(key_tuple.values())?;
+                let payload = encode_tuple(&tuple)?.len();
+                let bytes = if map.contains_key(&key) {
+                    payload
+                } else {
+                    key.len().saturating_add(payload)
+                };
+                remember(ctx, bytes)?;
+                map.entry(key)
+                    .or_insert((key_tuple, Vec::new()))
+                    .1
+                    .push(tuple);
+            }
+            state.groups = if map.is_empty() && keep.is_empty() {
+                vec![(Tuple::new(Vec::new()), Vec::new())]
+            } else {
+                map.into_values().collect()
+            };
+            state.ready = true;
+            state.pos = 0;
+        }
+        if state.pos >= state.groups.len() {
+            return Ok(None);
+        }
+        state.pending = Some(emit_group(cols, nested, &state.groups[state.pos])?);
+    }
+}
+
+fn emit_group(cols: &[u16], nested: &Heading, group: &(Tuple, Vec<Tuple>)) -> Result<Tuple> {
+    let (key, members) = group;
+    let mut nested_rows = Vec::with_capacity(members.len());
+    for tuple in members {
+        nested_rows.push(Tuple::new(key_values(tuple, cols)?));
+    }
+    let value = Value::Relation(RelationValue::try_new(nested.clone(), nested_rows)?);
+    check_nesting(&value)?;
+    let mut values = key.values().to_vec();
+    values.push(value);
+    Ok(Tuple::new(values))
+}
+
+fn wrap_next<S: Storage>(
+    pager: &mut Pager<S>,
+    ctx: &mut Ctx,
+    input: &mut Node,
+    cols: &[u16],
+    keep: &[u16],
+) -> Result<Option<Tuple>> {
+    let Some(tuple) = step(pager, ctx, input)? else {
+        return Ok(None);
+    };
+    let mut values = key_values(&tuple, keep)?;
+    let wrapped = Value::Tuple(Tuple::new(key_values(&tuple, cols)?));
+    check_nesting(&wrapped)?;
+    values.push(wrapped);
+    Ok(Some(Tuple::new(values)))
+}
+
+fn ungroup_next<S: Storage>(
+    pager: &mut Pager<S>,
+    ctx: &mut Ctx,
+    input: &mut Node,
+    attr: u16,
+    name: &Ident,
+    nested: &Heading,
+    state: &mut UngroupState,
+) -> Result<Option<Tuple>> {
+    loop {
+        if state.pos < state.inner.len() {
+            let outer = state.outer.as_ref().ok_or_else(|| internal("ungroup"))?;
+            let tuple = splice(outer, usize::from(attr), &state.inner[state.pos])?;
+            charge(ctx)?;
+            state.pos += 1;
+            return Ok(Some(tuple));
+        }
+        let Some(tuple) = step(pager, ctx, input)? else {
+            return Ok(None);
+        };
+        let Value::Relation(inner) = slot(&tuple, attr)? else {
+            return Err(Error::type_error(format!(
+                "`{name}` is not a relation value"
+            )));
+        };
+        if inner.heading() != nested {
+            return Err(Error::type_error(format!(
+                "`{name}` relation heading does not match its type"
+            )));
+        }
+        let mut rows = Vec::new();
+        for nested_tuple in inner.iter() {
+            rows.push(align(inner.heading(), nested_tuple, nested)?);
+        }
+        if rows.is_empty() {
+            continue;
+        }
+        state.outer = Some(tuple);
+        state.inner = rows;
+        state.pos = 0;
+    }
+}
+
+fn unwrap_next<S: Storage>(
+    pager: &mut Pager<S>,
+    ctx: &mut Ctx,
+    input: &mut Node,
+    attr: u16,
+    name: &Ident,
+    width: usize,
+) -> Result<Option<Tuple>> {
+    let Some(tuple) = step(pager, ctx, input)? else {
+        return Ok(None);
+    };
+    let Value::Tuple(inner) = slot(&tuple, attr)? else {
+        return Err(Error::type_error(format!("`{name}` is not a tuple value")));
+    };
+    if inner.len() != width {
+        return Err(Error::type_error(format!(
+            "`{name}` tuple width does not match its type"
+        )));
+    }
+    Ok(Some(splice(&tuple, usize::from(attr), inner)?))
+}
+
+fn materialize_next<S: Storage>(
+    pager: &mut Pager<S>,
+    ctx: &mut Ctx,
+    input: &mut Node,
+    body: &mut Node,
+    heading: &Heading,
+    slot: u16,
+    state: &mut MatState,
+) -> Result<Option<Tuple>> {
+    if !state.started {
+        while let Some(tuple) = step(pager, ctx, input)? {
+            state.rows.push(tuple);
+        }
+        let relation = RelationValue::try_new(heading.clone(), std::mem::take(&mut state.rows))?;
+        let index = usize::from(slot);
+        if ctx.withs.len() <= index {
+            ctx.withs.resize_with(index + 1, || None);
+        }
+        ctx.withs[index] = Some(relation);
+        state.started = true;
+    }
+    step(pager, ctx, body)
+}
+
+fn with_read_next(
+    ctx: &Ctx,
+    slot: u16,
+    rows: &mut Option<Vec<Tuple>>,
+    pos: &mut usize,
+) -> Result<Option<Tuple>> {
+    if rows.is_none() {
+        let relation = ctx
+            .withs
+            .get(usize::from(slot))
+            .and_then(Option::as_ref)
+            .ok_or_else(|| internal("with"))?;
+        *rows = Some(relation.iter().cloned().collect());
+    }
+    let stored = rows.as_ref().ok_or_else(|| internal("with"))?;
+    if *pos >= stored.len() {
+        return Ok(None);
+    }
+    let tuple = stored[*pos].clone();
+    *pos += 1;
+    Ok(Some(tuple))
+}
+
+fn keep_ords(heading: &Heading, packed: &[u16]) -> Vec<u16> {
+    heading
+        .attrs()
+        .iter()
+        .map(|attr| attr.ordinal)
+        .filter(|ord| !packed.contains(ord))
+        .collect()
+}
+
+fn heading_ords(heading: &Heading, ords: &[u16]) -> Result<Heading> {
+    let mut attrs = Vec::with_capacity(ords.len());
+    for &ord in ords {
+        let attr = heading
+            .attrs()
+            .get(usize::from(ord))
+            .ok_or_else(|| internal("ordinal"))?;
+        attrs.push((attr.name.clone(), attr.ty.clone()));
+    }
+    Heading::try_new(attrs)
+}
+
+fn nested_type(heading: &Heading, ordinal: u16, relation: bool) -> Result<(Ident, Heading)> {
+    let attr = heading
+        .attrs()
+        .get(usize::from(ordinal))
+        .ok_or_else(|| internal("ordinal"))?;
+    let nested = match &attr.ty {
+        TypeRef::Relation(inner) if relation => inner.clone(),
+        TypeRef::Tuple(inner) if !relation => inner.clone(),
+        _ => {
+            return Err(Error::type_error(format!(
+                "`{}` is not a {} value",
+                attr.name,
+                if relation { "relation" } else { "tuple" }
+            )));
+        }
+    };
+    Ok((attr.name.clone(), nested))
+}
+
+fn splice(outer: &Tuple, pos: usize, inner: &Tuple) -> Result<Tuple> {
+    let mut values = Vec::new();
+    let mut replaced = false;
+    for (index, value) in outer.values().iter().enumerate() {
+        if index == pos {
+            values.extend(inner.values().iter().cloned());
+            replaced = true;
+        } else {
+            values.push(value.clone());
+        }
+    }
+    if !replaced {
+        return Err(internal("tuple shorter than its heading"));
+    }
+    Ok(Tuple::new(values))
+}
+
+fn check_nesting(value: &Value) -> Result<()> {
+    let nesting = value_depth(value);
+    if nesting > MAX_VALUE_NESTING {
+        return Err(Error::new(
+            ErrorKind::Limits(LimitKind::Depth),
+            format!("value is nested {nesting} deep; the maximum is {MAX_VALUE_NESTING}"),
+        ));
+    }
+    Ok(())
+}
+
+fn value_depth(value: &Value) -> u32 {
+    match value {
+        Value::Bool(_)
+        | Value::Int(_)
+        | Value::Dec { .. }
+        | Value::Text(_)
+        | Value::Bytes(_)
+        | Value::Nominal { .. } => 0,
+        Value::Tuple(tuple) => 1 + max_u32(tuple.values().iter().map(value_depth)),
+        Value::Relation(relation) => {
+            1 + max_u32(
+                relation
+                    .iter()
+                    .flat_map(|tuple| tuple.values())
+                    .map(value_depth),
+            )
+        }
+        Value::Sum { fields, .. } => 1 + max_u32(fields.iter().map(value_depth)),
+    }
+}
+
+fn max_u32(values: impl Iterator<Item = u32>) -> u32 {
+    let mut max = 0;
+    for value in values {
+        if value > max {
+            max = value;
+        }
+    }
+    max
 }
 
 fn stream_agg_next<S: Storage>(
