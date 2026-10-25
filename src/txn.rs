@@ -20,7 +20,7 @@ use crate::error::{Error, ErrorKind, LimitKind, Result};
 use crate::exec::{self, QueryCursor};
 use crate::limits::{
     ALLOWED_PAGE_SIZES, DEFAULT_BUFFER_POOL, DEFAULT_CHECKPOINT_FRAMES, DEFAULT_FUEL,
-    DEFAULT_PAGE_SIZE, DEFAULT_SORT_MEMORY, MAX_MEMORY_CAP,
+    DEFAULT_HASH_MEMORY, DEFAULT_PAGE_SIZE, DEFAULT_SORT_MEMORY, MAX_MEMORY_CAP,
 };
 use crate::storage::pager::{Pager, PagerOptions};
 use crate::storage::vfs::{FileStorage, Storage};
@@ -52,6 +52,10 @@ pub struct OpenOptions {
     /// Encoded-tuple bytes a sort keeps before spilling a run.
     /// `open` rejects zero and a value above 1 GiB.
     pub sort_memory: usize,
+    /// Encoded bytes a hash table may hold. A join or set operator that would
+    /// pass this returns [`ErrorKind::Limits`] with [`LimitKind::Memory`].
+    /// `open` rejects zero and a value above 1 GiB.
+    pub hash_memory: usize,
     /// WAL frames, including the commit frame, before an automatic checkpoint.
     pub checkpoint_frames: u32,
     /// Follow a symlink in the final path component.
@@ -71,6 +75,7 @@ impl Default for OpenOptions {
             buffer_pages: DEFAULT_BUFFER_POOL / DEFAULT_PAGE_SIZE as usize,
             fuel: DEFAULT_FUEL,
             sort_memory: DEFAULT_SORT_MEMORY,
+            hash_memory: DEFAULT_HASH_MEMORY,
             checkpoint_frames: DEFAULT_CHECKPOINT_FRAMES,
             allow_symlink: false,
             allow_insecure_permissions: false,
@@ -96,6 +101,7 @@ pub struct Database {
     /// Database file. Sort runs are `{file}-tmp-{pid}-{seq}` beside it.
     path: PathBuf,
     sort_memory: usize,
+    hash_memory: usize,
     _not_sync: PhantomData<Cell<()>>,
 }
 
@@ -160,6 +166,7 @@ impl Database {
             cancel: Arc::new(AtomicBool::new(false)),
             path,
             sort_memory: opts.sort_memory,
+            hash_memory: opts.hash_memory,
             _not_sync: PhantomData,
         })
     }
@@ -314,6 +321,7 @@ impl<'db> Txn<'db> {
             fuel: self.db.fuel,
             cancel: Arc::clone(&self.db.cancel),
             sort_memory: self.db.sort_memory,
+            hash_memory: self.db.hash_memory,
             db_path: self.db.path.clone(),
         }
     }
@@ -332,9 +340,9 @@ impl<'a> Cursor<'a> {
 
     /// The next tuple, or `None` when the cursor is exhausted.
     ///
-    /// A stored tuple or a literal row spends one unit of fuel. Zero fuel is
-    /// [`ErrorKind::Limits`] with [`LimitKind::Fuel`]. A set cancel flag is
-    /// [`ErrorKind::Aborted`].
+    /// A stored tuple, a literal row, or a join or set output spends one unit of
+    /// fuel. Zero fuel is [`ErrorKind::Limits`] with [`LimitKind::Fuel`]. A set
+    /// cancel flag is [`ErrorKind::Aborted`].
     ///
     /// Named `next` by the query API. [`Iterator::next`] cannot return [`Result`].
     #[allow(clippy::should_implement_trait)]
@@ -535,6 +543,9 @@ fn checked(opts: &OpenOptions) -> Result<()> {
     }
     if opts.sort_memory == 0 || opts.sort_memory > MAX_MEMORY_CAP {
         return Err(memory("sort memory cap is out of range"));
+    }
+    if opts.hash_memory == 0 || opts.hash_memory > MAX_MEMORY_CAP {
+        return Err(memory("hash memory cap is out of range"));
     }
     if opts.fuel == 0 || opts.fuel > (1_u64 << 40) {
         return Err(Error::new(
@@ -1055,6 +1066,25 @@ mod tests {
             },
         ));
         assert!(matches!(err.kind, ErrorKind::Limits(LimitKind::Memory)));
+        let err = must_err(Database::open(
+            &path,
+            OpenOptions {
+                create: true,
+                hash_memory: 0,
+                ..OpenOptions::default()
+            },
+        ));
+        assert_eq!(err.kind, ErrorKind::Limits(LimitKind::Memory));
+        assert_eq!(err.message, "hash memory cap is out of range");
+        let err = must_err(Database::open(
+            &path,
+            OpenOptions {
+                create: true,
+                hash_memory: MAX_MEMORY_CAP + 1,
+                ..OpenOptions::default()
+            },
+        ));
+        assert_eq!(err.message, "hash memory cap is out of range");
         assert!(!path.exists());
         let err = must_err(Database::open(&path, OpenOptions::default()));
         assert!(matches!(
@@ -1675,6 +1705,19 @@ mod tests {
         agree(&mut txn, &mut env, "T WHERE a > 1");
         agree(&mut txn, &mut env, "TABLE_DEE");
         agree(&mut txn, &mut env, "S WHERE id = 99");
+        agree(&mut txn, &mut env, "S JOIN S");
+        agree(&mut txn, &mut env, "S JOIN T");
+        agree(&mut txn, &mut env, "S TIMES T");
+        agree(&mut txn, &mut env, "S JOIN TABLE_DEE");
+        agree(&mut txn, &mut env, "TABLE_DEE JOIN S");
+        agree(&mut txn, &mut env, "S JOIN TABLE_DUM");
+        agree(&mut txn, &mut env, "TABLE_DUM JOIN S");
+        agree(&mut txn, &mut env, "S UNION S");
+        agree(&mut txn, &mut env, "S MINUS S");
+        agree(&mut txn, &mut env, "S INTERSECT S");
+        agree(&mut txn, &mut env, "S UNION (S { city, id })");
+        agree(&mut txn, &mut env, "S MINUS (S { city, id })");
+        agree(&mut txn, &mut env, "S INTERSECT (S { city, id })");
         let mut streamed = 0;
         let mut cur = txn.query("S { city }").expect("project");
         assert_eq!(
@@ -1697,12 +1740,219 @@ mod tests {
             .collect()
             .expect("project");
         assert_eq!(view, projected);
-        let err = must_err(txn.query("S JOIN S"));
-        assert_eq!(err.kind, ErrorKind::Unsupported("join"));
         let err = must_err(txn.query("S EXTEND { n := 1 }"));
         assert_eq!(err.kind, ErrorKind::Unsupported("extend"));
-        let err = must_err(txn.query("S UNION S"));
-        assert_eq!(err.kind, ErrorKind::Unsupported("set"));
+        txn.rollback().expect("end");
+    }
+
+    fn row(values: Vec<Value>) -> Tuple {
+        Tuple::new(values)
+    }
+
+    fn text(value: &str) -> Value {
+        Value::Text(value.to_owned())
+    }
+
+    fn load(txn: &mut Txn<'_>, name: &str, rows: &[Tuple]) {
+        for tuple in rows {
+            txn.insert(name, tuple).expect(name);
+        }
+    }
+
+    #[test]
+    fn joins_and_set_operators_match_the_interpreter() {
+        let (_tmp, mut db) = fresh();
+        exec(
+            &mut db,
+            "RELATION S { sno Text, city Text, status Int } { KEY { sno } };
+             RELATION SP { sno Text, qty Int } { KEY { sno, qty } };
+             RELATION P { id Int, city Text } { KEY { id } };
+             RELATION Q { city Text, n Int } { KEY { n } };",
+        );
+        let s_rows = vec![
+            row(vec![text("S1"), text("London"), Value::Int(20)]),
+            row(vec![text("S2"), text("Paris"), Value::Int(10)]),
+            row(vec![text("S3"), text("London"), Value::Int(30)]),
+        ];
+        let sp_rows = vec![
+            row(vec![text("S1"), Value::Int(300)]),
+            row(vec![text("S1"), Value::Int(200)]),
+            row(vec![text("S2"), Value::Int(100)]),
+            row(vec![text("S4"), Value::Int(50)]),
+        ];
+        let p_rows = vec![
+            row(vec![Value::Int(1), text("London")]),
+            row(vec![Value::Int(2), text("Paris")]),
+        ];
+        let q_rows = vec![
+            row(vec![text("London"), Value::Int(7)]),
+            row(vec![text("Oslo"), Value::Int(8)]),
+        ];
+        let types = load_type_env(&mut db.pager).expect("types");
+        let mut env = Env::with_types(types);
+        env.insert_rel(
+            "S",
+            RelationValue::try_new(
+                heading(vec![
+                    ("sno", text_ty()),
+                    ("city", text_ty()),
+                    ("status", int_ty()),
+                ]),
+                s_rows.clone(),
+            )
+            .expect("S"),
+        )
+        .expect("S");
+        env.insert_rel(
+            "SP",
+            RelationValue::try_new(
+                heading(vec![("sno", text_ty()), ("qty", int_ty())]),
+                sp_rows.clone(),
+            )
+            .expect("SP"),
+        )
+        .expect("SP");
+        env.insert_rel(
+            "P",
+            RelationValue::try_new(
+                heading(vec![("id", int_ty()), ("city", text_ty())]),
+                p_rows.clone(),
+            )
+            .expect("P"),
+        )
+        .expect("P");
+        env.insert_rel(
+            "Q",
+            RelationValue::try_new(
+                heading(vec![("city", text_ty()), ("n", int_ty())]),
+                q_rows.clone(),
+            )
+            .expect("Q"),
+        )
+        .expect("Q");
+        let mut txn = db.begin().expect("begin");
+        load(&mut txn, "S", &s_rows);
+        load(&mut txn, "SP", &sp_rows);
+        load(&mut txn, "P", &p_rows);
+        load(&mut txn, "Q", &q_rows);
+        agree(
+            &mut txn,
+            &mut env,
+            "((S WHERE status >= 20) JOIN SP) { sno, qty }",
+        );
+        agree(&mut txn, &mut env, "S MATCHING SP");
+        agree(&mut txn, &mut env, "S NOT MATCHING SP");
+        agree(&mut txn, &mut env, "P JOIN Q");
+        agree(
+            &mut txn,
+            &mut env,
+            "((S WHERE NOT (status < 0)) JOIN (SP WHERE NOT (qty < 0))) { sno, qty }",
+        );
+        agree(&mut txn, &mut env, "S UNION (S { status, city, sno })");
+        agree(&mut txn, &mut env, "S MINUS (S { status, city, sno })");
+        agree(&mut txn, &mut env, "S INTERSECT (S { status, city, sno })");
+        agree(&mut txn, &mut env, "SP UNION SP");
+        agree(&mut txn, &mut env, "SP MINUS (SP WHERE qty = 50)");
+        agree(&mut txn, &mut env, "SP INTERSECT (SP WHERE sno = \"S1\")");
+        txn.rollback().expect("end");
+    }
+
+    #[test]
+    fn a_fault_on_either_join_input_is_reported() {
+        let (_tmp, mut db) = fresh();
+        exec(
+            &mut db,
+            "RELATION S { sno Text, city Text } { KEY { sno } };
+             RELATION E { city Text, n Int } { KEY { n } };
+             RELATION P { id Int, city Text } { KEY { id } };
+             RELATION Q { city Text, n Int } { KEY { n } };",
+        );
+        let mut txn = db.begin().expect("begin");
+        txn.insert("S", &row(vec![text("S1"), text("London")]))
+            .expect("S");
+        txn.insert("P", &row(vec![Value::Int(1), text("London")]))
+            .expect("P");
+        txn.insert("Q", &row(vec![text("London"), Value::Int(7)]))
+            .expect("Q");
+        for src in [
+            "(S WHERE 1 / 0 = 0) JOIN E",
+            "E JOIN (S WHERE 1 / 0 = 0)",
+            "(P WHERE 1 / 0 = 0) JOIN Q",
+            "Q JOIN (P WHERE 1 / 0 = 0)",
+        ] {
+            let err = must_err(txn.query(src).expect(src).collect());
+            assert_eq!(err.kind, ErrorKind::Arithmetic, "{src}");
+        }
+        txn.rollback().expect("end");
+    }
+
+    #[test]
+    fn hash_memory_stops_a_join_and_a_scan_still_runs() {
+        let tmp = TempDir::new();
+        let mut db = Database::open(
+            tmp.0.join("foo.rels"),
+            OpenOptions {
+                create: true,
+                hash_memory: 1,
+                ..OpenOptions::default()
+            },
+        )
+        .expect("create");
+        exec(
+            &mut db,
+            "RELATION P { id Int, city Text } { KEY { id } };
+             RELATION Q { city Text, n Int } { KEY { n } };",
+        );
+        let mut txn = db.begin().expect("begin");
+        txn.insert("P", &row(vec![Value::Int(1), text("London")]))
+            .expect("P");
+        txn.insert("Q", &row(vec![text("London"), Value::Int(7)]))
+            .expect("Q");
+        assert_eq!(
+            txn.query("P").expect("scan").collect().expect("scan").len(),
+            1
+        );
+        let err = must_err(txn.query("P JOIN Q").expect("join").collect());
+        assert_eq!(err.kind, ErrorKind::Limits(LimitKind::Memory));
+        assert_eq!(err.message, "hash memory is exhausted");
+        txn.rollback().expect("end");
+    }
+
+    #[test]
+    fn fuel_stops_a_cartesian_product() {
+        let tmp = TempDir::new();
+        let mut db = Database::open(
+            tmp.0.join("foo.rels"),
+            OpenOptions {
+                create: true,
+                fuel: 8,
+                ..OpenOptions::default()
+            },
+        )
+        .expect("create");
+        exec(
+            &mut db,
+            "RELATION A { a Int } { KEY { a } };
+             RELATION B { b Int } { KEY { b } };",
+        );
+        let mut txn = db.begin().expect("begin");
+        for id in 1..=3 {
+            txn.insert("A", &row(vec![Value::Int(id)])).expect("A");
+            txn.insert("B", &row(vec![Value::Int(id)])).expect("B");
+        }
+        let mut cur = txn.query("A JOIN B").expect("product");
+        let mut yielded = 0;
+        let err = loop {
+            match cur.next() {
+                Ok(Some(_)) => yielded += 1,
+                Ok(None) => panic!("product finished inside the fuel cap"),
+                Err(err) => break err,
+            }
+        };
+        assert!(yielded >= 1);
+        assert!(yielded < 9);
+        assert_eq!(err.kind, ErrorKind::Limits(LimitKind::Fuel));
+        drop(cur);
         txn.rollback().expect("end");
     }
 

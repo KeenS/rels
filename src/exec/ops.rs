@@ -1,12 +1,13 @@
 //! Streaming physical operators.
 //!
 //! `IndexScan`, `IndexLookup`, `Filter`, `Project`, `HashDistinct`, `Sort`,
-//! `Literal`, and `Empty` produce tuples. Every other operator returns
-//! [`ErrorKind::Unsupported`]. A stored tuple or a literal row spends one unit
-//! of fuel. Sort does not spend it again. It keeps encoded tuples up to
-//! `sort_memory`, then writes `{db}-tmp-{pid}-{seq}` runs and merges them.
-//! Dropping the cursor unlinks those runs. `IS` is evaluated by [`Filter`];
-//! it is not an index bound.
+//! join, semi, set operators, `Literal`, and `Empty` produce tuples. Extend,
+//! aggregate, group, and writers return [`ErrorKind::Unsupported`]. A stored
+//! tuple, a literal row, or a join or set output spends one unit of fuel. Sort
+//! does not spend it again. It keeps encoded tuples up to `sort_memory`, then
+//! writes `{db}-tmp-{pid}-{seq}` runs and merges them. Dropping the cursor
+//! unlinks those runs. Hash tables count encoded bytes against `hash_memory`
+//! and do not spill. `IS` is evaluated by [`Filter`]; it is not an index bound.
 //!
 //! [`ErrorKind::Unsupported`]: crate::error::ErrorKind::Unsupported
 //! [`Filter`]: crate::physical::PhysKind::Filter
@@ -24,7 +25,8 @@ use crate::catalog::{catalog_rows, layout_of, load_snapshot, spell_type};
 use crate::error::{Error, ErrorKind, LimitKind, Result};
 use crate::limits::MAX_TUPLE_BYTES;
 use crate::logical::{
-    BoundBool, BoundScalar, CatalogSnapshot, RelId, RelKind, TypeEnv, bind_query, lower, rewrite,
+    AttrRef, BoundBool, BoundScalar, CatalogSnapshot, RelId, RelKind, TypeEnv, bind_query, lower,
+    rewrite,
 };
 use crate::physical::{self, IndexStat, Order, PhysCatalog, PhysKind, PhysOp, RelStat};
 use crate::storage::btree::{self, tuple_count};
@@ -53,6 +55,8 @@ struct Ctx {
     db_path: PathBuf,
     /// Run files this cursor must unlink, including after an error.
     runs: Vec<PathBuf>,
+    hash_memory: usize,
+    hash_used: usize,
 }
 
 #[derive(Clone)]
@@ -117,7 +121,124 @@ enum Node {
         heading: Heading,
         state: Box<SortState>,
     },
+    HashJoin {
+        build: Box<Node>,
+        probe: Box<Node>,
+        on: Vec<(u16, u16)>,
+        build_is_left: bool,
+        state: Box<HashState>,
+    },
+    MergeJoin {
+        left: Box<Node>,
+        right: Box<Node>,
+        on: Vec<(u16, u16)>,
+        state: Box<MergeState>,
+    },
+    Nested {
+        left: Box<Node>,
+        right: Box<Node>,
+        state: Box<NestState>,
+    },
+    Semi {
+        outer: Box<Node>,
+        inner: Box<Node>,
+        on: Vec<(u16, u16)>,
+        anti: bool,
+        state: Box<SemiState>,
+    },
+    IndexJoin {
+        outer: Box<Node>,
+        outer_is_left: bool,
+        rel: RelId,
+        index: u32,
+        key: Vec<BoundScalar>,
+        shared_right: Vec<u16>,
+        lookup: bool,
+        state: Box<IndexState>,
+    },
+    IndexSemi {
+        outer: Box<Node>,
+        rel: RelId,
+        index: u32,
+        key: Vec<BoundScalar>,
+        lookup: bool,
+        anti: bool,
+    },
+    HashSet {
+        left: Box<Node>,
+        right: Box<Node>,
+        left_heading: Heading,
+        right_heading: Heading,
+        op: SetKind,
+        state: Box<SetState>,
+    },
     Empty,
+}
+
+struct HashState {
+    ready: bool,
+    map: HashMap<Vec<u8>, Vec<Tuple>>,
+    probe: Option<Tuple>,
+    matches: Vec<Tuple>,
+    pos: usize,
+}
+
+enum MergeState {
+    Scan {
+        left: Option<Tuple>,
+        right: Option<Tuple>,
+        primed: bool,
+    },
+    Emit {
+        lefts: Vec<Tuple>,
+        rights: Vec<Tuple>,
+        li: usize,
+        ri: usize,
+        next_left: Option<Tuple>,
+        next_right: Option<Tuple>,
+    },
+    DrainLeft,
+    DrainRight,
+    Done,
+}
+
+struct NestState {
+    right: Option<Vec<Tuple>>,
+    left: Option<Tuple>,
+    pos: usize,
+}
+
+struct SemiState {
+    keys: Option<HashSet<Vec<u8>>>,
+}
+
+struct IndexState {
+    outer: Option<Tuple>,
+    matches: Vec<Tuple>,
+    pos: usize,
+}
+
+#[derive(Clone, Copy)]
+enum SetKind {
+    Union,
+    Minus,
+    Intersect,
+}
+
+enum SetState {
+    Build,
+    /// `right` holds encoded right tuples. Union also keeps those tuples.
+    Left {
+        seen: HashSet<Vec<u8>>,
+        right: HashSet<Vec<u8>>,
+        extra: Vec<Tuple>,
+    },
+    Extra {
+        seen: HashSet<Vec<u8>>,
+        rows: Vec<Tuple>,
+        pos: usize,
+    },
+    Done,
 }
 
 enum SortState {
@@ -186,6 +307,7 @@ pub(crate) struct QueryLimits {
     pub(crate) fuel: u64,
     pub(crate) cancel: Arc<AtomicBool>,
     pub(crate) sort_memory: usize,
+    pub(crate) hash_memory: usize,
     pub(crate) db_path: PathBuf,
 }
 
@@ -249,6 +371,8 @@ fn open_query_in<'a, S: Storage>(
             sort_memory: limits.sort_memory,
             db_path: limits.db_path,
             runs: Vec::new(),
+            hash_memory: limits.hash_memory,
+            hash_used: 0,
         },
         root,
     })
@@ -399,12 +523,47 @@ fn index_ordinals<S: Storage>(
 
 fn check_supported(op: &PhysOp) -> Result<()> {
     supported(&op.kind)?;
-    match &op.kind {
+    for child in inputs(&op.kind) {
+        check_supported(child)?;
+    }
+    Ok(())
+}
+
+fn inputs(kind: &PhysKind) -> Vec<&PhysOp> {
+    match kind {
         PhysKind::Filter { input, .. }
         | PhysKind::Project { input, .. }
         | PhysKind::HashDistinct { input }
-        | PhysKind::Sort { input, .. } => check_supported(input),
-        _ => Ok(()),
+        | PhysKind::Sort { input, .. }
+        | PhysKind::IndexNestedLoop { outer: input, .. }
+        | PhysKind::IndexSemi { outer: input, .. }
+        | PhysKind::IndexAnti { outer: input, .. } => vec![input],
+        PhysKind::HashJoin { build, probe, .. }
+        | PhysKind::MergeJoin {
+            left: build,
+            right: probe,
+            ..
+        }
+        | PhysKind::NestedLoop {
+            left: build,
+            right: probe,
+        }
+        | PhysKind::HashUnion {
+            left: build,
+            right: probe,
+        }
+        | PhysKind::HashMinus {
+            left: build,
+            right: probe,
+        }
+        | PhysKind::HashIntersect {
+            left: build,
+            right: probe,
+        } => vec![build, probe],
+        PhysKind::HashSemi { outer, inner, .. } | PhysKind::HashAnti { outer, inner, .. } => {
+            vec![outer, inner]
+        }
+        _ => Vec::new(),
     }
 }
 
@@ -416,20 +575,20 @@ fn supported(kind: &PhysKind) -> Result<()> {
         | PhysKind::Project { .. }
         | PhysKind::HashDistinct { .. }
         | PhysKind::Sort { .. }
-        | PhysKind::Literal { .. }
-        | PhysKind::Empty => return Ok(()),
-        PhysKind::Extend { .. } => "extend",
-        PhysKind::HashJoin { .. }
+        | PhysKind::HashJoin { .. }
         | PhysKind::MergeJoin { .. }
         | PhysKind::IndexNestedLoop { .. }
         | PhysKind::NestedLoop { .. }
         | PhysKind::HashSemi { .. }
         | PhysKind::HashAnti { .. }
         | PhysKind::IndexSemi { .. }
-        | PhysKind::IndexAnti { .. } => "join",
-        PhysKind::HashUnion { .. }
+        | PhysKind::IndexAnti { .. }
+        | PhysKind::HashUnion { .. }
         | PhysKind::HashMinus { .. }
-        | PhysKind::HashIntersect { .. } => "set",
+        | PhysKind::HashIntersect { .. }
+        | PhysKind::Literal { .. }
+        | PhysKind::Empty => return Ok(()),
+        PhysKind::Extend { .. } => "extend",
         PhysKind::HashAggregate { .. } | PhysKind::StreamAggregate { .. } => "aggregate",
         PhysKind::Materialize { .. } | PhysKind::WithRead { .. } => "with",
         PhysKind::Group { .. }
@@ -507,6 +666,112 @@ fn build(op: &PhysOp) -> Result<Node> {
             input: Box::new(build(input)?),
             state: Box::new(SortState::Pending),
         },
+        PhysKind::HashJoin {
+            build: child,
+            probe,
+            on,
+            build_is_left,
+        } => Node::HashJoin {
+            build: Box::new(build(child)?),
+            probe: Box::new(build(probe)?),
+            on: on.clone(),
+            build_is_left: *build_is_left,
+            state: Box::new(HashState {
+                ready: false,
+                map: HashMap::new(),
+                probe: None,
+                matches: Vec::new(),
+                pos: 0,
+            }),
+        },
+        PhysKind::MergeJoin { left, right, on } => Node::MergeJoin {
+            left: Box::new(build(left)?),
+            right: Box::new(build(right)?),
+            on: on.clone(),
+            state: Box::new(MergeState::Scan {
+                left: None,
+                right: None,
+                primed: false,
+            }),
+        },
+        PhysKind::NestedLoop { left, right } => Node::Nested {
+            left: Box::new(build(left)?),
+            right: Box::new(build(right)?),
+            state: Box::new(NestState {
+                right: None,
+                left: None,
+                pos: 0,
+            }),
+        },
+        PhysKind::HashSemi { outer, inner, on } => Node::Semi {
+            outer: Box::new(build(outer)?),
+            inner: Box::new(build(inner)?),
+            on: on.clone(),
+            anti: false,
+            state: Box::new(SemiState { keys: None }),
+        },
+        PhysKind::HashAnti { outer, inner, on } => Node::Semi {
+            outer: Box::new(build(outer)?),
+            inner: Box::new(build(inner)?),
+            on: on.clone(),
+            anti: true,
+            state: Box::new(SemiState { keys: None }),
+        },
+        PhysKind::IndexNestedLoop {
+            outer,
+            outer_is_left,
+            rel,
+            index,
+            key,
+            inner_attrs,
+            lookup,
+        } => Node::IndexJoin {
+            outer: Box::new(build(outer)?),
+            outer_is_left: *outer_is_left,
+            rel: *rel,
+            index: *index,
+            key: key.clone(),
+            shared_right: shared_right(*outer_is_left, inner_attrs, key),
+            lookup: *lookup,
+            state: Box::new(IndexState {
+                outer: None,
+                matches: Vec::new(),
+                pos: 0,
+            }),
+        },
+        PhysKind::IndexSemi {
+            outer,
+            rel,
+            index,
+            key,
+            lookup,
+            ..
+        } => Node::IndexSemi {
+            outer: Box::new(build(outer)?),
+            rel: *rel,
+            index: *index,
+            key: key.clone(),
+            lookup: *lookup,
+            anti: false,
+        },
+        PhysKind::IndexAnti {
+            outer,
+            rel,
+            index,
+            key,
+            lookup,
+            ..
+        } => Node::IndexSemi {
+            outer: Box::new(build(outer)?),
+            rel: *rel,
+            index: *index,
+            key: key.clone(),
+            lookup: *lookup,
+            anti: true,
+        },
+        PhysKind::HashUnion { left, right } => hash_set(left, right, SetKind::Union)?,
+        PhysKind::HashMinus { left, right } => hash_set(left, right, SetKind::Minus)?,
+        PhysKind::HashIntersect { left, right } => hash_set(left, right, SetKind::Intersect)?,
         PhysKind::Empty => Node::Empty,
         _ => return Err(internal("operator")),
     })
@@ -572,8 +837,653 @@ fn step<S: Storage>(pager: &mut Pager<S>, ctx: &mut Ctx, node: &mut Node) -> Res
             heading,
             state,
         } => sort_next(pager, ctx, input, keys, heading, state),
+        Node::HashJoin {
+            build,
+            probe,
+            on,
+            build_is_left,
+            state,
+        } => hash_join_next(pager, ctx, build, probe, on, *build_is_left, state),
+        Node::MergeJoin {
+            left,
+            right,
+            on,
+            state,
+        } => merge_join_next(pager, ctx, left, right, on, state),
+        Node::Nested { left, right, state } => nested_next(pager, ctx, left, right, state),
+        Node::Semi {
+            outer,
+            inner,
+            on,
+            anti,
+            state,
+        } => semi_next(pager, ctx, outer, inner, on, *anti, state),
+        Node::IndexJoin {
+            outer,
+            outer_is_left,
+            rel,
+            index,
+            key,
+            shared_right,
+            lookup,
+            state,
+        } => index_join_next(
+            pager,
+            ctx,
+            outer,
+            IndexProbe {
+                outer_is_left: *outer_is_left,
+                rel: *rel,
+                index: *index,
+                key,
+                shared_right,
+                lookup: *lookup,
+            },
+            state,
+        ),
+        Node::IndexSemi {
+            outer,
+            rel,
+            index,
+            key,
+            lookup,
+            anti,
+        } => index_semi_next(
+            pager,
+            ctx,
+            outer,
+            IndexProbe {
+                outer_is_left: true,
+                rel: *rel,
+                index: *index,
+                key,
+                shared_right: &[],
+                lookup: *lookup,
+            },
+            *anti,
+        ),
+        Node::HashSet {
+            left,
+            right,
+            left_heading,
+            right_heading,
+            op,
+            state,
+        } => set_next(
+            pager,
+            ctx,
+            left,
+            right,
+            SetSpec {
+                left_heading,
+                right_heading,
+                op: *op,
+            },
+            state,
+        ),
         Node::Empty => Ok(None),
     }
+}
+
+fn hash_set(left: &PhysOp, right: &PhysOp, op: SetKind) -> Result<Node> {
+    Ok(Node::HashSet {
+        left_heading: left.heading.clone(),
+        right_heading: right.heading.clone(),
+        left: Box::new(build(left)?),
+        right: Box::new(build(right)?),
+        op,
+        state: Box::new(SetState::Build),
+    })
+}
+
+struct IndexProbe<'a> {
+    outer_is_left: bool,
+    rel: RelId,
+    index: u32,
+    key: &'a [BoundScalar],
+    shared_right: &'a [u16],
+    lookup: bool,
+}
+
+struct SetSpec<'a> {
+    left_heading: &'a Heading,
+    right_heading: &'a Heading,
+    op: SetKind,
+}
+
+fn hash_join_next<S: Storage>(
+    pager: &mut Pager<S>,
+    ctx: &mut Ctx,
+    build: &mut Node,
+    probe: &mut Node,
+    on: &[(u16, u16)],
+    build_is_left: bool,
+    state: &mut HashState,
+) -> Result<Option<Tuple>> {
+    let build_ords = if build_is_left {
+        left_ords(on)
+    } else {
+        right_ords(on)
+    };
+    let probe_ords = if build_is_left {
+        right_ords(on)
+    } else {
+        left_ords(on)
+    };
+    if !state.ready {
+        while let Some(tuple) = step(pager, ctx, build)? {
+            let key = key_bytes(&tuple, &build_ords)?;
+            let payload = encode_tuple(&tuple)?;
+            remember(ctx, key.len() + payload.len())?;
+            state.map.entry(key).or_default().push(tuple);
+        }
+        state.ready = true;
+    }
+    let shared = right_ords(on);
+    loop {
+        if state.pos >= state.matches.len() {
+            let Some(tuple) = step(pager, ctx, probe)? else {
+                return Ok(None);
+            };
+            let key = key_bytes(&tuple, &probe_ords)?;
+            let matches = state.map.get(&key).cloned().unwrap_or_default();
+            state.probe = Some(tuple);
+            state.matches = matches;
+            state.pos = 0;
+        }
+        if state.pos >= state.matches.len() {
+            continue;
+        }
+        let probe_tuple = state.probe.clone().ok_or_else(|| internal("join"))?;
+        let build_tuple = state.matches[state.pos].clone();
+        let tuple = if build_is_left {
+            joined(&build_tuple, &probe_tuple, &shared)?
+        } else {
+            joined(&probe_tuple, &build_tuple, &shared)?
+        };
+        charge(ctx)?;
+        state.pos += 1;
+        return Ok(Some(tuple));
+    }
+}
+
+fn merge_join_next<S: Storage>(
+    pager: &mut Pager<S>,
+    ctx: &mut Ctx,
+    left: &mut Node,
+    right: &mut Node,
+    on: &[(u16, u16)],
+    state: &mut MergeState,
+) -> Result<Option<Tuple>> {
+    let shared = right_ords(on);
+    loop {
+        let current = std::mem::replace(state, MergeState::Done);
+        match current {
+            MergeState::Scan {
+                left: mut left_row,
+                right: mut right_row,
+                primed,
+            } => {
+                if !primed {
+                    left_row = step(pager, ctx, left)?;
+                    right_row = step(pager, ctx, right)?;
+                }
+                match (left_row, right_row) {
+                    (None, None) => *state = MergeState::Done,
+                    (None, Some(_)) => *state = MergeState::DrainRight,
+                    (Some(_), None) => *state = MergeState::DrainLeft,
+                    (Some(left_row), Some(right_row)) => {
+                        let order = cmp_join(&left_row, &right_row, on)?;
+                        if order == Ordering::Less {
+                            *state = MergeState::Scan {
+                                left: step(pager, ctx, left)?,
+                                right: Some(right_row),
+                                primed: true,
+                            };
+                        } else if order == Ordering::Greater {
+                            *state = MergeState::Scan {
+                                left: Some(left_row),
+                                right: step(pager, ctx, right)?,
+                                primed: true,
+                            };
+                        } else {
+                            let key = key_values(&left_row, &left_ords(on))?;
+                            let (lefts, next_left) =
+                                take_group(pager, ctx, left, left_row, &left_ords(on), &key)?;
+                            let (rights, next_right) =
+                                take_group(pager, ctx, right, right_row, &right_ords(on), &key)?;
+                            *state = MergeState::Emit {
+                                lefts,
+                                rights,
+                                li: 0,
+                                ri: 0,
+                                next_left,
+                                next_right,
+                            };
+                        }
+                    }
+                }
+            }
+            MergeState::Emit {
+                lefts,
+                rights,
+                li,
+                ri,
+                next_left,
+                next_right,
+            } => {
+                if li >= lefts.len() {
+                    *state = MergeState::Scan {
+                        left: next_left,
+                        right: next_right,
+                        primed: true,
+                    };
+                    continue;
+                }
+                let tuple = joined(&lefts[li], &rights[ri], &shared)?;
+                let mut next_ri = ri + 1;
+                let mut next_li = li;
+                if next_ri >= rights.len() {
+                    next_ri = 0;
+                    next_li += 1;
+                }
+                *state = MergeState::Emit {
+                    lefts,
+                    rights,
+                    li,
+                    ri,
+                    next_left,
+                    next_right,
+                };
+                charge(ctx)?;
+                if let MergeState::Emit { li, ri, .. } = state {
+                    *li = next_li;
+                    *ri = next_ri;
+                }
+                return Ok(Some(tuple));
+            }
+            MergeState::DrainLeft => {
+                if step(pager, ctx, left)?.is_none() {
+                    *state = MergeState::Done;
+                } else {
+                    *state = MergeState::DrainLeft;
+                }
+            }
+            MergeState::DrainRight => {
+                if step(pager, ctx, right)?.is_none() {
+                    *state = MergeState::Done;
+                } else {
+                    *state = MergeState::DrainRight;
+                }
+            }
+            MergeState::Done => return Ok(None),
+        }
+    }
+}
+
+fn take_group<S: Storage>(
+    pager: &mut Pager<S>,
+    ctx: &mut Ctx,
+    input: &mut Node,
+    first: Tuple,
+    ords: &[u16],
+    key: &[Value],
+) -> Result<(Vec<Tuple>, Option<Tuple>)> {
+    let mut group = vec![first];
+    loop {
+        match step(pager, ctx, input)? {
+            None => return Ok((group, None)),
+            Some(tuple) => {
+                if key_values(&tuple, ords)? == key {
+                    group.push(tuple);
+                } else {
+                    return Ok((group, Some(tuple)));
+                }
+            }
+        }
+    }
+}
+
+fn nested_next<S: Storage>(
+    pager: &mut Pager<S>,
+    ctx: &mut Ctx,
+    left: &mut Node,
+    right: &mut Node,
+    state: &mut NestState,
+) -> Result<Option<Tuple>> {
+    if state.right.is_none() {
+        let mut rows = Vec::new();
+        while let Some(tuple) = step(pager, ctx, right)? {
+            rows.push(tuple);
+        }
+        state.right = Some(rows);
+    }
+    loop {
+        if state.left.is_none() {
+            match step(pager, ctx, left)? {
+                None => return Ok(None),
+                Some(tuple) => {
+                    state.left = Some(tuple);
+                    state.pos = 0;
+                }
+            }
+        }
+        let right_len = state.right.as_ref().map(Vec::len).unwrap_or(0);
+        if state.pos >= right_len {
+            state.left = None;
+            continue;
+        }
+        let right_tuple = state
+            .right
+            .as_ref()
+            .and_then(|rows| rows.get(state.pos))
+            .cloned()
+            .ok_or_else(|| internal("join"))?;
+        let left_tuple = state.left.clone().ok_or_else(|| internal("join"))?;
+        let tuple = joined(&left_tuple, &right_tuple, &[])?;
+        charge(ctx)?;
+        state.pos += 1;
+        return Ok(Some(tuple));
+    }
+}
+
+fn semi_next<S: Storage>(
+    pager: &mut Pager<S>,
+    ctx: &mut Ctx,
+    outer: &mut Node,
+    inner: &mut Node,
+    on: &[(u16, u16)],
+    anti: bool,
+    state: &mut SemiState,
+) -> Result<Option<Tuple>> {
+    if state.keys.is_none() {
+        let mut keys = HashSet::new();
+        let ords = right_ords(on);
+        while let Some(tuple) = step(pager, ctx, inner)? {
+            let key = key_bytes(&tuple, &ords)?;
+            let len = key.len();
+            if keys.insert(key) {
+                remember(ctx, len)?;
+            }
+        }
+        state.keys = Some(keys);
+    }
+    let ords = left_ords(on);
+    while let Some(tuple) = step(pager, ctx, outer)? {
+        let key = key_bytes(&tuple, &ords)?;
+        let found = state.keys.as_ref().is_some_and(|keys| keys.contains(&key));
+        if found != anti {
+            charge(ctx)?;
+            return Ok(Some(tuple));
+        }
+    }
+    Ok(None)
+}
+
+fn index_join_next<S: Storage>(
+    pager: &mut Pager<S>,
+    ctx: &mut Ctx,
+    outer: &mut Node,
+    probe: IndexProbe<'_>,
+    state: &mut IndexState,
+) -> Result<Option<Tuple>> {
+    loop {
+        if state.outer.is_none() || state.pos >= state.matches.len() {
+            let Some(tuple) = step(pager, ctx, outer)? else {
+                return Ok(None);
+            };
+            let values = outer_values(ctx, &tuple, probe.key)?;
+            let matches = index_matches(pager, ctx, probe.rel, probe.index, &values, probe.lookup)?;
+            state.outer = Some(tuple);
+            state.matches = matches;
+            state.pos = 0;
+        }
+        if state.pos >= state.matches.len() {
+            state.outer = None;
+            continue;
+        }
+        let outer_tuple = state.outer.clone().ok_or_else(|| internal("join"))?;
+        let inner_tuple = state.matches[state.pos].clone();
+        let tuple = if probe.outer_is_left {
+            joined(&outer_tuple, &inner_tuple, probe.shared_right)?
+        } else {
+            joined(&inner_tuple, &outer_tuple, probe.shared_right)?
+        };
+        charge(ctx)?;
+        state.pos += 1;
+        return Ok(Some(tuple));
+    }
+}
+
+fn index_semi_next<S: Storage>(
+    pager: &mut Pager<S>,
+    ctx: &mut Ctx,
+    outer: &mut Node,
+    probe: IndexProbe<'_>,
+    anti: bool,
+) -> Result<Option<Tuple>> {
+    while let Some(tuple) = step(pager, ctx, outer)? {
+        let values = outer_values(ctx, &tuple, probe.key)?;
+        let matches = index_matches(pager, ctx, probe.rel, probe.index, &values, probe.lookup)?;
+        if !matches.is_empty() != anti {
+            charge(ctx)?;
+            return Ok(Some(tuple));
+        }
+    }
+    Ok(None)
+}
+
+fn set_next<S: Storage>(
+    pager: &mut Pager<S>,
+    ctx: &mut Ctx,
+    left: &mut Node,
+    right: &mut Node,
+    spec: SetSpec<'_>,
+    state: &mut SetState,
+) -> Result<Option<Tuple>> {
+    loop {
+        let current = std::mem::replace(state, SetState::Done);
+        match current {
+            SetState::Build => {
+                let mut keys = HashSet::new();
+                let mut extra = Vec::new();
+                while let Some(tuple) = step(pager, ctx, right)? {
+                    let aligned = align(spec.right_heading, &tuple, spec.left_heading)?;
+                    let key = encode_tuple_key(aligned.values())?;
+                    if keys.insert(key.clone()) {
+                        let mut bytes = key.len();
+                        if matches!(spec.op, SetKind::Union) {
+                            bytes = bytes.saturating_add(encode_tuple(&aligned)?.len());
+                            extra.push(aligned);
+                        }
+                        remember(ctx, bytes)?;
+                    }
+                }
+                *state = SetState::Left {
+                    seen: HashSet::new(),
+                    right: keys,
+                    extra,
+                };
+            }
+            SetState::Left {
+                mut seen,
+                right,
+                extra,
+            } => {
+                if let Some(tuple) = step(pager, ctx, left)? {
+                    let key = encode_tuple_key(tuple.values())?;
+                    let fresh = seen.insert(key.clone());
+                    if fresh {
+                        remember(ctx, key.len())?;
+                    }
+                    let keep = match spec.op {
+                        SetKind::Union => fresh,
+                        SetKind::Minus => fresh && !right.contains(&key),
+                        SetKind::Intersect => fresh && right.contains(&key),
+                    };
+                    *state = SetState::Left { seen, right, extra };
+                    if keep {
+                        charge(ctx)?;
+                        return Ok(Some(tuple));
+                    }
+                } else if matches!(spec.op, SetKind::Union) {
+                    *state = SetState::Extra {
+                        seen,
+                        rows: extra,
+                        pos: 0,
+                    };
+                } else {
+                    *state = SetState::Done;
+                }
+            }
+            SetState::Extra { seen, rows, pos } => {
+                if pos >= rows.len() {
+                    *state = SetState::Done;
+                    return Ok(None);
+                }
+                let tuple = rows[pos].clone();
+                let key = encode_tuple_key(tuple.values())?;
+                let fresh = !seen.contains(&key);
+                *state = SetState::Extra {
+                    seen,
+                    rows,
+                    pos: pos + 1,
+                };
+                if fresh {
+                    charge(ctx)?;
+                    return Ok(Some(tuple));
+                }
+            }
+            SetState::Done => return Ok(None),
+        }
+    }
+}
+
+fn index_matches<S: Storage>(
+    pager: &mut Pager<S>,
+    ctx: &mut Ctx,
+    rel: RelId,
+    index: u32,
+    values: &[Value],
+    lookup: bool,
+) -> Result<Vec<Tuple>> {
+    let encoded = encode_tuple_key(values)?;
+    let rel = stored(ctx, rel)?;
+    let index = index_of(&rel, index)?;
+    if lookup {
+        let Some(payload) = btree::get(pager, index.root, &encoded)? else {
+            return Ok(Vec::new());
+        };
+        let tuple = tuple_from(&rel, index.clustered, pager, &payload)?;
+        charge(ctx)?;
+        return Ok(vec![tuple]);
+    }
+    let records = btree::scan(pager, index.root)?;
+    let mut rows = Vec::new();
+    for (key, payload) in records {
+        if !in_bounds(&key, Some(&encoded), true, Some(&encoded), true) {
+            continue;
+        }
+        let tuple = tuple_from(&rel, index.clustered, pager, &payload)?;
+        charge(ctx)?;
+        rows.push(tuple);
+    }
+    Ok(rows)
+}
+
+fn outer_values(ctx: &mut Ctx, tuple: &Tuple, key: &[BoundScalar]) -> Result<Vec<Value>> {
+    let mut values = Vec::with_capacity(key.len());
+    for scalar in key {
+        match scalar {
+            BoundScalar::Attr(AttrRef { input: 0, ordinal }) => {
+                values.push(slot(tuple, *ordinal)?.clone());
+            }
+            other => values.push(eval_scalar(&mut ctx.types, &ctx.params, other)?),
+        }
+    }
+    Ok(values)
+}
+
+fn shared_right(outer_is_left: bool, inner_attrs: &[u16], key: &[BoundScalar]) -> Vec<u16> {
+    if outer_is_left {
+        return inner_attrs.to_vec();
+    }
+    key.iter()
+        .filter_map(|scalar| match scalar {
+            BoundScalar::Attr(AttrRef { ordinal, .. }) => Some(*ordinal),
+            _ => None,
+        })
+        .collect()
+}
+
+fn joined(left: &Tuple, right: &Tuple, shared_right: &[u16]) -> Result<Tuple> {
+    let mut values = left.values().to_vec();
+    for (index, value) in right.values().iter().enumerate() {
+        let ord = u16::try_from(index).map_err(|_| internal("ordinal"))?;
+        if shared_right.contains(&ord) {
+            continue;
+        }
+        values.push(value.clone());
+    }
+    Ok(Tuple::new(values))
+}
+
+fn align(from: &Heading, tuple: &Tuple, to: &Heading) -> Result<Tuple> {
+    let mut values = Vec::with_capacity(to.len());
+    for attr in to.attrs() {
+        let source = from.get(&attr.name).ok_or_else(|| internal("heading"))?;
+        values.push(slot(tuple, source.ordinal)?.clone());
+    }
+    Ok(Tuple::new(values))
+}
+
+fn left_ords(on: &[(u16, u16)]) -> Vec<u16> {
+    on.iter().map(|(ord, _)| *ord).collect()
+}
+
+fn right_ords(on: &[(u16, u16)]) -> Vec<u16> {
+    on.iter().map(|(_, ord)| *ord).collect()
+}
+
+fn key_values(tuple: &Tuple, ords: &[u16]) -> Result<Vec<Value>> {
+    let mut values = Vec::with_capacity(ords.len());
+    for ord in ords {
+        values.push(slot(tuple, *ord)?.clone());
+    }
+    Ok(values)
+}
+
+fn key_bytes(tuple: &Tuple, ords: &[u16]) -> Result<Vec<u8>> {
+    encode_tuple_key(&key_values(tuple, ords)?)
+}
+
+fn cmp_join(left: &Tuple, right: &Tuple, on: &[(u16, u16)]) -> Result<Ordering> {
+    for &(left_ord, right_ord) in on {
+        let order = slot(left, left_ord)?.cmp(slot(right, right_ord)?);
+        if order != Ordering::Equal {
+            return Ok(order);
+        }
+    }
+    Ok(Ordering::Equal)
+}
+
+fn slot(tuple: &Tuple, ord: u16) -> Result<&Value> {
+    tuple
+        .values()
+        .get(usize::from(ord))
+        .ok_or_else(|| internal("ordinal"))
+}
+
+fn remember(ctx: &mut Ctx, bytes: usize) -> Result<()> {
+    let used = ctx.hash_used.saturating_add(bytes);
+    if used > ctx.hash_memory {
+        return Err(Error::new(
+            ErrorKind::Limits(LimitKind::Memory),
+            "hash memory is exhausted",
+        ));
+    }
+    ctx.hash_used = used;
+    Ok(())
 }
 
 fn sort_next<S: Storage>(
