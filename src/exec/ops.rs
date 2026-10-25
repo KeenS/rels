@@ -30,7 +30,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 
-use crate::ast::{RelCmpOp, RelExpr, Write as AstWrite};
+use crate::ast::{RelCmpOp, RelExpr, Statement, Write as AstWrite};
 use crate::catalog::{
     catalog_rows, delete_key, get_key, insert_tuple, layout_of, load_snapshot, probe_index,
     replace_relation, scan_rel, spell_type,
@@ -506,6 +506,46 @@ pub(crate) fn plan_write<S: Storage>(
         types: snap.types,
         op,
     })
+}
+
+/// Plan a query or a write and return the explain relation. This does not execute it.
+///
+/// `CHECK`, DDL, and a nested `EXPLAIN` stay unsupported. A writer is planned
+/// here even though a query cursor rejects one.
+pub(crate) fn explain_statement<S: Storage>(
+    pager: &mut Pager<S>,
+    statement: &Statement,
+) -> Result<RelationValue> {
+    match statement {
+        Statement::Expr(expr) => {
+            let mut snap = load_snapshot(pager)?;
+            snap.params.clear();
+            let (bound, _) = bind_query_infer(&mut snap, expr)?;
+            explain_bound(pager, &snap, &bound)
+        }
+        Statement::Writes(arms) => {
+            let mut snap = load_snapshot(pager)?;
+            snap.params.clear();
+            let (bound, _) = bind_writes_infer(&mut snap, arms)?;
+            explain_bound(pager, &snap, &bound)
+        }
+        _ => Err(Error::new(
+            ErrorKind::Unsupported("explain"),
+            "explain is not implemented",
+        )),
+    }
+}
+
+fn explain_bound<S: Storage>(
+    pager: &mut Pager<S>,
+    snap: &CatalogSnapshot,
+    bound: &Bound,
+) -> Result<RelationValue> {
+    let lowered = lower(bound)?;
+    let rewritten = rewrite(&lowered)?;
+    let catalog = phys_catalog(pager, snap)?;
+    let plan = physical::plan(&rewritten, &catalog)?;
+    physical::explain(&rewritten, &plan, &catalog)
 }
 
 /// Run a plan that was built earlier. Roots are read again.

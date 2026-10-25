@@ -10,5 +10,5 @@ mod ops;
 pub(crate) use ops::open_query_sorted;
 pub(crate) use ops::{
     QueryCursor, QueryLimits, check_database, check_params, execute_planned_write, execute_write,
-    open_planned, open_query, plan_query, plan_write,
+    explain_statement, open_planned, open_query, plan_query, plan_write,
 };

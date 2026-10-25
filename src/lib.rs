@@ -1,8 +1,11 @@
 //! Embedded relational database. Relations are sets of named tuples.
+//!
+//! The file format is unstable before 0.2.0. A logical dump is the migration path.
 
 pub mod ast;
 pub mod builder;
 pub(crate) mod catalog;
+mod dump;
 pub mod error;
 pub(crate) mod exec;
 pub mod limits;
@@ -20,5 +23,5 @@ pub use storage::wal::SyncMode;
 pub use txn::{CancelToken, Cursor, Database, OpenOptions, Outcome, Prepared, Txn};
 pub use value::{Attribute, Heading, Ident, RelationValue, Tuple, TypeRef, Value};
 
-/// Crate version. The CLI prints this until the real commands exist.
+/// Crate version.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

@@ -1319,7 +1319,12 @@ fn classify_cmp(left: &BoundScalar, op: CmpOp, right: &BoundScalar) -> Piece {
 }
 
 fn is_bound(scalar: &BoundScalar) -> bool {
-    matches!(scalar, BoundScalar::Lit(_) | BoundScalar::Param(_))
+    match scalar {
+        BoundScalar::Lit(_) | BoundScalar::Param(_) => true,
+        // `Sno("S1")` and `Sno($1)` are constants. The lookup evaluates them.
+        BoundScalar::Selector { arg, .. } => is_bound(arg),
+        _ => false,
+    }
 }
 
 fn and_all(preds: Vec<BoundBool>) -> Option<BoundBool> {
@@ -2174,6 +2179,28 @@ mod tests {
             other => panic!("lookup, got {}", kind_name(other)),
         }
         assert_eq!(plan.est_rows, 1);
+
+        let selected = leaf(
+            names(&["a", "b"]),
+            Some(vec![vec![0]]),
+            OpKind::Restrict {
+                input: Box::new(get(1, &["a", "b"], &[&[0]])),
+                pred: eq(
+                    0,
+                    BoundScalar::Selector {
+                        type_id: 1,
+                        arg: Box::new(lit(1)),
+                    },
+                ),
+            },
+        );
+        let plan = planned(&selected, &catalog);
+        match &plan.kind {
+            PhysKind::IndexLookup { key, .. } => {
+                assert!(matches!(key.as_slice(), [BoundScalar::Selector { .. }]));
+            }
+            other => panic!("selector lookup, got {}", kind_name(other)),
+        }
 
         let ranged = leaf(
             names(&["a", "b"]),

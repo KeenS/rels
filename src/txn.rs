@@ -120,6 +120,23 @@ impl Default for OpenOptions {
 
 /// One open database. `Send` and not `Sync`: the lock is not a mutex.
 ///
+/// `open` takes an advisory exclusive [`std::fs::File::try_lock`]. One process
+/// holds that lock, and one transaction runs at a time.
+///
+/// [`OpenOptions`] defaults to [`SyncMode::Full`].
+///
+/// [`Drop`] does not checkpoint and does not unlink the WAL. The next `open`
+/// recovers that file. [`Database::close`] checkpoints, unlinks a zero-length
+/// WAL, and does not write page 0.
+///
+/// The file format is unstable before 0.2.0. A logical dump is the migration path.
+///
+/// v1 enforces keys and inclusion dependencies. It stores a general boolean
+/// `CONSTRAINT` and does not evaluate it.
+///
+/// Putting untrusted text in [`Database::execute_script`] `src` is injection.
+/// Pass scalars as parameters.
+///
 /// ```compile_fail,E0277
 /// fn assert_sync<T: Sync>() {}
 /// assert_sync::<rels::Database>();
@@ -318,6 +335,26 @@ impl Database {
         Ok(())
     }
 
+    /// Logical dump script.
+    ///
+    /// The script is types, empty base relations, indexes, constraints, one
+    /// assignment of every base relation in `rel_id` order, then views. Load it
+    /// with [`Self::execute_script`] on an empty database. A tuple or relation
+    /// value has no literal.
+    pub fn dump(&mut self) -> Result<String> {
+        self.guard()?;
+        crate::dump::script(&mut self.pager)
+    }
+
+    /// Canonical literal for `relation`. Sums and possreps use the open catalog.
+    ///
+    /// An empty heading is `TABLE_DEE` or `TABLE_DUM`. A tuple or relation field
+    /// has no literal.
+    pub fn format_relation(&mut self, relation: &RelationValue) -> Result<String> {
+        self.guard()?;
+        crate::dump::format_relation(&mut self.pager, relation)
+    }
+
     /// Checkpoint, then copy the main file to `dest` with mode `0o600`.
     ///
     /// The WAL is not copied: checkpoint truncated it to length 0. Restoring
@@ -473,8 +510,9 @@ impl<'db> Txn<'db> {
     /// A query is collected into [`Outcome::Relation`]. A single-target write
     /// and a multiple assignment report how many tuples they inserted, deleted,
     /// and updated. Inclusion dependencies are checked after each write is
-    /// installed. `CHECK DATABASE` returns a relation of faults. `EXPLAIN` is
-    /// rejected. A general boolean `CONSTRAINT` is not evaluated.
+    /// installed. `CHECK DATABASE` returns a relation of faults. `EXPLAIN` of a
+    /// query or a write returns a relation of the plan. `EXPLAIN` of any other
+    /// statement is rejected. A general boolean `CONSTRAINT` is not evaluated.
     pub fn execute_ast(&mut self, program: &Program) -> Result<Vec<Outcome>> {
         let mut outcomes = Vec::with_capacity(program.statements.len());
         for statement in &program.statements {
@@ -515,10 +553,10 @@ impl<'db> Txn<'db> {
                 let relation = exec::check_database(&mut self.db.pager)?;
                 Ok((Outcome::Relation(relation), 0))
             }
-            Statement::Explain(_) => Err(Error::new(
-                ErrorKind::Unsupported("explain"),
-                "explain is not implemented",
-            )),
+            Statement::Explain(inner) => {
+                let relation = exec::explain_statement(&mut self.db.pager, inner)?;
+                Ok((Outcome::Relation(relation), 0))
+            }
             other => {
                 catalog::execute_statement(&mut self.db.pager, other)?;
                 Ok((Outcome::Ack { rows_written: 0 }, 0))
@@ -3341,10 +3379,24 @@ mod tests {
             [Outcome::Relation(rel)] => assert!(rel.is_empty(), "{rel:?}"),
             other => panic!("check, got {other:?}"),
         }
-        assert_eq!(
-            run_err(&mut txn, "EXPLAIN S;").kind,
-            ErrorKind::Unsupported("explain")
-        );
+        match &run(&mut txn, "EXPLAIN S;")[..] {
+            [Outcome::Relation(rel)] => assert!(
+                rel.iter().any(|tuple| {
+                    matches!(tuple.values().get(2), Some(Value::Text(op)) if op == "IndexScan")
+                }),
+                "{rel:?}"
+            ),
+            other => panic!("explain, got {other:?}"),
+        }
+        match &run(&mut txn, "EXPLAIN DELETE S WHERE id = 1;")[..] {
+            [Outcome::Relation(rel)] => assert!(
+                rel.iter().any(|tuple| {
+                    matches!(tuple.values().get(1), Some(Value::Text(kind)) if kind == "physical")
+                }),
+                "{rel:?}"
+            ),
+            other => panic!("explain write, got {other:?}"),
+        }
         match &run(&mut txn, "S;")[..] {
             [Outcome::Relation(rel)] => assert!(rel.is_empty()),
             other => panic!("query, got {other:?}"),
