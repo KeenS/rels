@@ -1,8 +1,10 @@
 //! Bound-algebra oracle.
 //!
 //! [`interpret`] binds a [`RelExpr`] and evaluates the [`Bound`] tree. One path
-//! serves the tests. A `CASE` that matches no arm returns [`ErrorKind::Internal`].
-//! Bind rejects a case that is not exhaustive, so that path is only a safety net.
+//! serves the tests. [`interpret_writes`] lowers sugar writes and runs every arm
+//! against the pre-statement snapshot. A `CASE` that matches no arm returns
+//! [`ErrorKind::Internal`]. Bind rejects a case that is not exhaustive, so that
+//! path is only a safety net.
 //!
 //! [`RelExpr`]: crate::ast::RelExpr
 //! [`Bound`]: crate::logical::Bound
@@ -14,12 +16,13 @@
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use crate::ast::{AggFunc, BinOp, BoolExpr, CmpOp, RelCmpOp, RelExpr, TypeDef, UnaryOp};
+use crate::ast::{AggFunc, BinOp, BoolExpr, CmpOp, RelCmpOp, RelExpr, TypeDef, UnaryOp, Write};
 use crate::error::{ConstraintKind, Error, ErrorKind, LimitKind, Result};
 use crate::limits::{MAX_TUPLE_BYTES, MAX_VALUE_NESTING};
 use crate::logical::{
     AttrRef, Bound, BoundAgg, BoundBool, BoundCaseArm, BoundCaseBody, BoundKind, BoundPattern,
-    BoundScalar, CatalogSnapshot, RelId, RelKind, StoredRel, TypeEnv, bind_constraint, bind_query,
+    BoundScalar, CatalogSnapshot, Op, OpKind, RelId, RelKind, StoredRel, TypeEnv, bind_constraint,
+    bind_query, bind_writes, lower,
 };
 use crate::value::{Heading, Ident, RelationValue, Tuple, TypeRef, Value};
 
@@ -114,6 +117,47 @@ pub fn interpret(env: &mut Env, expr: &RelExpr) -> Result<RelationValue> {
         withs: Vec::new(),
     };
     ev.eval_bound(&bound, 0)
+}
+
+/// Run one write statement. Every arm reads the relations as they were before
+/// the statement, and a failure installs nothing. One target returns that
+/// relation. Several targets return `TABLE_DUM`.
+pub fn interpret_writes(env: &mut Env, writes: &[Write]) -> Result<RelationValue> {
+    let (rels, by_id) = catalog(env)?;
+    let params = param_types(env)?;
+    let mut snap = CatalogSnapshot {
+        rels,
+        types: env.types.clone(),
+        params,
+    };
+    let bound = bind_writes(&mut snap, writes);
+    env.types = snap.types;
+    let bound = bound?;
+    let op = lower(&bound)?;
+    let mut names = HashMap::new();
+    for (name, stored) in &snap.rels {
+        names.insert(stored.id, name.clone());
+    }
+    let staged = {
+        let mut ev = Eval {
+            env,
+            rels: &by_id,
+            withs: Vec::new(),
+        };
+        ev.stage_statement(&op)?
+    };
+    let result = match staged.as_slice() {
+        [(_, relation)] => relation.clone(),
+        _ => RelationValue::try_new(Heading::empty(), [])?,
+    };
+    for (id, relation) in staged {
+        let name = names
+            .get(&id)
+            .cloned()
+            .ok_or_else(|| internal("relation"))?;
+        env.rels.insert(name, relation);
+    }
+    Ok(result)
 }
 
 fn catalog(env: &Env) -> Result<(BTreeMap<Ident, StoredRel>, HashMap<RelId, RelationValue>)> {
@@ -1029,6 +1073,143 @@ impl Eval<'_> {
             ))
         }
     }
+
+    fn stage_statement(&mut self, op: &Op) -> Result<Vec<(RelId, RelationValue)>> {
+        match &op.kind {
+            OpKind::MultiWrite { arms } => {
+                let mut staged = Vec::with_capacity(arms.len());
+                for arm in arms {
+                    staged.push(self.stage_write(arm, 0)?);
+                }
+                Ok(staged)
+            }
+            _ => Ok(vec![self.stage_write(op, 0)?]),
+        }
+    }
+
+    fn stage_write(&mut self, op: &Op, depth: u32) -> Result<(RelId, RelationValue)> {
+        let depth = deepen(depth)?;
+        match &op.kind {
+            OpKind::DeltaInsert { rel, input } => {
+                let old = self.stored(*rel)?;
+                let extra = self.eval_op(input, depth)?;
+                let mut rows: Vec<Tuple> = old.iter().cloned().collect();
+                for tuple in extra.iter() {
+                    let aligned = align_tuple(extra.heading(), tuple, &op.heading)?;
+                    if rows.contains(&aligned) {
+                        return Err(key_conflict());
+                    }
+                    rows.push(aligned);
+                }
+                self.finished(*rel, &op.heading, rows)
+            }
+            OpKind::DeltaUnion { rel, input } => {
+                let old = self.stored(*rel)?;
+                let extra = self.eval_op(input, depth)?;
+                let mut rows: Vec<Tuple> = old.iter().cloned().collect();
+                for tuple in extra.iter() {
+                    rows.push(align_tuple(extra.heading(), tuple, &op.heading)?);
+                }
+                self.finished(*rel, &op.heading, rows)
+            }
+            OpKind::DeltaMinus { rel, input } => {
+                let old = self.stored(*rel)?;
+                let extra = self.eval_op(input, depth)?;
+                let removed: BTreeSet<Tuple> = extra
+                    .iter()
+                    .map(|tuple| align_tuple(extra.heading(), tuple, &op.heading))
+                    .collect::<Result<_>>()?;
+                let rows = old
+                    .iter()
+                    .filter(|tuple| !removed.contains(tuple))
+                    .cloned()
+                    .collect();
+                self.finished(*rel, &op.heading, rows)
+            }
+            OpKind::Replace { rel, input } => {
+                let relation = self.eval_op(input, depth)?;
+                let mut rows = Vec::new();
+                for tuple in relation.iter() {
+                    rows.push(align_tuple(relation.heading(), tuple, &op.heading)?);
+                }
+                self.finished(*rel, &op.heading, rows)
+            }
+            OpKind::DeltaDelete { rel, pred } => {
+                let old = self.stored(*rel)?;
+                let mut rows = Vec::new();
+                for tuple in old.iter() {
+                    let row = Row {
+                        heading: Some(old.heading()),
+                        tuple: Some(tuple),
+                        binders: &[],
+                    };
+                    if !self.eval_bool(&row, pred, depth)? {
+                        rows.push(tuple.clone());
+                    }
+                }
+                self.finished(*rel, &op.heading, rows)
+            }
+            OpKind::DeltaUpdate { rel, pred, sets } => {
+                let old = self.stored(*rel)?;
+                let mut rows = Vec::new();
+                for tuple in old.iter() {
+                    let row = Row {
+                        heading: Some(old.heading()),
+                        tuple: Some(tuple),
+                        binders: &[],
+                    };
+                    if self.eval_bool(&row, pred, depth)? {
+                        rows.push(self.updated_tuple(&row, tuple, sets, depth)?);
+                    } else {
+                        rows.push(tuple.clone());
+                    }
+                }
+                self.finished(*rel, &op.heading, rows)
+            }
+            _ => Err(internal("write")),
+        }
+    }
+
+    fn updated_tuple(
+        &mut self,
+        row: &Row<'_>,
+        tuple: &Tuple,
+        sets: &[(u16, BoundScalar)],
+        depth: u32,
+    ) -> Result<Tuple> {
+        let mut pending = Vec::with_capacity(sets.len());
+        for (ordinal, scalar) in sets {
+            pending.push((*ordinal, self.eval_scalar(row, scalar, depth)?.value));
+        }
+        let mut values = tuple.values().to_vec();
+        for (ordinal, value) in pending {
+            let slot = values
+                .get_mut(usize::from(ordinal))
+                .ok_or_else(|| internal("update ordinal"))?;
+            *slot = value;
+        }
+        Ok(Tuple::new(values))
+    }
+
+    fn eval_op(&mut self, op: &Op, depth: u32) -> Result<RelationValue> {
+        self.eval_bound(&as_bound(op)?, depth)
+    }
+
+    fn stored(&self, rel: RelId) -> Result<RelationValue> {
+        self.rels
+            .get(&rel)
+            .cloned()
+            .ok_or_else(|| internal("relation"))
+    }
+
+    fn finished(
+        &self,
+        rel: RelId,
+        heading: &Heading,
+        rows: Vec<Tuple>,
+    ) -> Result<(RelId, RelationValue)> {
+        Ok((rel, RelationValue::try_new(heading.clone(), rows)?))
+    }
 }
 
 fn match_pattern(
@@ -1755,6 +1936,109 @@ fn builtin(name: &'static str) -> TypeRef {
     TypeRef::named(Ident::builtin(name))
 }
 
+fn as_bound(op: &Op) -> Result<Bound> {
+    Ok(Bound {
+        heading: op.heading.clone(),
+        keys: op.keys.clone(),
+        kind: as_bound_kind(&op.kind)?,
+    })
+}
+
+fn as_bound_kind(kind: &OpKind) -> Result<BoundKind> {
+    Ok(match kind {
+        OpKind::Get { rel } => BoundKind::Get { rel: *rel },
+        OpKind::Literal { rows } => BoundKind::Literal { rows: rows.clone() },
+        OpKind::Dee => BoundKind::Dee,
+        OpKind::Dum => BoundKind::Dum,
+        OpKind::Let { value, body } => BoundKind::Let {
+            value: Box::new(as_bound(value)?),
+            body: Box::new(as_bound(body)?),
+        },
+        OpKind::WithRef { slot } => BoundKind::WithRef { slot: *slot },
+        OpKind::Project { input, keep } => BoundKind::Project {
+            input: Box::new(as_bound(input)?),
+            keep: keep.clone(),
+        },
+        OpKind::Restrict { input, pred } => BoundKind::Restrict {
+            input: Box::new(as_bound(input)?),
+            pred: pred.clone(),
+        },
+        OpKind::Rename { input } => BoundKind::Rename {
+            input: Box::new(as_bound(input)?),
+        },
+        OpKind::Join { left, right, on } => BoundKind::Join {
+            left: Box::new(as_bound(left)?),
+            right: Box::new(as_bound(right)?),
+            on: on.clone(),
+        },
+        OpKind::Times { left, right } => BoundKind::Times {
+            left: Box::new(as_bound(left)?),
+            right: Box::new(as_bound(right)?),
+        },
+        OpKind::Union(left, right) => {
+            BoundKind::Union(Box::new(as_bound(left)?), Box::new(as_bound(right)?))
+        }
+        OpKind::Minus(left, right) => {
+            BoundKind::Minus(Box::new(as_bound(left)?), Box::new(as_bound(right)?))
+        }
+        OpKind::Intersect(left, right) => {
+            BoundKind::Intersect(Box::new(as_bound(left)?), Box::new(as_bound(right)?))
+        }
+        OpKind::Matching { left, right, on } => BoundKind::Matching {
+            left: Box::new(as_bound(left)?),
+            right: Box::new(as_bound(right)?),
+            on: on.clone(),
+        },
+        OpKind::NotMatching { left, right, on } => BoundKind::NotMatching {
+            left: Box::new(as_bound(left)?),
+            right: Box::new(as_bound(right)?),
+            on: on.clone(),
+        },
+        OpKind::Extend { input, items } => BoundKind::Extend {
+            input: Box::new(as_bound(input)?),
+            items: items.clone(),
+        },
+        OpKind::Summarize { input, group, aggs } => BoundKind::Summarize {
+            input: Box::new(as_bound(input)?),
+            group: group.clone(),
+            aggs: aggs.clone(),
+        },
+        OpKind::Group { input, cols } => BoundKind::Group {
+            input: Box::new(as_bound(input)?),
+            cols: cols.clone(),
+        },
+        OpKind::Ungroup { input, attr } => BoundKind::Ungroup {
+            input: Box::new(as_bound(input)?),
+            attr: *attr,
+        },
+        OpKind::Wrap { input, cols } => BoundKind::Wrap {
+            input: Box::new(as_bound(input)?),
+            cols: cols.clone(),
+        },
+        OpKind::Unwrap { input, attr } => BoundKind::Unwrap {
+            input: Box::new(as_bound(input)?),
+            attr: *attr,
+        },
+        OpKind::DeltaInsert { .. }
+        | OpKind::DeltaUnion { .. }
+        | OpKind::DeltaMinus { .. }
+        | OpKind::DeltaDelete { .. }
+        | OpKind::DeltaUpdate { .. }
+        | OpKind::Replace { .. }
+        | OpKind::MultiWrite { .. } => return Err(internal("write")),
+    })
+}
+
+fn key_conflict() -> Error {
+    Error::new(
+        ErrorKind::Constraint {
+            name: "key".to_owned(),
+            kind: ConstraintKind::Key,
+        },
+        "duplicate key",
+    )
+}
+
 fn align_tuple(from: &Heading, tuple: &Tuple, to: &Heading) -> Result<Tuple> {
     let mut values = Vec::with_capacity(to.len());
     for attr in to.attrs() {
@@ -1829,7 +2113,7 @@ mod tests {
     };
     use crate::builder::{
         self, TupleBuilder, attr, case_expr, construct, dee, dum, is_variant, lit_int, lit_text,
-        param, rel, type_app, type_def, union_type,
+        param, rel, relation, type_app, type_def, union_type,
     };
     use crate::error::{ConstraintKind, ErrorKind, LimitKind};
 
@@ -3145,6 +3429,205 @@ mod tests {
                 }
             }
         }
+    }
+
+    fn statement_writes(stmt: Statement) -> Vec<Write> {
+        let Statement::Writes(writes) = stmt else {
+            panic!("writes");
+        };
+        writes
+    }
+
+    fn run(env: &mut Env, stmt: Statement) -> Result<RelationValue> {
+        interpret_writes(env, &statement_writes(stmt))
+    }
+
+    #[test]
+    fn assignment_of_union_and_minus_uses_the_snapshot() {
+        let mut env = Env::new();
+        let s = rel_ints(&["sno", "city"], &[vec![1, 10], vec![2, 20]]);
+        let t = rel_ints(&["sno", "city"], &[vec![2, 20]]);
+        env.insert_rel("S", s.clone()).expect("S");
+        env.insert_rel("T", t).expect("T");
+
+        let unioned = run(
+            &mut env,
+            builder::assign("S", rel("S").union(rel("S")).finish().expect("union"))
+                .expect("assign"),
+        )
+        .expect("union");
+        assert_eq!(unioned, s);
+        assert_eq!(env.rels[&ident("S")], s);
+
+        let cleared = run(
+            &mut env,
+            builder::assign("S", rel("S").minus(rel("S")).finish().expect("minus"))
+                .expect("assign"),
+        )
+        .expect("minus");
+        assert!(cleared.is_empty());
+        assert_eq!(cleared.heading(), s.heading());
+        assert_eq!(env.rels[&ident("S")], cleared);
+
+        env.insert_rel("S", s.clone()).expect_err("still present");
+        env.rels.insert(ident("S"), s.clone());
+        let different = relation(vec![
+            TupleBuilder::new()
+                .field("sno", lit_int(1))
+                .field("city", lit_int(99)),
+        ]);
+        let kept = run(
+            &mut env,
+            builder::assign("S", rel("S").minus(different).finish().expect("minus"))
+                .expect("assign"),
+        )
+        .expect("payload");
+        assert_eq!(kept, s);
+
+        env.rels.insert(ident("S"), s.clone());
+        let arms = vec![
+            Write::Assign {
+                target: ident("S"),
+                expr: rel("S").minus(rel("S")).finish().expect("minus"),
+            },
+            Write::Assign {
+                target: ident("T"),
+                expr: rel("S").finish().expect("s"),
+            },
+        ];
+        let both = interpret_writes(&mut env, &arms).expect("both");
+        assert!(both.is_empty());
+        assert!(both.heading().is_empty());
+        assert!(env.rels[&ident("S")].is_empty());
+        assert_eq!(env.rels[&ident("S")].heading(), s.heading());
+        assert_eq!(env.rels[&ident("T")], s);
+    }
+
+    #[test]
+    fn insert_delete_and_update_keep_the_old_relation_on_a_key_error() {
+        let mut env = Env::new();
+        let s = rel_ints(&["sno", "city"], &[vec![1, 10]]);
+        let t = rel_ints(&["sno", "city"], &[vec![2, 20]]);
+        env.insert_rel("S", s.clone()).expect("S");
+        env.insert_rel("T", t.clone()).expect("T");
+
+        let added = relation(vec![
+            TupleBuilder::new()
+                .field("sno", lit_int(2))
+                .field("city", lit_int(20)),
+        ]);
+        let inserted = run(
+            &mut env,
+            builder::insert("S", added.finish().expect("row")).expect("insert"),
+        )
+        .expect("insert");
+        assert_eq!(
+            inserted,
+            rel_ints(&["sno", "city"], &[vec![1, 10], vec![2, 20]])
+        );
+
+        let duplicate = relation(vec![
+            TupleBuilder::new()
+                .field("sno", lit_int(1))
+                .field("city", lit_int(10)),
+        ]);
+        let err = run(
+            &mut env,
+            builder::insert("S", duplicate.finish().expect("row")).expect("insert"),
+        )
+        .expect_err("duplicate");
+        assert!(matches!(
+            err.kind,
+            ErrorKind::Constraint {
+                kind: ConstraintKind::Key,
+                ..
+            }
+        ));
+        assert_eq!(
+            env.rels[&ident("S")],
+            rel_ints(&["sno", "city"], &[vec![1, 10], vec![2, 20]])
+        );
+
+        let before_s = env.rels[&ident("S")].clone();
+        let arms = vec![
+            Write::Assign {
+                target: ident("T"),
+                expr: rel("S").minus(rel("S")).finish().expect("minus"),
+            },
+            Write::Insert {
+                target: ident("S"),
+                expr: relation(vec![
+                    TupleBuilder::new()
+                        .field("sno", lit_int(1))
+                        .field("city", lit_int(10)),
+                ])
+                .finish()
+                .expect("row"),
+            },
+        ];
+        let err = interpret_writes(&mut env, &arms).expect_err("atomic");
+        assert!(matches!(
+            err.kind,
+            ErrorKind::Constraint {
+                kind: ConstraintKind::Key,
+                ..
+            }
+        ));
+        assert_eq!(env.rels[&ident("S")], before_s);
+        assert_eq!(env.rels[&ident("T")], t);
+
+        let deleted = run(&mut env, builder::delete("S", None).expect("delete")).expect("delete");
+        assert!(deleted.is_empty());
+        assert_eq!(deleted.heading(), s.heading());
+        assert_eq!(env.rels[&ident("S")], deleted);
+
+        env.rels.insert(ident("S"), s.clone());
+        let updated = run(
+            &mut env,
+            builder::update("S", None, &[("city", lit_int(0))]).expect("update"),
+        )
+        .expect("update");
+        assert_eq!(updated, rel_ints(&["sno", "city"], &[vec![1, 0]]));
+
+        env.rels.insert(ident("S"), s.clone());
+        let swapped = run(
+            &mut env,
+            builder::update(
+                "S",
+                None,
+                &[
+                    ("sno", attr("city").expect("city")),
+                    ("city", attr("sno").expect("sno")),
+                ],
+            )
+            .expect("swap"),
+        )
+        .expect("swap");
+        assert_eq!(swapped, rel_ints(&["sno", "city"], &[vec![10, 1]]));
+
+        env.rels.insert(ident("S"), s.clone());
+        let err = run(
+            &mut env,
+            builder::update("S", None, &[("city", div(lit_int(1), lit_int(0)))]).expect("div"),
+        )
+        .expect_err("div");
+        assert!(matches!(err.kind, ErrorKind::Arithmetic));
+        assert_eq!(env.rels[&ident("S")], s);
+
+        let reversed = relation(vec![
+            TupleBuilder::new()
+                .field("city", lit_int(99))
+                .field("sno", lit_int(7)),
+        ]);
+        let replaced = run(
+            &mut env,
+            builder::assign("S", reversed.finish().expect("lit")).expect("assign"),
+        )
+        .expect("align");
+        let tuple = replaced.iter().next().expect("row");
+        assert_eq!(replaced.heading().attrs()[0].name, ident("sno"));
+        assert_eq!(tuple.values()[0], Value::Int(7));
+        assert_eq!(tuple.values()[1], Value::Int(99));
     }
 
     struct Rng(u64);

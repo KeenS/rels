@@ -10,9 +10,11 @@
 mod bind;
 mod codec;
 mod keys;
+mod lower;
 mod types;
 
-pub(crate) use bind::{bind_constraint, bind_query};
+pub(crate) use bind::{bind_constraint, bind_query, bind_writes};
+pub(crate) use lower::lower;
 pub(crate) use types::TypeEnv;
 
 use crate::ast::{AggFunc, BinOp, CmpOp, RelCmpOp, UnaryOp};
