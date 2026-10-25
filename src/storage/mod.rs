@@ -1,8 +1,10 @@
-//! Pages and the crash seam. Not a database yet.
+//! Pages, the pool, and the crash seam.
 //!
-//! The pager is the first non-test caller. Until that pass, only tests reach this module.
+//! The database handle is the first non-test caller. Until that pass, only tests reach this module.
 #![cfg_attr(not(test), allow(dead_code))]
 
 pub(crate) mod checksum;
+pub(crate) mod freelist;
 pub(crate) mod page;
+pub(crate) mod pager;
 pub(crate) mod vfs;
