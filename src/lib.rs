@@ -1,0 +1,14 @@
+//! Embedded relational database. Relations are sets of named tuples.
+
+pub mod ast;
+pub mod builder;
+pub mod error;
+pub(crate) mod exec;
+pub mod limits;
+pub mod value;
+
+pub use error::{ConstraintKind, Error, ErrorKind, LimitKind, Result};
+pub use value::{Attribute, Heading, Ident, RelationValue, Tuple, TypeRef, Value};
+
+/// Crate version. The CLI prints this until the real commands exist.
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
