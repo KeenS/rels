@@ -6,7 +6,7 @@
 use crate::error::{Error, ErrorKind, Result};
 use crate::limits::MAX_KEY_ATTRIBUTES;
 use crate::storage::btree::{self, insert_unique, remove};
-use crate::storage::codec::{Layout, encode_tuple, encode_tuple_key};
+use crate::storage::codec::{Layout, decode_tuple, encode_tuple, encode_tuple_key};
 use crate::storage::page::CatalogRoots;
 use crate::storage::pager::Pager;
 use crate::storage::vfs::Storage;
@@ -550,7 +550,7 @@ fn ordinal(spec: &RelSpec, name: &str) -> Result<usize> {
         .ok_or_else(|| internal("catalog attribute"))
 }
 
-fn value_layout(ty: &str) -> Result<Layout> {
+pub(crate) fn value_layout(ty: &str) -> Result<Layout> {
     Ok(match ty {
         "Bool" => Layout::Bool,
         "Int" => Layout::Int,
@@ -558,6 +558,106 @@ fn value_layout(ty: &str) -> Result<Layout> {
         "Bytes" => Layout::Bytes,
         _ => return Err(internal("catalog type")),
     })
+}
+
+/// Tuples of one system relation, in key order.
+pub(crate) fn catalog_rows<S: Storage>(pager: &mut Pager<S>, name: &str) -> Result<Vec<Tuple>> {
+    let index = slot_named(name)?;
+    let columns = layouts_of(&SPECS[index])?;
+    let root = load_trees(pager)?[index].root;
+    let mut rows = Vec::new();
+    for (_key, payload) in btree::scan(pager, root)? {
+        rows.push(decode_tuple(&payload, &columns)?);
+    }
+    Ok(rows)
+}
+
+/// Insert catalog rows, repair system roots that moved, and store those roots.
+///
+/// Counters on page 0 stay as they are. Unlike [`publish`], this does not reset
+/// `next_rel_id`.
+pub(crate) fn catalog_write<S: Storage>(
+    pager: &mut Pager<S>,
+    rows: Vec<(&str, Vec<Value>)>,
+) -> Result<()> {
+    let mut trees = load_trees(pager)?;
+    for (name, values) in rows {
+        insert(pager, &mut trees, slot_named(name)?, values)?;
+    }
+    repair(pager, &mut trees)?;
+    store_roots(pager, &trees)
+}
+
+/// Replace one system-relation row, then store any system root that moved.
+pub(crate) fn catalog_replace_row<S: Storage>(
+    pager: &mut Pager<S>,
+    name: &str,
+    values: Vec<Value>,
+) -> Result<()> {
+    let mut trees = load_trees(pager)?;
+    replace(pager, &mut trees, slot_named(name)?, &values)?;
+    repair(pager, &mut trees)?;
+    store_roots(pager, &trees)
+}
+
+fn load_trees<S: Storage>(pager: &mut Pager<S>) -> Result<Vec<Tree>> {
+    let roots = root_list(&pager.header()?.roots);
+    let mut trees = Vec::with_capacity(SPECS.len());
+    for (index, spec) in SPECS.iter().enumerate() {
+        let root = roots[index];
+        if root == 0 {
+            return Err(Error::new(
+                ErrorKind::Corruption { page_id: Some(0) },
+                "system root is zero",
+            ));
+        }
+        let id = i64::from(u32::try_from(index + 1).map_err(|_| internal("catalog id"))?);
+        trees.push(Tree {
+            spec: *spec,
+            root,
+            rel_id: id,
+            index_id: id,
+            index_name: format!("{}_key_0", spec.name),
+            recorded_root: root,
+        });
+    }
+    Ok(trees)
+}
+
+fn store_roots<S: Storage>(pager: &mut Pager<S>, trees: &[Tree]) -> Result<()> {
+    let mut header = pager.header()?;
+    header.roots = roots_of(trees)?;
+    pager.write_page(0, header.encode()?)
+}
+
+fn slot_named(name: &str) -> Result<usize> {
+    SPECS
+        .iter()
+        .position(|spec| spec.name == name)
+        .ok_or_else(|| internal("catalog relation"))
+}
+
+fn layouts_of(spec: &RelSpec) -> Result<Vec<Layout>> {
+    spec.attrs.iter().map(|(_, ty)| value_layout(ty)).collect()
+}
+
+fn root_list(roots: &CatalogRoots) -> [u32; 14] {
+    [
+        roots.relations,
+        roots.attributes,
+        roots.scalar_types,
+        roots.type_constraints,
+        roots.keys,
+        roots.key_attrs,
+        roots.indexes,
+        roots.index_attrs,
+        roots.constraints,
+        roots.views,
+        roots.variants,
+        roots.variant_fields,
+        roots.type_params,
+        roots.type_args,
+    ]
 }
 
 fn text(value: &str) -> Value {

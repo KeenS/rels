@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 
-use crate::catalog::bootstrap;
+use crate::catalog::{self, bootstrap};
 use crate::error::{Error, ErrorKind, LimitKind, Result};
 use crate::limits::{
     ALLOWED_PAGE_SIZES, DEFAULT_BUFFER_POOL, DEFAULT_CHECKPOINT_FRAMES, DEFAULT_PAGE_SIZE,
@@ -21,6 +21,7 @@ use crate::limits::{
 use crate::storage::pager::{Pager, PagerOptions};
 use crate::storage::vfs::{FileStorage, Storage};
 use crate::storage::wal::SyncMode;
+use crate::value::{Tuple, Value};
 
 /// Linux `O_NOFOLLOW` (`0400000`). The final path component must not be a symlink.
 const O_NOFOLLOW: i32 = 0x20000;
@@ -225,6 +226,50 @@ impl<'db> Txn<'db> {
     pub fn rollback(mut self) -> Result<()> {
         self.finished = true;
         self.db.rollback_open()
+    }
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+impl<'db> Txn<'db> {
+    /// Create one base relation and its indexes. The caller commits.
+    pub(crate) fn create_base(
+        &mut self,
+        name: &str,
+        attrs: &[(&str, &str)],
+        key: &[&str],
+        indexes: &[catalog::IndexSpec<'_>],
+    ) -> Result<()> {
+        catalog::create_base(&mut self.db.pager, name, attrs, key, indexes)
+    }
+
+    /// Insert one tuple and maintain every secondary index.
+    pub(crate) fn insert(&mut self, name: &str, tuple: &Tuple) -> Result<()> {
+        catalog::insert_tuple(&mut self.db.pager, name, tuple)
+    }
+
+    /// Delete the tuple with this clustered key.
+    pub(crate) fn delete_key(&mut self, name: &str, key: &[Value]) -> Result<()> {
+        catalog::delete_key(&mut self.db.pager, name, key)
+    }
+
+    /// Replace the tuple identified by `old_key`.
+    pub(crate) fn update(&mut self, name: &str, old_key: &[Value], tuple: &Tuple) -> Result<()> {
+        catalog::update_tuple(&mut self.db.pager, name, old_key, tuple)
+    }
+
+    /// The tuple for this clustered key, or `None` when it is absent.
+    pub(crate) fn get(&mut self, name: &str, key: &[Value]) -> Result<Option<Tuple>> {
+        catalog::get_key(&mut self.db.pager, name, key)
+    }
+
+    /// Every tuple of `name`, in clustered key order.
+    pub(crate) fn scan(&mut self, name: &str) -> Result<Vec<Tuple>> {
+        catalog::scan_rel(&mut self.db.pager, name)
+    }
+
+    /// Tuples whose index key starts with `prefix`.
+    pub(crate) fn probe(&mut self, index: &str, prefix: &[Value]) -> Result<Vec<Tuple>> {
+        catalog::probe_index(&mut self.db.pager, index, prefix)
     }
 }
 
@@ -514,10 +559,11 @@ fn internal(what: &'static str) -> Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::catalog::IndexSpec;
     use crate::storage::btree;
     use crate::storage::codec::{Layout, decode_tuple};
     use crate::storage::page::Page0;
-    use crate::value::Value;
+    use crate::value::{Tuple, Value};
     use std::io::ErrorKind as IoKind;
     use std::os::unix::fs::symlink;
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -853,5 +899,57 @@ mod tests {
                 kind: IoKind::NotFound
             }
         ));
+    }
+
+    #[test]
+    fn a_committed_batch_survives_reopen() {
+        let tmp = TempDir::new();
+        let path = tmp.0.join("foo.rels");
+        let mut db = Database::open(&path, creating()).expect("create");
+        let mut txn = db.begin().expect("begin");
+        txn.create_base(
+            "S",
+            &[("id", "Int"), ("name", "Text")],
+            &["id"],
+            &[IndexSpec {
+                name: "S_name",
+                attrs: &["name"],
+                unique: true,
+            }],
+        )
+        .expect("relation");
+        txn.insert(
+            "S",
+            &Tuple::new(vec![Value::Int(1), Value::Text("a".to_owned())]),
+        )
+        .expect("insert");
+        txn.commit().expect("commit");
+        drop(db);
+
+        let mut db = Database::open(&path, OpenOptions::default()).expect("recover");
+        let mut txn = db.begin().expect("begin");
+        let rows = txn.scan("S").expect("scan");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            txn.get("S", &[Value::Int(1)]).expect("get"),
+            Some(rows[0].clone())
+        );
+        assert_eq!(
+            txn.probe("S_name", &[Value::Text("a".to_owned())])
+                .expect("probe"),
+            rows
+        );
+        txn.update(
+            "S",
+            &[Value::Int(1)],
+            &Tuple::new(vec![Value::Int(1), Value::Text("q".to_owned())]),
+        )
+        .expect("update");
+        txn.delete_key("S", &[Value::Int(1)]).expect("delete");
+        assert!(txn.scan("S").expect("empty").is_empty());
+        txn.rollback().expect("rollback");
+        let mut txn = db.begin().expect("begin");
+        assert_eq!(txn.scan("S").expect("kept").len(), 1);
+        txn.rollback().expect("end");
     }
 }

@@ -151,6 +151,20 @@ pub(crate) fn scan<S: Storage>(pager: &mut Pager<S>, root: u32) -> Result<Vec<(V
     Ok(out)
 }
 
+/// Records whose memcomparable key starts with `prefix`, in key order.
+///
+/// A tuple-key encoding of a leading attribute prefix is a byte prefix of the full key.
+pub(crate) fn scan_prefix<S: Storage>(
+    pager: &mut Pager<S>,
+    root: u32,
+    prefix: &[u8],
+) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+    Ok(scan(pager, root)?
+        .into_iter()
+        .filter(|(key, _)| key.starts_with(prefix))
+        .collect())
+}
+
 /// Order, separators, fill, overflow chains, and `tuple_count`.
 pub(crate) fn check<S: Storage>(pager: &mut Pager<S>, root: u32) -> Result<()> {
     let page_size = page_size(pager)?;
