@@ -7,9 +7,12 @@ pub mod error;
 pub(crate) mod exec;
 pub mod limits;
 pub(crate) mod storage;
+mod txn;
 pub mod value;
 
 pub use error::{ConstraintKind, Error, ErrorKind, LimitKind, Result};
+pub use storage::wal::SyncMode;
+pub use txn::{Database, OpenOptions, Txn};
 pub use value::{Attribute, Heading, Ident, RelationValue, Tuple, TypeRef, Value};
 
 /// Crate version. The CLI prints this until the real commands exist.

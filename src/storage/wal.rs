@@ -25,7 +25,7 @@ const KNOWN_FLAGS: u32 = FLAG_PAGE | FLAG_COMMIT | FLAG_CHECKPOINT;
 
 /// How far `commit` pushes a finished transaction.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
-pub(crate) enum SyncMode {
+pub enum SyncMode {
     /// `fdatasync` the WAL before `commit` returns.
     #[default]
     Full,
