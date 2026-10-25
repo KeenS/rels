@@ -20,7 +20,7 @@ use crate::error::{Error, ErrorKind, LimitKind, Result};
 use crate::exec::{self, QueryCursor};
 use crate::limits::{
     ALLOWED_PAGE_SIZES, DEFAULT_BUFFER_POOL, DEFAULT_CHECKPOINT_FRAMES, DEFAULT_FUEL,
-    DEFAULT_HASH_MEMORY, DEFAULT_PAGE_SIZE, DEFAULT_SORT_MEMORY, MAX_MEMORY_CAP,
+    DEFAULT_HASH_MEMORY, DEFAULT_PAGE_SIZE, DEFAULT_SORT_MEMORY, MAX_MEMORY_CAP, MAX_SCRIPT_BYTES,
 };
 use crate::storage::pager::{Pager, PagerOptions};
 use crate::storage::vfs::{FileStorage, Storage};
@@ -186,6 +186,19 @@ impl Database {
         }
     }
 
+    /// Run `src` in one transaction. Success commits once. Any error rolls the script back.
+    ///
+    /// This is the only autocommit wrapper. [`Txn::execute_script`] leaves earlier
+    /// statements of an open transaction in place. A query statement is collected
+    /// into [`Outcome::Relation`]. A source longer than one mebibyte is rejected
+    /// before it is parsed. Putting untrusted text into `src` is injection;
+    /// pass scalars as parameters.
+    pub fn execute_script(&mut self, src: &str) -> Result<Vec<Outcome>> {
+        script_limit(src)?;
+        let program = Program::parse(src)?;
+        self.transaction(|txn| txn.execute_ast(&program))
+    }
+
     /// Start the one open transaction. A read-only database refuses this.
     pub fn begin(&mut self) -> Result<Txn<'_>> {
         self.guard()?;
@@ -248,6 +261,17 @@ impl Database {
     }
 }
 
+fn script_limit(src: &str) -> Result<()> {
+    if src.len() > MAX_SCRIPT_BYTES {
+        Err(Error::new(
+            ErrorKind::Limits(LimitKind::ScriptBytes),
+            "script is too long",
+        ))
+    } else {
+        Ok(())
+    }
+}
+
 impl Drop for Database {
     fn drop(&mut self) {
         // The lock fd closes with this value. Do not checkpoint or unlink the WAL.
@@ -268,13 +292,25 @@ impl<'db> Txn<'db> {
         self.db.rollback_open()
     }
 
+    /// Run `src` in this transaction. This does not begin or commit.
+    ///
+    /// A failing statement restores only that statement. Earlier statements stay.
+    /// A source longer than one mebibyte is rejected before it is parsed.
+    pub fn execute_script(&mut self, src: &str) -> Result<Vec<Outcome>> {
+        script_limit(src)?;
+        let program = Program::parse(src)?;
+        self.execute_ast(&program)
+    }
+
     /// Run a parsed program inside this transaction.
     ///
     /// Each successful statement is a savepoint. A failure restores that
     /// statement and leaves earlier statements applied. DDL reports zero rows.
-    /// A single-target write reports how many tuples it inserted, deleted, and
-    /// updated. Multiple assignment, queries, `CHECK`, and `EXPLAIN` are
-    /// rejected until a later pass. A database constraint is not evaluated.
+    /// A query is collected into [`Outcome::Relation`]. A single-target write
+    /// and a multiple assignment report how many tuples they inserted, deleted,
+    /// and updated. Inclusion dependencies are checked after each write is
+    /// installed. `CHECK` and `EXPLAIN` are rejected. A general boolean
+    /// `CONSTRAINT` is not evaluated.
     pub fn execute_ast(&mut self, program: &Program) -> Result<Vec<Outcome>> {
         let mut outcomes = Vec::with_capacity(program.statements.len());
         for statement in &program.statements {
@@ -297,6 +333,10 @@ impl<'db> Txn<'db> {
                 let limits = self.limits();
                 let rows = exec::execute_write(&mut self.db.pager, arms, limits)?;
                 Ok(Outcome::Ack { rows_written: rows })
+            }
+            crate::ast::Statement::Expr(expr) => {
+                let relation = self.query_ast(expr)?.collect()?;
+                Ok(Outcome::Relation(relation))
             }
             other => {
                 catalog::execute_statement(&mut self.db.pager, other)?;
@@ -1578,6 +1618,7 @@ mod tests {
             exec_err(&mut db, "EXPLAIN CHECK DATABASE;").kind,
             ErrorKind::Unsupported("explain")
         );
+        exec(&mut db, "INSERT Supplier RELATION { TUPLE { id 1 } };");
         assert_eq!(
             exec(
                 &mut db,
@@ -1585,10 +1626,10 @@ mod tests {
             ),
             vec![Outcome::Ack { rows_written: 1 }]
         );
-        assert_eq!(
-            exec_err(&mut db, "S;").kind,
-            ErrorKind::Unsupported("query")
-        );
+        match &exec(&mut db, "S;")[..] {
+            [Outcome::Relation(rel)] => assert_eq!(rel.len(), 1),
+            other => panic!("query, got {other:?}"),
+        }
 
         let mut txn = db.begin().expect("begin");
         let empty = txn
@@ -2657,7 +2698,6 @@ mod tests {
              RELATION T { id Int } { KEY { id } };
              RELATION P { sno Int, city Int } { KEY { sno } };
              RELATION U { id Int, city Text } { KEY { id }, KEY { city } };
-             CONSTRAINT fk (S { id }) SUBSET_OF (T { id });
              CONSTRAINT never FALSE;",
         );
         let mut txn = db.begin().expect("begin");
@@ -2872,9 +2912,10 @@ mod tests {
         assert_eq!(txn.scan("P").expect("P"), vec![ints_pair(10, 1)]);
 
         let before = txn.scan("S").expect("S");
-        let err = run_err(&mut txn, "DELETE S, DELETE T;");
-        assert_eq!(err.kind, ErrorKind::Unsupported("write"));
-        assert_eq!(err.message, "operator is not implemented");
+        assert_eq!(
+            run(&mut txn, "DELETE S, DELETE T;"),
+            vec![Outcome::Ack { rows_written: 0 }]
+        );
         assert_eq!(txn.scan("S").expect("S"), before);
         assert!(txn.scan("T").expect("T").is_empty());
         let err = run_err(&mut txn, "DELETE S, DELETE S;");
@@ -2888,10 +2929,10 @@ mod tests {
             run_err(&mut txn, "EXPLAIN S;").kind,
             ErrorKind::Unsupported("explain")
         );
-        assert_eq!(
-            run_err(&mut txn, "S;").kind,
-            ErrorKind::Unsupported("query")
-        );
+        match &run(&mut txn, "S;")[..] {
+            [Outcome::Relation(rel)] => assert!(rel.is_empty()),
+            other => panic!("query, got {other:?}"),
+        }
         txn.rollback().expect("end");
     }
 
@@ -2962,5 +3003,350 @@ mod tests {
         assert_eq!(err.kind, ErrorKind::Limits(LimitKind::Fuel));
         expect_s(&mut txn, &[pair(1, "a"), pair(2, "b")]);
         txn.rollback().expect("end");
+    }
+
+    fn text_row(sno: &str) -> Tuple {
+        Tuple::new(vec![Value::Text(sno.to_owned())])
+    }
+
+    fn sp_row(sno: &str, pno: i64) -> Tuple {
+        Tuple::new(vec![Value::Text(sno.to_owned()), Value::Int(pno)])
+    }
+
+    fn ship(db: &mut Database) {
+        exec(
+            db,
+            "RELATION S { sno Text } { KEY { sno } };
+             RELATION SP { sno Text, pno Int } { KEY { sno, pno } };
+             CONSTRAINT fk (SP { sno }) SUBSET_OF (S { sno });
+             INSERT S RELATION { TUPLE { sno \"S1\" } };
+             INSERT SP RELATION { TUPLE { sno \"S1\", pno 1 } };",
+        );
+    }
+
+    fn assert_seed(db: &mut Database) {
+        let mut txn = db.begin().expect("begin");
+        assert_eq!(txn.scan("S").expect("S"), vec![text_row("S1")]);
+        assert_eq!(txn.scan("SP").expect("SP"), vec![sp_row("S1", 1)]);
+        txn.rollback().expect("end");
+    }
+
+    fn assert_inclusion(err: &Error, name: &str) {
+        assert_eq!(
+            err.kind,
+            ErrorKind::Constraint {
+                name: name.to_owned(),
+                kind: ConstraintKind::Inclusion,
+            }
+        );
+        assert_eq!(err.message, format!("inclusion `{name}` is false"));
+        let sample = err.offenders.as_ref().expect("offenders");
+        assert!(
+            (1..=16).contains(&sample.len()),
+            "offenders {}",
+            sample.len()
+        );
+    }
+
+    #[test]
+    fn multiple_assignment_reads_the_pre_statement_snapshot() {
+        let (_tmp, mut db) = fresh();
+        exec(
+            &mut db,
+            "RELATION A { id Int } { KEY { id } };
+             RELATION B { id Int } { KEY { id } };
+             INSERT A RELATION { TUPLE { id 1 } };",
+        );
+        let mut txn = db.begin().expect("begin");
+        assert_eq!(
+            run(&mut txn, "A := RELATION { TUPLE { id 2 } }, B := A;"),
+            vec![Outcome::Ack { rows_written: 3 }]
+        );
+        assert_eq!(txn.scan("A").expect("A"), vec![int_row(2)]);
+        assert_eq!(txn.scan("B").expect("B"), vec![int_row(1)]);
+        txn.rollback().expect("end");
+
+        let mut txn = db.begin().expect("begin");
+        assert_eq!(
+            run(&mut txn, "B := A, A := RELATION { TUPLE { id 2 } };"),
+            vec![Outcome::Ack { rows_written: 3 }]
+        );
+        assert_eq!(txn.scan("A").expect("A"), vec![int_row(2)]);
+        assert_eq!(txn.scan("B").expect("B"), vec![int_row(1)]);
+        txn.rollback().expect("end");
+    }
+
+    #[test]
+    fn multiple_assignment_installs_every_arm_before_inclusion() {
+        let (_tmp, mut db) = fresh();
+        ship(&mut db);
+        assert_eq!(
+            exec(
+                &mut db,
+                "DELETE SP WHERE sno = \"S1\", DELETE S WHERE sno = \"S1\";"
+            ),
+            vec![Outcome::Ack { rows_written: 2 }]
+        );
+        let mut txn = db.begin().expect("begin");
+        assert!(txn.scan("S").expect("S").is_empty());
+        assert!(txn.scan("SP").expect("SP").is_empty());
+        txn.rollback().expect("end");
+
+        assert_eq!(
+            exec(
+                &mut db,
+                "INSERT SP RELATION { TUPLE { sno \"S9\", pno 9 } },
+                 INSERT S RELATION { TUPLE { sno \"S9\" } };"
+            ),
+            vec![Outcome::Ack { rows_written: 2 }]
+        );
+        let mut txn = db.begin().expect("begin");
+        assert_eq!(txn.scan("S").expect("S"), vec![text_row("S9")]);
+        assert_eq!(txn.scan("SP").expect("SP"), vec![sp_row("S9", 9)]);
+        txn.rollback().expect("end");
+    }
+
+    #[test]
+    fn inclusion_failure_follows_the_three_entry_points() {
+        let (_tmp, mut db) = fresh();
+        ship(&mut db);
+        let src = "INSERT S RELATION { TUPLE { sno \"S2\" } };
+                   DELETE S WHERE sno = \"S1\";";
+
+        let err = must_err(db.execute_script(src));
+        assert_inclusion(&err, "fk");
+        assert_seed(&mut db);
+
+        let mut txn = db.begin().expect("begin");
+        let err = must_err(txn.execute_script(src));
+        assert_inclusion(&err, "fk");
+        assert_eq!(
+            txn.scan("S").expect("S"),
+            vec![text_row("S1"), text_row("S2")]
+        );
+        assert_eq!(txn.scan("SP").expect("SP"), vec![sp_row("S1", 1)]);
+        txn.rollback().expect("end");
+        assert_seed(&mut db);
+
+        db.transaction(|txn| {
+            let err = must_err(txn.execute_script(src));
+            assert_inclusion(&err, "fk");
+            assert_eq!(
+                txn.scan("S").expect("kept"),
+                vec![text_row("S1"), text_row("S2")]
+            );
+            Ok(())
+        })
+        .expect("commit");
+        let mut txn = db.begin().expect("begin");
+        assert_eq!(
+            txn.scan("S").expect("S"),
+            vec![text_row("S1"), text_row("S2")]
+        );
+        assert_eq!(txn.scan("SP").expect("SP"), vec![sp_row("S1", 1)]);
+        txn.rollback().expect("end");
+    }
+
+    #[test]
+    fn inclusion_scans_when_the_attributes_are_not_an_index_prefix() {
+        let (_tmp, mut db) = fresh();
+        exec(
+            &mut db,
+            "RELATION P { id Int, city Text } { KEY { id } };
+             RELATION R { id Int, city Text } { KEY { id } };
+             CONSTRAINT c (P { city }) SUBSET_OF (R { city });
+             INSERT R RELATION { TUPLE { id 1, city \"London\" } };
+             INSERT P RELATION { TUPLE { id 1, city \"London\" } };",
+        );
+        let err = exec_err(
+            &mut db,
+            "INSERT P RELATION { TUPLE { id 2, city \"Paris\" } };",
+        );
+        assert_inclusion(&err, "c");
+        let mut txn = db.begin().expect("begin");
+        assert_eq!(txn.scan("P").expect("P"), vec![pair(1, "London")]);
+        txn.rollback().expect("end");
+    }
+
+    #[test]
+    fn inclusion_follows_a_rename() {
+        let (_tmp, mut db) = fresh();
+        exec(
+            &mut db,
+            "RELATION A { id Int, city Text } { KEY { id } };
+             RELATION B { id Int, town Text } { KEY { id } };
+             CONSTRAINT c (B RENAME { town AS city } { city }) SUBSET_OF (A { city });
+             INSERT A RELATION { TUPLE { id 1, city \"a\" } };
+             INSERT B RELATION { TUPLE { id 1, town \"a\" } };",
+        );
+        let err = exec_err(&mut db, "INSERT B RELATION { TUPLE { id 2, town \"b\" } };");
+        assert_inclusion(&err, "c");
+        let mut txn = db.begin().expect("begin");
+        assert_eq!(txn.scan("B").expect("B"), vec![pair(1, "a")]);
+        txn.rollback().expect("end");
+    }
+
+    #[test]
+    fn superset_of_is_the_same_inclusion_swapped() {
+        let (_tmp, mut db) = fresh();
+        exec(
+            &mut db,
+            "RELATION S { sno Text } { KEY { sno } };
+             RELATION SP { sno Text, pno Int } { KEY { sno, pno } };
+             CONSTRAINT up (S { sno }) SUPERSET_OF (SP { sno });
+             INSERT S RELATION { TUPLE { sno \"S1\" } };
+             INSERT SP RELATION { TUPLE { sno \"S1\", pno 1 } };",
+        );
+        let err = exec_err(&mut db, "DELETE S WHERE sno = \"S1\";");
+        assert_inclusion(&err, "up");
+        assert_seed(&mut db);
+    }
+
+    #[test]
+    fn a_general_boolean_constraint_does_not_block_a_write() {
+        let (_tmp, mut db) = fresh();
+        exec(
+            &mut db,
+            "RELATION S { sno Text } { KEY { sno } };
+             RELATION SP { sno Text } { KEY { sno } };
+             CONSTRAINT never FALSE;
+             CONSTRAINT same (S { sno }) EQ (SP { sno });
+             CONSTRAINT proper (SP { sno }) SUBSET (S { sno });
+             CONSTRAINT wrapped ((S { sno }) SUBSET_OF (SP { sno })) AND TRUE;
+             CONSTRAINT filtered (S WHERE sno = \"S1\") SUBSET_OF (SP);
+             INSERT S RELATION { TUPLE { sno \"S1\" } };
+             INSERT SP RELATION { TUPLE { sno \"S1\" } };
+             INSERT S RELATION { TUPLE { sno \"S2\" } };",
+        );
+        let mut txn = db.begin().expect("begin");
+        assert_eq!(
+            txn.scan("S").expect("S"),
+            vec![text_row("S1"), text_row("S2")]
+        );
+        txn.rollback().expect("end");
+    }
+
+    #[test]
+    fn an_inlined_view_inclusion_is_still_checked() {
+        let (_tmp, mut db) = fresh();
+        exec(
+            &mut db,
+            "RELATION S { sno Text } { KEY { sno } };
+             RELATION T { sno Text } { KEY { sno } };
+             VIEW v AS S;
+             CONSTRAINT via (v { sno }) SUBSET_OF (T { sno });
+             INSERT T RELATION { TUPLE { sno \"ok\" } };
+             INSERT S RELATION { TUPLE { sno \"ok\" } };",
+        );
+        let err = exec_err(&mut db, "INSERT S RELATION { TUPLE { sno \"no\" } };");
+        assert_inclusion(&err, "via");
+    }
+
+    #[test]
+    fn a_constraint_added_over_bad_data_fails_the_next_write() {
+        let (_tmp, mut db) = fresh();
+        exec(
+            &mut db,
+            "RELATION S { id Int } { KEY { id } };
+             RELATION T { id Int } { KEY { id } };
+             INSERT S RELATION { TUPLE { id 1 } };
+             CONSTRAINT fk (S { id }) SUBSET_OF (T { id });",
+        );
+        let err = exec_err(&mut db, "INSERT S RELATION { TUPLE { id 2 } };");
+        assert_inclusion(&err, "fk");
+        let mut txn = db.begin().expect("begin");
+        assert_eq!(txn.scan("S").expect("S"), vec![int_row(1)]);
+        assert!(txn.scan("T").expect("T").is_empty());
+        txn.rollback().expect("end");
+        assert_eq!(
+            exec(
+                &mut db,
+                "INSERT T RELATION { TUPLE { id 1 }, TUPLE { id 2 } },
+                 INSERT S RELATION { TUPLE { id 2 } };"
+            ),
+            vec![Outcome::Ack { rows_written: 3 }]
+        );
+    }
+
+    #[test]
+    fn inclusion_reports_at_most_sixteen_offenders() {
+        let (_tmp, mut db) = fresh();
+        ship(&mut db);
+        let tuples: Vec<_> = (0..20)
+            .map(|i| format!("TUPLE {{ sno \"X{i}\", pno 1 }}"))
+            .collect();
+        let err = exec_err(
+            &mut db,
+            &format!("INSERT SP RELATION {{ {} }};", tuples.join(", ")),
+        );
+        assert_inclusion(&err, "fk");
+        let sample = err.offenders.as_ref().expect("offenders");
+        assert_eq!(sample.len(), 16);
+        assert_eq!(sample.heading().len(), 1);
+        for tuple in sample.iter() {
+            assert!(matches!(
+                tuple.values().first(),
+                Some(Value::Text(text)) if text.starts_with('X')
+            ));
+        }
+        assert_seed(&mut db);
+    }
+
+    #[test]
+    fn execute_script_rejects_a_source_past_one_mebibyte() {
+        let (_tmp, mut db) = fresh();
+        let before = names(&mut db);
+        let err = must_err(db.execute_script(&"x".repeat(MAX_SCRIPT_BYTES + 1)));
+        assert_eq!(err.kind, ErrorKind::Limits(LimitKind::ScriptBytes));
+        assert_eq!(err.message, "script is too long");
+        assert_eq!(names(&mut db), before);
+
+        let body = "RELATION S { id Int } { KEY { id } };";
+        let exact = format!("{}{body}", " ".repeat(MAX_SCRIPT_BYTES - body.len()));
+        assert_eq!(exact.len(), MAX_SCRIPT_BYTES);
+        db.execute_script(&exact).expect("one mebibyte");
+        assert!(names(&mut db).iter().any(|name| name == "S"));
+
+        let mut txn = db.begin().expect("begin");
+        let err = must_err(txn.execute_script(&"y".repeat(MAX_SCRIPT_BYTES + 1)));
+        assert_eq!(err.kind, ErrorKind::Limits(LimitKind::ScriptBytes));
+        txn.rollback().expect("end");
+    }
+
+    #[test]
+    fn a_query_statement_in_a_script_returns_a_relation() {
+        let (_tmp, mut db) = fresh();
+        let got = db
+            .execute_script(
+                "RELATION Q { n Int } { KEY { n } };
+                 INSERT Q RELATION { TUPLE { n 1 } };
+                 Q;",
+            )
+            .expect("script");
+        assert_eq!(got[0], Outcome::Ack { rows_written: 0 });
+        assert_eq!(got[1], Outcome::Ack { rows_written: 1 });
+        match &got[2] {
+            Outcome::Relation(rel) => assert_eq!(rel.sorted(), vec![int_row(1)]),
+            other => panic!("relation, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_crash_between_statements_drops_both() {
+        let tmp = TempDir::new();
+        let path = tmp.0.join("foo.rels");
+        let mut db = Database::open(&path, creating()).expect("create");
+        ship(&mut db);
+        {
+            let mut txn = db.begin().expect("begin");
+            txn.execute_script("INSERT S RELATION { TUPLE { sno \"S2\" } };")
+                .expect("insert");
+            txn.execute_script("INSERT SP RELATION { TUPLE { sno \"S2\", pno 2 } };")
+                .expect("child");
+            txn.finished = true;
+        }
+        drop(db);
+        let mut db = Database::open(&path, OpenOptions::default()).expect("reopen");
+        assert_seed(&mut db);
     }
 }

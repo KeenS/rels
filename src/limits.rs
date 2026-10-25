@@ -66,6 +66,9 @@ pub const DEFAULT_SORT_MEMORY: usize = 16 * 1024 * 1024;
 /// Hosts may not raise a memory cap above this.
 pub const MAX_MEMORY_CAP: usize = 1024 * 1024 * 1024;
 
+/// Bytes in one `execute_script` source.
+pub const MAX_SCRIPT_BYTES: usize = 1024 * 1024;
+
 /// `Dec` precision bounds.
 pub const DEC_PRECISION_MIN: u8 = 1;
 pub const DEC_PRECISION_MAX: u8 = 38;

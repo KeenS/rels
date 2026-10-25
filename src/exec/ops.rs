@@ -2,8 +2,11 @@
 //!
 //! `IndexScan`, `IndexLookup`, `Filter`, `Project`, `HashDistinct`, `Sort`,
 //! join, semi, set operators, `Extend`, aggregates, `Group`, `Ungroup`, `Wrap`,
-//! `Unwrap`, `WITH`, `Literal`, and `Empty` produce tuples. Writers return
-//! [`ErrorKind::Unsupported`]. A stored tuple, a literal row, a join or set
+//! `Unwrap`, `WITH`, `Literal`, and `Empty` produce tuples. A writer reads every
+//! input, then installs. Multiple assignment reads every arm before installing
+//! any of them. Inclusion dependencies are checked after that install. A query
+//! cursor that still contains a writer returns [`ErrorKind::Unsupported`]. A
+//! stored tuple, a literal row, a join or set
 //! output, an aggregate output, or a group or ungroup output spends one unit of
 //! fuel. Extend, wrap, unwrap, sort, and a `WITH` read do not spend it again.
 //! Sort keeps encoded tuples up to `sort_memory`, then writes
@@ -27,16 +30,16 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 
-use crate::ast::{RelExpr, Write as AstWrite};
+use crate::ast::{RelCmpOp, RelExpr, Write as AstWrite};
 use crate::catalog::{
-    catalog_rows, delete_key, get_key, insert_tuple, layout_of, load_snapshot, replace_relation,
-    spell_type,
+    catalog_rows, delete_key, get_key, insert_tuple, layout_of, load_snapshot, probe_index,
+    replace_relation, scan_rel, spell_type,
 };
 use crate::error::{ConstraintKind, Error, ErrorKind, LimitKind, Result};
 use crate::limits::{MAX_TUPLE_BYTES, MAX_VALUE_NESTING};
 use crate::logical::{
-    AttrRef, BoundAgg, BoundBool, BoundScalar, CatalogSnapshot, RelId, RelKind, TypeEnv,
-    bind_query, bind_writes, lower, rewrite,
+    AttrRef, Bound, BoundAgg, BoundBool, BoundKind, BoundScalar, CatalogSnapshot, RelId, RelKind,
+    TypeEnv, bind_query, bind_writes, decode_pred, lower, rewrite,
 };
 use crate::physical::{self, IndexStat, Order, PhysCatalog, PhysKind, PhysOp, RelStat};
 use crate::storage::btree::{self, tuple_count};
@@ -412,12 +415,12 @@ pub(crate) struct QueryLimits {
     pub(crate) db_path: PathBuf,
 }
 
-/// Run one single-target write. The caller makes the statement savepoint.
+/// Run one write statement. The caller makes the statement savepoint.
 ///
-/// `MultiWrite` is rejected. Reads are drained before any tuple is modified, so
-/// the right-hand side sees the pre-statement tree. `Ok` is the number of tuples
-/// inserted, deleted, and updated. A root swap counts every old tuple and every
-/// new tuple.
+/// Every input is drained before any tuple is modified, so each arm sees the
+/// pre-statement tree. `Ok` is the number of tuples inserted, deleted, and
+/// updated. A root swap counts every old tuple and every new tuple. A false
+/// inclusion restores nothing by itself; the caller restores `stmt_undo`.
 pub(crate) fn execute_write<S: Storage>(
     pager: &mut Pager<S>,
     writes: &[AstWrite],
@@ -2661,62 +2664,111 @@ fn u32_at(tuple: &Tuple, index: usize) -> Result<u32> {
     u32::try_from(int_at(tuple, index)?).map_err(|_| corrupt("catalog id"))
 }
 
+struct Staged {
+    name: String,
+    op: StagedOp,
+}
+
+enum StagedOp {
+    Insert {
+        rows: Vec<Tuple>,
+    },
+    Union {
+        key: Vec<u16>,
+        rows: Vec<Tuple>,
+    },
+    Minus {
+        key: Vec<u16>,
+        rows: Vec<Tuple>,
+    },
+    Delete {
+        key: Vec<u16>,
+        rows: Vec<Tuple>,
+    },
+    Update {
+        key: Vec<u16>,
+        pairs: Vec<(Tuple, Tuple)>,
+    },
+    Replace {
+        rows: Vec<Tuple>,
+    },
+}
+
 fn run_write<S: Storage>(
     pager: &mut Pager<S>,
     ctx: &mut Ctx,
     snap: &CatalogSnapshot,
     planned: &crate::physical::PhysOp,
 ) -> Result<u64> {
+    let staged = stage_writes(pager, ctx, snap, planned)?;
+    let written = install_writes(pager, &staged)?;
+    check_inclusions(pager, snap)?;
+    Ok(written)
+}
+
+fn stage_writes<S: Storage>(
+    pager: &mut Pager<S>,
+    ctx: &mut Ctx,
+    snap: &CatalogSnapshot,
+    planned: &crate::physical::PhysOp,
+) -> Result<Vec<Staged>> {
+    match &planned.kind {
+        PhysKind::MultiWrite { arms } => {
+            let mut staged = Vec::with_capacity(arms.len());
+            for arm in arms {
+                staged.push(stage_one(pager, ctx, snap, arm)?);
+            }
+            Ok(staged)
+        }
+        _ => Ok(vec![stage_one(pager, ctx, snap, planned)?]),
+    }
+}
+
+fn stage_one<S: Storage>(
+    pager: &mut Pager<S>,
+    ctx: &mut Ctx,
+    snap: &CatalogSnapshot,
+    planned: &crate::physical::PhysOp,
+) -> Result<Staged> {
     match &planned.kind {
         PhysKind::DeltaInsert { rel, input } => {
             let (name, _) = base_target(snap, *rel)?;
-            let rows = aligned(ctx, pager, input, &planned.heading)?;
-            let mut written = 0u64;
-            for tuple in rows {
-                insert_tuple(pager, name, &tuple)?;
-                written = add_rows(written, 1)?;
-            }
-            Ok(written)
+            Ok(Staged {
+                name: name.to_owned(),
+                op: StagedOp::Insert {
+                    rows: aligned(ctx, pager, input, &planned.heading)?,
+                },
+            })
         }
         PhysKind::DeltaUnion { rel, input } => {
             let (name, key) = base_target(snap, *rel)?;
-            let rows = aligned(ctx, pager, input, &planned.heading)?;
-            let mut written = 0u64;
-            for tuple in rows {
-                let key = key_values(&tuple, key)?;
-                match get_key(pager, name, &key)? {
-                    Some(stored) if stored == tuple => {}
-                    Some(_) => return Err(key_conflict()),
-                    None => {
-                        insert_tuple(pager, name, &tuple)?;
-                        written = add_rows(written, 1)?;
-                    }
-                }
-            }
-            Ok(written)
+            Ok(Staged {
+                name: name.to_owned(),
+                op: StagedOp::Union {
+                    key: key.to_vec(),
+                    rows: aligned(ctx, pager, input, &planned.heading)?,
+                },
+            })
         }
         PhysKind::DeltaMinus { rel, input } => {
             let (name, key) = base_target(snap, *rel)?;
-            let rows = aligned(ctx, pager, input, &planned.heading)?;
-            let mut written = 0u64;
-            for tuple in rows {
-                let key = key_values(&tuple, key)?;
-                if get_key(pager, name, &key)? == Some(tuple) {
-                    delete_key(pager, name, &key)?;
-                    written = add_rows(written, 1)?;
-                }
-            }
-            Ok(written)
+            Ok(Staged {
+                name: name.to_owned(),
+                op: StagedOp::Minus {
+                    key: key.to_vec(),
+                    rows: aligned(ctx, pager, input, &planned.heading)?,
+                },
+            })
         }
         PhysKind::DeltaDelete { rel, input } => {
             let (name, key) = base_target(snap, *rel)?;
-            let rows = drain(pager, ctx, input)?;
-            let mut written = 0u64;
-            for tuple in rows {
-                delete_key(pager, name, &key_values(&tuple, key)?)?;
-                written = add_rows(written, 1)?;
-            }
-            Ok(written)
+            Ok(Staged {
+                name: name.to_owned(),
+                op: StagedOp::Delete {
+                    key: key.to_vec(),
+                    rows: drain(pager, ctx, input)?,
+                },
+            })
         }
         PhysKind::DeltaUpdate { rel, sets, input } => {
             let (name, key) = base_target(snap, *rel)?;
@@ -2725,29 +2777,94 @@ fn run_write<S: Storage>(
             for tuple in &rows {
                 pairs.push((tuple.clone(), apply_sets(ctx, &input.heading, tuple, sets)?));
             }
-            for (old, _) in &pairs {
-                delete_key(pager, name, &key_values(old, key)?)?;
-            }
-            let mut written = 0u64;
-            for (old, new_tuple) in &pairs {
-                let changed = key_values(old, key)? != key_values(new_tuple, key)?;
-                insert_tuple(pager, name, new_tuple)?;
-                written = add_rows(written, if changed { 2 } else { 1 })?;
-            }
-            Ok(written)
+            Ok(Staged {
+                name: name.to_owned(),
+                op: StagedOp::Update {
+                    key: key.to_vec(),
+                    pairs,
+                },
+            })
         }
         PhysKind::Replace { rel, input } => {
             let (name, _) = base_target(snap, *rel)?;
             let rows = aligned(ctx, pager, input, &planned.heading)?;
             let unique = RelationValue::try_new(planned.heading.clone(), rows)?;
-            let tuples: Vec<Tuple> = unique.iter().cloned().collect();
-            replace_relation(pager, name, &tuples)
+            Ok(Staged {
+                name: name.to_owned(),
+                op: StagedOp::Replace {
+                    rows: unique.iter().cloned().collect(),
+                },
+            })
         }
-        PhysKind::MultiWrite { .. } => Err(Error::new(
-            ErrorKind::Unsupported("write"),
-            "operator is not implemented",
-        )),
         _ => Err(internal("write")),
+    }
+}
+
+fn install_writes<S: Storage>(pager: &mut Pager<S>, staged: &[Staged]) -> Result<u64> {
+    let mut written = 0u64;
+    for step in staged {
+        written = add_rows(written, install_one(pager, step)?)?;
+    }
+    Ok(written)
+}
+
+fn install_one<S: Storage>(pager: &mut Pager<S>, staged: &Staged) -> Result<u64> {
+    match &staged.op {
+        StagedOp::Insert { rows } => {
+            let mut written = 0u64;
+            for tuple in rows {
+                insert_tuple(pager, &staged.name, tuple)?;
+                written = add_rows(written, 1)?;
+            }
+            Ok(written)
+        }
+        StagedOp::Union { key, rows } => {
+            let mut written = 0u64;
+            for tuple in rows {
+                let values = key_values(tuple, key)?;
+                match get_key(pager, &staged.name, &values)? {
+                    Some(stored) if &stored == tuple => {}
+                    Some(_) => return Err(key_conflict()),
+                    None => {
+                        insert_tuple(pager, &staged.name, tuple)?;
+                        written = add_rows(written, 1)?;
+                    }
+                }
+            }
+            Ok(written)
+        }
+        StagedOp::Minus { key, rows } => {
+            let mut written = 0u64;
+            for tuple in rows {
+                let values = key_values(tuple, key)?;
+                if get_key(pager, &staged.name, &values)?.as_ref() == Some(tuple) {
+                    delete_key(pager, &staged.name, &values)?;
+                    written = add_rows(written, 1)?;
+                }
+            }
+            Ok(written)
+        }
+        StagedOp::Delete { key, rows } => {
+            let mut written = 0u64;
+            for tuple in rows {
+                delete_key(pager, &staged.name, &key_values(tuple, key)?)?;
+                written = add_rows(written, 1)?;
+            }
+            Ok(written)
+        }
+        StagedOp::Update { key, pairs } => {
+            for (old, _) in pairs {
+                delete_key(pager, &staged.name, &key_values(old, key)?)?;
+            }
+            let mut written = 0u64;
+            for (old, new_tuple) in pairs {
+                let changed = key_values(old, key)? != key_values(new_tuple, key)?;
+                insert_tuple(pager, &staged.name, new_tuple)?;
+                written = add_rows(written, if changed { 2 } else { 1 })?;
+            }
+            Ok(written)
+        }
+        StagedOp::Replace { rows } => replace_relation(pager, &staged.name, rows),
     }
 }
 
@@ -2818,6 +2935,200 @@ fn add_rows(written: u64, extra: u64) -> Result<u64> {
     written
         .checked_add(extra)
         .ok_or_else(|| internal("tuple count"))
+}
+
+const MAX_OFFENDERS: usize = 16;
+
+struct IncSide {
+    name: String,
+    ordinals: Vec<u16>,
+    heading: Heading,
+    attr_names: Vec<String>,
+}
+
+fn check_inclusions<S: Storage>(pager: &mut Pager<S>, snap: &CatalogSnapshot) -> Result<()> {
+    for row in catalog_rows(pager, "sys.Constraints")? {
+        let name = text_at(&row, 0)?;
+        let Some(Value::Bytes(bytes)) = row.values().get(2) else {
+            return Err(corrupt("catalog constraint"));
+        };
+        let pred = decode_pred(bytes)?;
+        let Some((subset, superset)) = inclusion_pair(snap, &pred)? else {
+            continue;
+        };
+        enforce_inclusion(pager, &name, &subset, &superset)?;
+    }
+    Ok(())
+}
+
+fn inclusion_pair(snap: &CatalogSnapshot, pred: &BoundBool) -> Result<Option<(IncSide, IncSide)>> {
+    let (left, right) = match pred {
+        BoundBool::RelCmp(left, RelCmpOp::SubsetEq, right) => (left.as_ref(), right.as_ref()),
+        BoundBool::RelCmp(left, RelCmpOp::SupersetEq, right) => (right.as_ref(), left.as_ref()),
+        _ => return Ok(None),
+    };
+    let Some(subset) = inclusion_side(snap, left)? else {
+        return Ok(None);
+    };
+    let Some(superset) = inclusion_side(snap, right)? else {
+        return Ok(None);
+    };
+    Ok(Some((subset, superset)))
+}
+
+fn inclusion_side(snap: &CatalogSnapshot, bound: &Bound) -> Result<Option<IncSide>> {
+    match &bound.kind {
+        BoundKind::Get { rel } => {
+            let (name, stored) = stored_by_id(snap, *rel)?;
+            if stored.kind == RelKind::View {
+                return Ok(None);
+            }
+            let mut ordinals = Vec::with_capacity(stored.heading.len());
+            for ord in 0..stored.heading.len() {
+                ordinals.push(u16::try_from(ord).map_err(|_| internal("ordinal"))?);
+            }
+            let attr_names = stored
+                .heading
+                .attrs()
+                .iter()
+                .map(|attr| attr.name.as_str().to_owned())
+                .collect();
+            Ok(Some(IncSide {
+                name: name.to_owned(),
+                ordinals,
+                heading: bound.heading.clone(),
+                attr_names,
+            }))
+        }
+        BoundKind::Rename { input } => {
+            let Some(mut side) = inclusion_side(snap, input)? else {
+                return Ok(None);
+            };
+            side.heading = bound.heading.clone();
+            Ok(Some(side))
+        }
+        BoundKind::Project { input, keep } => {
+            let Some(side) = inclusion_side(snap, input)? else {
+                return Ok(None);
+            };
+            let mut ordinals = Vec::with_capacity(keep.len());
+            let mut attr_names = Vec::with_capacity(keep.len());
+            for ord in keep {
+                let index = usize::from(*ord);
+                let Some(stored) = side.ordinals.get(index) else {
+                    return Err(corrupt("catalog constraint"));
+                };
+                let Some(attr) = side.attr_names.get(index) else {
+                    return Err(corrupt("catalog constraint"));
+                };
+                ordinals.push(*stored);
+                attr_names.push(attr.clone());
+            }
+            Ok(Some(IncSide {
+                name: side.name,
+                ordinals,
+                heading: bound.heading.clone(),
+                attr_names,
+            }))
+        }
+        _ => Ok(None),
+    }
+}
+
+fn stored_by_id(snap: &CatalogSnapshot, id: RelId) -> Result<(&str, &crate::logical::StoredRel)> {
+    snap.rels
+        .iter()
+        .find(|(_, rel)| rel.id == id)
+        .map(|(name, rel)| (name.as_str(), rel))
+        .ok_or_else(|| corrupt("catalog relation"))
+}
+
+fn enforce_inclusion<S: Storage>(
+    pager: &mut Pager<S>,
+    name: &str,
+    subset: &IncSide,
+    superset: &IncSide,
+) -> Result<()> {
+    let rows = scan_rel(pager, &subset.name)?;
+    let mut offenders = Vec::new();
+    if let Some(index) = leading_index(pager, &superset.name, &superset.attr_names)? {
+        for tuple in &rows {
+            if offenders.len() == MAX_OFFENDERS {
+                break;
+            }
+            let key = key_values(tuple, &subset.ordinals)?;
+            if probe_index(pager, &index, &key)?.is_empty() {
+                offenders.push(Tuple::new(key));
+            }
+        }
+    } else {
+        let mut present = HashSet::new();
+        for tuple in scan_rel(pager, &superset.name)? {
+            present.insert(encode_tuple_key(&key_values(&tuple, &superset.ordinals)?)?);
+        }
+        for tuple in &rows {
+            if offenders.len() == MAX_OFFENDERS {
+                break;
+            }
+            let key = key_values(tuple, &subset.ordinals)?;
+            if !present.contains(&encode_tuple_key(&key)?) {
+                offenders.push(Tuple::new(key));
+            }
+        }
+    }
+    if offenders.is_empty() {
+        return Ok(());
+    }
+    let sample = RelationValue::try_new(subset.heading.clone(), offenders)?;
+    Err(Error::new(
+        ErrorKind::Constraint {
+            name: name.to_owned(),
+            kind: ConstraintKind::Inclusion,
+        },
+        format!("inclusion `{name}` is false"),
+    )
+    .with_offenders(sample))
+}
+
+fn leading_index<S: Storage>(
+    pager: &mut Pager<S>,
+    rel: &str,
+    prefix: &[String],
+) -> Result<Option<String>> {
+    if prefix.is_empty() {
+        return Ok(None);
+    }
+    for row in catalog_rows(pager, "sys.Indexes")? {
+        if text_at(&row, 2)? != rel {
+            continue;
+        }
+        let index_name = text_at(&row, 0)?;
+        let attrs = index_attr_names(pager, &index_name)?;
+        if attrs.len() >= prefix.len() && attrs[..prefix.len()] == prefix[..] {
+            return Ok(Some(index_name));
+        }
+    }
+    Ok(None)
+}
+
+fn index_attr_names<S: Storage>(pager: &mut Pager<S>, index_name: &str) -> Result<Vec<String>> {
+    let mut parts = Vec::new();
+    for row in catalog_rows(pager, "sys.IndexAttrs")? {
+        if text_at(&row, 0)? != index_name {
+            continue;
+        }
+        parts.push((int_at(&row, 1)?, text_at(&row, 2)?));
+    }
+    parts.sort_by_key(|(position, _)| *position);
+    let mut names = Vec::with_capacity(parts.len());
+    for (expected, (position, name)) in parts.into_iter().enumerate() {
+        let slot = i64::try_from(expected).map_err(|_| corrupt("catalog index"))?;
+        if position != slot {
+            return Err(corrupt("catalog index"));
+        }
+        names.push(name);
+    }
+    Ok(names)
 }
 
 fn key_conflict() -> Error {
