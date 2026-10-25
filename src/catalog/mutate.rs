@@ -192,6 +192,56 @@ pub(crate) fn delete_key<S: Storage>(
     delete_existing(pager, &mut rel, &tuple)
 }
 
+/// Build a fresh tree for `tuples`, swap it in, and freelist the old one.
+///
+/// Uniqueness is `insert_unique` on the new tree. A duplicate key leaves the
+/// old tree in place. `Ok` is the old cardinality plus the new one.
+pub(crate) fn replace_relation<S: Storage>(
+    pager: &mut Pager<S>,
+    name: &str,
+    tuples: &[Tuple],
+) -> Result<u64> {
+    let mut rel = load_relation(pager, name)?;
+    require_base(&rel)?;
+    for tuple in tuples {
+        check_tuple(&rel, tuple)?;
+    }
+    let old_count = btree::tuple_count(pager, rel.root)?;
+    let clustered_name = clustered_index_name(&rel)?.to_owned();
+    let mut clustered_root = btree::create(pager)?;
+    let mut secondaries = Vec::new();
+    for (index_name, attrs, unique) in secondary_specs(&rel) {
+        secondaries.push((index_name, btree::create(pager)?, attrs, unique));
+    }
+    let old_clustered = rel.root;
+    let mut old_secondaries = Vec::with_capacity(secondaries.len());
+    for (index_name, _, _, _) in &secondaries {
+        old_secondaries.push(index_root(&rel, index_name)?);
+    }
+    for tuple in tuples {
+        let slots = tuple.values();
+        let clustered = encode_tuple_key(&clustered_values(&rel, slots)?)?;
+        let payload = encode_tuple(tuple)?;
+        clustered_root = btree::insert_unique(pager, clustered_root, &clustered, &payload)?;
+        for (_index_name, root, attrs, unique) in &mut secondaries {
+            let key = encode_tuple_key(&secondary_key(&rel, attrs, *unique, slots)?)?;
+            *root = btree::insert_unique(pager, *root, &key, &clustered)?;
+        }
+    }
+    persist_root(pager, &mut rel, &clustered_name, clustered_root)?;
+    for (index_name, root, _, _) in &secondaries {
+        persist_root(pager, &mut rel, index_name, *root)?;
+    }
+    btree::destroy(pager, old_clustered)?;
+    for root in old_secondaries {
+        btree::destroy(pager, root)?;
+    }
+    let new_count = u64::try_from(tuples.len()).map_err(|_| internal("tuple count"))?;
+    old_count
+        .checked_add(new_count)
+        .ok_or_else(|| internal("tuple count"))
+}
+
 /// Replace the tuple identified by `old_key`. Roots are reloaded between the delete and the insert.
 pub(crate) fn update_tuple<S: Storage>(
     pager: &mut Pager<S>,

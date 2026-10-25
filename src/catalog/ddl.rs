@@ -10,8 +10,8 @@ use std::collections::{BTreeSet, HashSet};
 
 use crate::ast::print::{bool_to_string, expr_to_string};
 use crate::ast::{
-    BoolExpr, CaseArm, CaseBody, DropKind, Literal, Pattern, Program, ProjectList, RelExpr,
-    RelationDef, ScalarExpr, Statement, TypeDef, VariantDef,
+    BoolExpr, CaseArm, CaseBody, DropKind, Literal, Pattern, ProjectList, RelExpr, RelationDef,
+    ScalarExpr, Statement, TypeDef, VariantDef,
 };
 use crate::error::{Error, ErrorKind, LimitKind, Result};
 use crate::limits::MAX_CATALOG_OBJECTS;
@@ -40,14 +40,6 @@ const TYPE_TABLES: [&str; 6] = [
     "sys.Variants",
     "sys.VariantFields",
 ];
-
-/// Run every statement. On error, earlier statements of this program stay applied.
-pub(crate) fn execute_program<S: Storage>(pager: &mut Pager<S>, program: &Program) -> Result<()> {
-    for statement in &program.statements {
-        execute_statement(pager, statement)?;
-    }
-    Ok(())
-}
 
 /// Rebuild the scalar-type map from the catalog. `Dec(p,s)` rows are not decls.
 pub(crate) fn load_type_env<S: Storage>(pager: &mut Pager<S>) -> Result<TypeEnv> {
@@ -114,7 +106,10 @@ pub(crate) fn load_type_env<S: Storage>(pager: &mut Pager<S>) -> Result<TypeEnv>
     Ok(env)
 }
 
-fn execute_statement<S: Storage>(pager: &mut Pager<S>, statement: &Statement) -> Result<()> {
+pub(crate) fn execute_statement<S: Storage>(
+    pager: &mut Pager<S>,
+    statement: &Statement,
+) -> Result<()> {
     match statement {
         Statement::TypeDef(def) => execute_type(pager, def),
         Statement::RelationDef(def) => execute_relation(pager, def),

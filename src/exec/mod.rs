@@ -8,4 +8,4 @@ mod ops;
 
 #[cfg(test)]
 pub(crate) use ops::open_query_sorted;
-pub(crate) use ops::{QueryCursor, QueryLimits, open_query};
+pub(crate) use ops::{QueryCursor, QueryLimits, execute_write, open_query};

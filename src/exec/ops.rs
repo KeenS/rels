@@ -27,13 +27,16 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 
-use crate::ast::RelExpr;
-use crate::catalog::{catalog_rows, layout_of, load_snapshot, spell_type};
-use crate::error::{Error, ErrorKind, LimitKind, Result};
+use crate::ast::{RelExpr, Write as AstWrite};
+use crate::catalog::{
+    catalog_rows, delete_key, get_key, insert_tuple, layout_of, load_snapshot, replace_relation,
+    spell_type,
+};
+use crate::error::{ConstraintKind, Error, ErrorKind, LimitKind, Result};
 use crate::limits::{MAX_TUPLE_BYTES, MAX_VALUE_NESTING};
 use crate::logical::{
     AttrRef, BoundAgg, BoundBool, BoundScalar, CatalogSnapshot, RelId, RelKind, TypeEnv,
-    bind_query, lower, rewrite,
+    bind_query, bind_writes, lower, rewrite,
 };
 use crate::physical::{self, IndexStat, Order, PhysCatalog, PhysKind, PhysOp, RelStat};
 use crate::storage::btree::{self, tuple_count};
@@ -373,6 +376,14 @@ impl<'a, S: Storage> Drop for QueryCursor<'a, S> {
     }
 }
 
+impl Drop for Ctx {
+    fn drop(&mut self) {
+        for path in &self.runs {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
 impl<'a, S: Storage> QueryCursor<'a, S> {
     pub(crate) fn heading(&self) -> &Heading {
         &self.heading
@@ -399,6 +410,38 @@ pub(crate) struct QueryLimits {
     pub(crate) sort_memory: usize,
     pub(crate) hash_memory: usize,
     pub(crate) db_path: PathBuf,
+}
+
+/// Run one single-target write. The caller makes the statement savepoint.
+///
+/// `MultiWrite` is rejected. Reads are drained before any tuple is modified, so
+/// the right-hand side sees the pre-statement tree. `Ok` is the number of tuples
+/// inserted, deleted, and updated. A root swap counts every old tuple and every
+/// new tuple.
+pub(crate) fn execute_write<S: Storage>(
+    pager: &mut Pager<S>,
+    writes: &[AstWrite],
+    limits: QueryLimits,
+) -> Result<u64> {
+    let mut snap = load_snapshot(pager)?;
+    snap.params.clear();
+    let bound = bind_writes(&mut snap, writes)?;
+    let planned = physical::plan(&rewrite(&lower(&bound)?)?, &phys_catalog(pager, &snap)?)?;
+    let rels = exec_rels(pager, &snap)?;
+    let mut ctx = Ctx {
+        fuel: limits.fuel,
+        cancel: limits.cancel,
+        params: Vec::new(),
+        types: snap.types.clone(),
+        rels,
+        sort_memory: limits.sort_memory,
+        db_path: limits.db_path,
+        runs: Vec::new(),
+        hash_memory: limits.hash_memory,
+        hash_used: 0,
+        withs: Vec::new(),
+    };
+    run_write(pager, &mut ctx, &snap, &planned)
 }
 
 /// Bind, rewrite, and plan `expr`. The cursor borrows `pager`.
@@ -2616,6 +2659,175 @@ fn bool_at(tuple: &Tuple, index: usize) -> Result<bool> {
 
 fn u32_at(tuple: &Tuple, index: usize) -> Result<u32> {
     u32::try_from(int_at(tuple, index)?).map_err(|_| corrupt("catalog id"))
+}
+
+fn run_write<S: Storage>(
+    pager: &mut Pager<S>,
+    ctx: &mut Ctx,
+    snap: &CatalogSnapshot,
+    planned: &crate::physical::PhysOp,
+) -> Result<u64> {
+    match &planned.kind {
+        PhysKind::DeltaInsert { rel, input } => {
+            let (name, _) = base_target(snap, *rel)?;
+            let rows = aligned(ctx, pager, input, &planned.heading)?;
+            let mut written = 0u64;
+            for tuple in rows {
+                insert_tuple(pager, name, &tuple)?;
+                written = add_rows(written, 1)?;
+            }
+            Ok(written)
+        }
+        PhysKind::DeltaUnion { rel, input } => {
+            let (name, key) = base_target(snap, *rel)?;
+            let rows = aligned(ctx, pager, input, &planned.heading)?;
+            let mut written = 0u64;
+            for tuple in rows {
+                let key = key_values(&tuple, key)?;
+                match get_key(pager, name, &key)? {
+                    Some(stored) if stored == tuple => {}
+                    Some(_) => return Err(key_conflict()),
+                    None => {
+                        insert_tuple(pager, name, &tuple)?;
+                        written = add_rows(written, 1)?;
+                    }
+                }
+            }
+            Ok(written)
+        }
+        PhysKind::DeltaMinus { rel, input } => {
+            let (name, key) = base_target(snap, *rel)?;
+            let rows = aligned(ctx, pager, input, &planned.heading)?;
+            let mut written = 0u64;
+            for tuple in rows {
+                let key = key_values(&tuple, key)?;
+                if get_key(pager, name, &key)? == Some(tuple) {
+                    delete_key(pager, name, &key)?;
+                    written = add_rows(written, 1)?;
+                }
+            }
+            Ok(written)
+        }
+        PhysKind::DeltaDelete { rel, input } => {
+            let (name, key) = base_target(snap, *rel)?;
+            let rows = drain(pager, ctx, input)?;
+            let mut written = 0u64;
+            for tuple in rows {
+                delete_key(pager, name, &key_values(&tuple, key)?)?;
+                written = add_rows(written, 1)?;
+            }
+            Ok(written)
+        }
+        PhysKind::DeltaUpdate { rel, sets, input } => {
+            let (name, key) = base_target(snap, *rel)?;
+            let rows = drain(pager, ctx, input)?;
+            let mut pairs = Vec::with_capacity(rows.len());
+            for tuple in &rows {
+                pairs.push((tuple.clone(), apply_sets(ctx, &input.heading, tuple, sets)?));
+            }
+            for (old, _) in &pairs {
+                delete_key(pager, name, &key_values(old, key)?)?;
+            }
+            let mut written = 0u64;
+            for (old, new_tuple) in &pairs {
+                let changed = key_values(old, key)? != key_values(new_tuple, key)?;
+                insert_tuple(pager, name, new_tuple)?;
+                written = add_rows(written, if changed { 2 } else { 1 })?;
+            }
+            Ok(written)
+        }
+        PhysKind::Replace { rel, input } => {
+            let (name, _) = base_target(snap, *rel)?;
+            let rows = aligned(ctx, pager, input, &planned.heading)?;
+            let unique = RelationValue::try_new(planned.heading.clone(), rows)?;
+            let tuples: Vec<Tuple> = unique.iter().cloned().collect();
+            replace_relation(pager, name, &tuples)
+        }
+        PhysKind::MultiWrite { .. } => Err(Error::new(
+            ErrorKind::Unsupported("write"),
+            "operator is not implemented",
+        )),
+        _ => Err(internal("write")),
+    }
+}
+
+fn aligned<S: Storage>(
+    ctx: &mut Ctx,
+    pager: &mut Pager<S>,
+    input: &crate::physical::PhysOp,
+    target: &Heading,
+) -> Result<Vec<Tuple>> {
+    let rows = drain(pager, ctx, input)?;
+    let mut out = Vec::with_capacity(rows.len());
+    for tuple in rows {
+        out.push(align(&input.heading, &tuple, target)?);
+    }
+    Ok(out)
+}
+
+fn drain<S: Storage>(
+    pager: &mut Pager<S>,
+    ctx: &mut Ctx,
+    input: &crate::physical::PhysOp,
+) -> Result<Vec<Tuple>> {
+    let mut node = build(input)?;
+    let mut rows = Vec::new();
+    while let Some(tuple) = step(pager, ctx, &mut node)? {
+        rows.push(tuple);
+    }
+    Ok(rows)
+}
+
+fn apply_sets(
+    ctx: &mut Ctx,
+    heading: &Heading,
+    tuple: &Tuple,
+    sets: &[(u16, BoundScalar)],
+) -> Result<Tuple> {
+    let mut pending = Vec::with_capacity(sets.len());
+    for (ordinal, scalar) in sets {
+        pending.push((
+            *ordinal,
+            eval_extend_item(&mut ctx.types, &ctx.params, heading, tuple, scalar)?,
+        ));
+    }
+    let mut values = tuple.values().to_vec();
+    for (ordinal, value) in pending {
+        let slot = values
+            .get_mut(usize::from(ordinal))
+            .ok_or_else(|| internal("update ordinal"))?;
+        *slot = value;
+    }
+    Ok(Tuple::new(values))
+}
+
+fn base_target(snap: &CatalogSnapshot, id: RelId) -> Result<(&str, &[u16])> {
+    let (name, stored) = snap
+        .rels
+        .iter()
+        .find(|(_, rel)| rel.id == id)
+        .ok_or_else(|| internal("relation"))?;
+    if stored.kind != RelKind::Base {
+        return Err(Error::type_error(format!("cannot assign to `{name}`")));
+    }
+    let key = stored.keys.first().ok_or_else(|| internal("key"))?;
+    Ok((name.as_str(), key.as_slice()))
+}
+
+fn add_rows(written: u64, extra: u64) -> Result<u64> {
+    written
+        .checked_add(extra)
+        .ok_or_else(|| internal("tuple count"))
+}
+
+fn key_conflict() -> Error {
+    Error::new(
+        ErrorKind::Constraint {
+            name: "key".to_owned(),
+            kind: ConstraintKind::Key,
+        },
+        "duplicate key",
+    )
 }
 
 fn corrupt(message: &'static str) -> Error {

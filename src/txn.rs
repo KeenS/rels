@@ -270,16 +270,39 @@ impl<'db> Txn<'db> {
 
     /// Run a parsed program inside this transaction.
     ///
-    /// Each statement bumps `schema_version` once and becomes [`Outcome::Ack`]
-    /// with `rows_written` zero. A failure leaves earlier statements of this
-    /// program applied and returns no outcome vector. Queries, writes, `CHECK`,
-    /// and `EXPLAIN` are rejected until a later pass.
+    /// Each successful statement is a savepoint. A failure restores that
+    /// statement and leaves earlier statements applied. DDL reports zero rows.
+    /// A single-target write reports how many tuples it inserted, deleted, and
+    /// updated. Multiple assignment, queries, `CHECK`, and `EXPLAIN` are
+    /// rejected until a later pass. A database constraint is not evaluated.
     pub fn execute_ast(&mut self, program: &Program) -> Result<Vec<Outcome>> {
-        catalog::execute_program(&mut self.db.pager, program)?;
-        Ok(vec![
-            Outcome::Ack { rows_written: 0 };
-            program.statements.len()
-        ])
+        let mut outcomes = Vec::with_capacity(program.statements.len());
+        for statement in &program.statements {
+            let outcome = match self.execute_one(statement) {
+                Ok(outcome) => outcome,
+                Err(err) => {
+                    self.db.pager.stmt_abort()?;
+                    return Err(err);
+                }
+            };
+            self.db.pager.stmt_success();
+            outcomes.push(outcome);
+        }
+        Ok(outcomes)
+    }
+
+    fn execute_one(&mut self, statement: &crate::ast::Statement) -> Result<Outcome> {
+        match statement {
+            crate::ast::Statement::Writes(arms) => {
+                let limits = self.limits();
+                let rows = exec::execute_write(&mut self.db.pager, arms, limits)?;
+                Ok(Outcome::Ack { rows_written: rows })
+            }
+            other => {
+                catalog::execute_statement(&mut self.db.pager, other)?;
+                Ok(Outcome::Ack { rows_written: 0 })
+            }
+        }
     }
 
     /// Parse one relation expression and stream it.
@@ -367,22 +390,30 @@ impl<'db> Txn<'db> {
         key: &[&str],
         indexes: &[catalog::IndexSpec<'_>],
     ) -> Result<()> {
-        catalog::create_base(&mut self.db.pager, name, attrs, key, indexes)
+        catalog::create_base(&mut self.db.pager, name, attrs, key, indexes)?;
+        self.db.pager.stmt_success();
+        Ok(())
     }
 
     /// Insert one tuple and maintain every secondary index.
     pub(crate) fn insert(&mut self, name: &str, tuple: &Tuple) -> Result<()> {
-        catalog::insert_tuple(&mut self.db.pager, name, tuple)
+        catalog::insert_tuple(&mut self.db.pager, name, tuple)?;
+        self.db.pager.stmt_success();
+        Ok(())
     }
 
     /// Delete the tuple with this clustered key.
     pub(crate) fn delete_key(&mut self, name: &str, key: &[Value]) -> Result<()> {
-        catalog::delete_key(&mut self.db.pager, name, key)
+        catalog::delete_key(&mut self.db.pager, name, key)?;
+        self.db.pager.stmt_success();
+        Ok(())
     }
 
     /// Replace the tuple identified by `old_key`.
     pub(crate) fn update(&mut self, name: &str, old_key: &[Value], tuple: &Tuple) -> Result<()> {
-        catalog::update_tuple(&mut self.db.pager, name, old_key, tuple)
+        catalog::update_tuple(&mut self.db.pager, name, old_key, tuple)?;
+        self.db.pager.stmt_success();
+        Ok(())
     }
 
     /// The tuple for this clustered key, or `None` when it is absent.
@@ -1548,12 +1579,11 @@ mod tests {
             ErrorKind::Unsupported("explain")
         );
         assert_eq!(
-            exec_err(
+            exec(
                 &mut db,
                 "INSERT S RELATION { id Int, name Text } { TUPLE { id 1, name \"a\" } };"
-            )
-            .kind,
-            ErrorKind::Unsupported("write")
+            ),
+            vec![Outcome::Ack { rows_written: 1 }]
         );
         assert_eq!(
             exec_err(&mut db, "S;").kind,
@@ -2551,6 +2581,386 @@ mod tests {
         txn.insert("S", &int_row(1)).expect("insert");
         let err = must_err(txn.query_sorted("S", &[1]).expect("open").next());
         assert_eq!(err.kind, ErrorKind::Internal("ordinal"));
+        txn.rollback().expect("end");
+    }
+
+    fn pair(id: i64, city: &str) -> Tuple {
+        Tuple::new(vec![Value::Int(id), Value::Text(city.to_owned())])
+    }
+
+    fn ints_pair(sno: i64, city: i64) -> Tuple {
+        Tuple::new(vec![Value::Int(sno), Value::Int(city)])
+    }
+
+    fn is_key(err: &Error) -> bool {
+        matches!(
+            err.kind,
+            ErrorKind::Constraint {
+                kind: ConstraintKind::Key,
+                ..
+            }
+        )
+    }
+
+    fn run(txn: &mut Txn<'_>, src: &str) -> Vec<Outcome> {
+        txn.execute_ast(&script(src)).expect(src)
+    }
+
+    fn run_err(txn: &mut Txn<'_>, src: &str) -> Error {
+        must_err(txn.execute_ast(&script(src)))
+    }
+
+    fn expect_s(txn: &mut Txn<'_>, rows: &[Tuple]) {
+        assert_eq!(txn.scan("S").expect("scan"), rows);
+        let cities = ["a", "b", "c", "d", "e", "q", "z", "other", "missing"];
+        for city in cities {
+            let expect: Vec<Tuple> = rows
+                .iter()
+                .filter(|row| matches!(&row.values()[1], Value::Text(found) if found == city))
+                .cloned()
+                .collect();
+            assert_eq!(
+                txn.probe("S_city", &[Value::Text(city.to_owned())])
+                    .expect("city"),
+                expect,
+                "{city}"
+            );
+        }
+        for row in rows {
+            let Value::Int(id) = row.values()[0] else {
+                panic!("id");
+            };
+            assert_eq!(
+                txn.probe("S_key_0", &[Value::Int(id)]).expect("id"),
+                vec![row.clone()]
+            );
+        }
+    }
+
+    fn heading_names(txn: &mut Txn<'_>, src: &str) -> Vec<String> {
+        txn.query(src)
+            .expect(src)
+            .heading()
+            .attrs()
+            .iter()
+            .map(|attr| attr.name.as_str().to_owned())
+            .collect()
+    }
+
+    #[test]
+    fn single_target_writes_enforce_keys_and_count_rows() {
+        let (_tmp, mut db) = fresh();
+        exec(
+            &mut db,
+            "RELATION S { id Int, city Text } { KEY { id } };
+             INDEX S_city ON S { city };
+             RELATION T { id Int } { KEY { id } };
+             RELATION P { sno Int, city Int } { KEY { sno } };
+             RELATION U { id Int, city Text } { KEY { id }, KEY { city } };
+             CONSTRAINT fk (S { id }) SUBSET_OF (T { id });
+             CONSTRAINT never FALSE;",
+        );
+        let mut txn = db.begin().expect("begin");
+        assert_eq!(
+            run(
+                &mut txn,
+                "INSERT S RELATION { TUPLE { id 1, city \"a\" } };"
+            ),
+            vec![Outcome::Ack { rows_written: 1 }]
+        );
+        expect_s(&mut txn, &[pair(1, "a")]);
+        assert_eq!(
+            run(
+                &mut txn,
+                "INSERT S RELATION { TUPLE { id 2, city \"a\" } };"
+            ),
+            vec![Outcome::Ack { rows_written: 1 }]
+        );
+        expect_s(&mut txn, &[pair(1, "a"), pair(2, "a")]);
+
+        assert_eq!(
+            run(&mut txn, "S := S UNION S;"),
+            vec![Outcome::Ack { rows_written: 0 }]
+        );
+        expect_s(&mut txn, &[pair(1, "a"), pair(2, "a")]);
+        assert_eq!(
+            run(&mut txn, "S := S UNION (S { city, id });"),
+            vec![Outcome::Ack { rows_written: 0 }]
+        );
+        assert_eq!(
+            run(
+                &mut txn,
+                "S := S UNION RELATION { TUPLE { id 2, city \"a\" }, TUPLE { id 3, city \"c\" } };"
+            ),
+            vec![Outcome::Ack { rows_written: 1 }]
+        );
+        expect_s(&mut txn, &[pair(1, "a"), pair(2, "a"), pair(3, "c")]);
+
+        let err = run_err(
+            &mut txn,
+            "S := S UNION RELATION { TUPLE { id 9, city \"z\" }, TUPLE { id 1, city \"other\" } };",
+        );
+        assert!(is_key(&err));
+        expect_s(&mut txn, &[pair(1, "a"), pair(2, "a"), pair(3, "c")]);
+        assert_eq!(
+            run(
+                &mut txn,
+                "S := S MINUS RELATION { TUPLE { id 1, city \"other\" } };"
+            ),
+            vec![Outcome::Ack { rows_written: 0 }]
+        );
+        expect_s(&mut txn, &[pair(1, "a"), pair(2, "a"), pair(3, "c")]);
+        assert_eq!(
+            run(
+                &mut txn,
+                "S := S MINUS RELATION { TUPLE { id 3, city \"c\" }, TUPLE { id 3, city \"c\" } };"
+            ),
+            vec![Outcome::Ack { rows_written: 1 }]
+        );
+        expect_s(&mut txn, &[pair(1, "a"), pair(2, "a")]);
+        assert_eq!(
+            run(&mut txn, "S := S MINUS (S { city, id });"),
+            vec![Outcome::Ack { rows_written: 2 }]
+        );
+        assert!(txn.scan("S").expect("empty").is_empty());
+        assert_eq!(heading_names(&mut txn, "S"), ["id", "city"]);
+        expect_s(&mut txn, &[]);
+
+        assert_eq!(
+            run(
+                &mut txn,
+                "S := RELATION { TUPLE { city \"b\", id 2 }, TUPLE { city \"a\", id 1 } };"
+            ),
+            vec![Outcome::Ack { rows_written: 2 }]
+        );
+        expect_s(&mut txn, &[pair(1, "a"), pair(2, "b")]);
+        assert_eq!(
+            run(&mut txn, "S := S { city, id };"),
+            vec![Outcome::Ack { rows_written: 4 }]
+        );
+        expect_s(&mut txn, &[pair(1, "a"), pair(2, "b")]);
+        assert_eq!(
+            run(&mut txn, "S := S;"),
+            vec![Outcome::Ack { rows_written: 4 }]
+        );
+        expect_s(&mut txn, &[pair(1, "a"), pair(2, "b")]);
+
+        let err = run_err(
+            &mut txn,
+            "INSERT S RELATION { TUPLE { id 1, city \"a\" } };",
+        );
+        assert!(is_key(&err));
+        expect_s(&mut txn, &[pair(1, "a"), pair(2, "b")]);
+        let err = run_err(&mut txn, "INSERT S S;");
+        assert!(is_key(&err));
+        expect_s(&mut txn, &[pair(1, "a"), pair(2, "b")]);
+        let err = run_err(
+            &mut txn,
+            "INSERT S RELATION { TUPLE { id 3, city \"c\" }, TUPLE { id 1, city \"a\" } };",
+        );
+        assert!(is_key(&err));
+        expect_s(&mut txn, &[pair(1, "a"), pair(2, "b")]);
+
+        let err = run_err(
+            &mut txn,
+            "INSERT S RELATION { TUPLE { id 4, city \"d\" } };
+             INSERT S RELATION { TUPLE { id 5, city \"e\" }, TUPLE { id 1, city \"a\" } };",
+        );
+        assert!(is_key(&err));
+        expect_s(&mut txn, &[pair(1, "a"), pair(2, "b"), pair(4, "d")]);
+
+        assert_eq!(
+            run(&mut txn, "DELETE S WHERE id = 1;"),
+            vec![Outcome::Ack { rows_written: 1 }]
+        );
+        expect_s(&mut txn, &[pair(2, "b"), pair(4, "d")]);
+        assert_eq!(
+            run(&mut txn, "DELETE S;"),
+            vec![Outcome::Ack { rows_written: 2 }]
+        );
+        expect_s(&mut txn, &[]);
+
+        assert_eq!(
+            run(
+                &mut txn,
+                "S := RELATION { TUPLE { id 1, city \"a\" }, TUPLE { id 2, city \"b\" } };"
+            ),
+            vec![Outcome::Ack { rows_written: 2 }]
+        );
+        assert_eq!(
+            run(&mut txn, "UPDATE S WHERE id = 1 ( city := \"z\" );"),
+            vec![Outcome::Ack { rows_written: 1 }]
+        );
+        expect_s(&mut txn, &[pair(1, "z"), pair(2, "b")]);
+        assert_eq!(
+            run(&mut txn, "UPDATE S ( city := \"q\" );"),
+            vec![Outcome::Ack { rows_written: 2 }]
+        );
+        expect_s(&mut txn, &[pair(1, "q"), pair(2, "q")]);
+        let err = run_err(&mut txn, "UPDATE S ( id := 1 / 0 );");
+        assert_eq!(err.kind, ErrorKind::Arithmetic);
+        expect_s(&mut txn, &[pair(1, "q"), pair(2, "q")]);
+        assert_eq!(
+            run(&mut txn, "UPDATE S WHERE id = 1 ( id := 8 );"),
+            vec![Outcome::Ack { rows_written: 2 }]
+        );
+        expect_s(&mut txn, &[pair(2, "q"), pair(8, "q")]);
+        let err = run_err(&mut txn, "UPDATE S ( id := 1, city := \"a\" );");
+        assert!(is_key(&err));
+        expect_s(&mut txn, &[pair(2, "q"), pair(8, "q")]);
+
+        assert_eq!(
+            run(
+                &mut txn,
+                "S := RELATION { TUPLE { id 1, city \"a\" }, TUPLE { id 2, city \"b\" } };"
+            ),
+            vec![Outcome::Ack { rows_written: 4 }]
+        );
+        assert_eq!(
+            run(&mut txn, "UPDATE S ( id := 3 - id );"),
+            vec![Outcome::Ack { rows_written: 4 }]
+        );
+        expect_s(&mut txn, &[pair(1, "b"), pair(2, "a")]);
+
+        assert_eq!(
+            run(
+                &mut txn,
+                "S := RELATION { TUPLE { id 1, city \"a\" }, TUPLE { id 1, city \"a\" } };"
+            ),
+            vec![Outcome::Ack { rows_written: 3 }]
+        );
+        expect_s(&mut txn, &[pair(1, "a")]);
+        let err = run_err(
+            &mut txn,
+            "S := RELATION { TUPLE { id 1, city \"a\" }, TUPLE { id 1, city \"b\" } };",
+        );
+        assert!(is_key(&err));
+        expect_s(&mut txn, &[pair(1, "a")]);
+        assert_eq!(
+            run(&mut txn, "S := RELATION { id Int, city Text } { };"),
+            vec![Outcome::Ack { rows_written: 1 }]
+        );
+        expect_s(&mut txn, &[]);
+
+        assert_eq!(
+            run(
+                &mut txn,
+                "INSERT U RELATION { TUPLE { id 1, city \"a\" } };"
+            ),
+            vec![Outcome::Ack { rows_written: 1 }]
+        );
+        let err = run_err(
+            &mut txn,
+            "INSERT U RELATION { TUPLE { id 2, city \"a\" } };",
+        );
+        assert!(is_key(&err));
+        assert_eq!(txn.scan("U").expect("U"), vec![pair(1, "a")]);
+        assert_eq!(
+            txn.probe("U_key_1", &[Value::Text("a".to_owned())])
+                .expect("unique"),
+            vec![pair(1, "a")]
+        );
+
+        assert_eq!(
+            run(&mut txn, "INSERT P RELATION { TUPLE { sno 1, city 10 } };"),
+            vec![Outcome::Ack { rows_written: 1 }]
+        );
+        assert_eq!(
+            run(&mut txn, "UPDATE P ( sno := city, city := sno );"),
+            vec![Outcome::Ack { rows_written: 2 }]
+        );
+        assert_eq!(txn.scan("P").expect("P"), vec![ints_pair(10, 1)]);
+
+        let before = txn.scan("S").expect("S");
+        let err = run_err(&mut txn, "DELETE S, DELETE T;");
+        assert_eq!(err.kind, ErrorKind::Unsupported("write"));
+        assert_eq!(err.message, "operator is not implemented");
+        assert_eq!(txn.scan("S").expect("S"), before);
+        assert!(txn.scan("T").expect("T").is_empty());
+        let err = run_err(&mut txn, "DELETE S, DELETE S;");
+        assert_eq!(err.kind, ErrorKind::Type);
+        assert_eq!(txn.scan("S").expect("S"), before);
+        assert_eq!(
+            run_err(&mut txn, "CHECK DATABASE;").kind,
+            ErrorKind::Unsupported("check")
+        );
+        assert_eq!(
+            run_err(&mut txn, "EXPLAIN S;").kind,
+            ErrorKind::Unsupported("explain")
+        );
+        assert_eq!(
+            run_err(&mut txn, "S;").kind,
+            ErrorKind::Unsupported("query")
+        );
+        txn.rollback().expect("end");
+    }
+
+    #[test]
+    fn a_crash_before_commit_drops_the_open_write() {
+        let tmp = TempDir::new();
+        let path = tmp.0.join("foo.rels");
+        let mut db = Database::open(&path, creating()).expect("create");
+        exec(
+            &mut db,
+            "RELATION S { id Int, city Text } { KEY { id } };
+             INDEX S_city ON S { city };",
+        );
+        exec(&mut db, "INSERT S RELATION { TUPLE { id 1, city \"a\" } };");
+        {
+            let mut txn = db.begin().expect("begin");
+            assert_eq!(
+                run(
+                    &mut txn,
+                    "INSERT S RELATION { TUPLE { id 2, city \"b\" } };"
+                ),
+                vec![Outcome::Ack { rows_written: 1 }]
+            );
+            assert_eq!(
+                run(&mut txn, "S := RELATION { TUPLE { id 9, city \"z\" } };"),
+                vec![Outcome::Ack { rows_written: 3 }]
+            );
+            expect_s(&mut txn, &[pair(9, "z")]);
+            txn.finished = true;
+        }
+        drop(db);
+        let mut db = Database::open(&path, OpenOptions::default()).expect("reopen");
+        let mut txn = db.begin().expect("begin");
+        expect_s(&mut txn, &[pair(1, "a")]);
+        txn.rollback().expect("end");
+    }
+
+    #[test]
+    fn fuel_stops_a_write_before_it_mutates() {
+        let tmp = TempDir::new();
+        let mut db = Database::open(
+            tmp.0.join("foo.rels"),
+            OpenOptions {
+                create: true,
+                fuel: 1,
+                ..OpenOptions::default()
+            },
+        )
+        .expect("create");
+        exec(
+            &mut db,
+            "RELATION S { id Int, city Text } { KEY { id } };
+             INDEX S_city ON S { city };",
+        );
+        let mut txn = db.begin().expect("begin");
+        txn.insert("S", &pair(1, "a")).expect("row");
+        let err = run_err(
+            &mut txn,
+            "INSERT S RELATION { TUPLE { id 2, city \"b\" }, TUPLE { id 3, city \"c\" } };",
+        );
+        assert_eq!(err.kind, ErrorKind::Limits(LimitKind::Fuel));
+        expect_s(&mut txn, &[pair(1, "a")]);
+        txn.insert("S", &pair(2, "b")).expect("row");
+        let err = run_err(&mut txn, "DELETE S;");
+        assert_eq!(err.kind, ErrorKind::Limits(LimitKind::Fuel));
+        expect_s(&mut txn, &[pair(1, "a"), pair(2, "b")]);
+        let err = run_err(&mut txn, "UPDATE S ( city := \"z\" );");
+        assert_eq!(err.kind, ErrorKind::Limits(LimitKind::Fuel));
+        expect_s(&mut txn, &[pair(1, "a"), pair(2, "b")]);
         txn.rollback().expect("end");
     }
 }

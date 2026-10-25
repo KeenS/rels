@@ -9,11 +9,12 @@ mod layout;
 mod mutate;
 
 pub(crate) use bootstrap::{bootstrap, catalog_rows};
-pub(crate) use ddl::execute_program;
+pub(crate) use ddl::execute_statement;
 pub(crate) use ddl::load_snapshot;
 #[cfg_attr(not(test), allow(unused_imports))]
 pub(crate) use ddl::load_type_env;
 pub(crate) use layout::{layout_of, spell_type};
 pub(crate) use mutate::{
-    IndexSpec, create_base, delete_key, get_key, insert_tuple, probe_index, scan_rel, update_tuple,
+    IndexSpec, create_base, delete_key, get_key, insert_tuple, probe_index, replace_relation,
+    scan_rel, update_tuple,
 };
