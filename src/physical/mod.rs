@@ -1,0 +1,3072 @@
+//! Physical plans. Operator choice is a fixed rule list, not a search.
+//!
+//! `MergeJoin` and `StreamAggregate` are selected only when the input order
+//! already matches. Otherwise the plan hashes. `Sort` is not inserted to
+//! manufacture that order. `NestedLoop` is the plan for `TIMES` and for a
+//! natural join with no shared attributes, at every cardinality. A pure
+//! primary-key equality is `IndexLookup` with no `Filter`. `OR` and `NOT`
+//! are not sargable. Executing a plan is [`ErrorKind::Unsupported`] until
+//! the executor exists. [`explain`] builds the result relation in memory.
+//!
+//! [`ErrorKind::Unsupported`]: crate::error::ErrorKind::Unsupported
+
+#![cfg_attr(not(test), allow(dead_code))]
+
+mod cost;
+
+use std::collections::{BTreeSet, HashMap};
+
+use crate::ast::CmpOp;
+use crate::error::{Error, ErrorKind, Result};
+use crate::logical::{AttrRef, BoundAgg, BoundBool, BoundScalar, Op, OpKind, RelId};
+use crate::value::{Heading, Ident, RelationValue, Tuple, TypeRef, Value};
+
+/// Order an operator produces. `Empty` matches every required key.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Order {
+    None,
+    /// Major key first. Ordinals are this operator's heading.
+    Keys(Vec<u16>),
+    Empty,
+}
+
+/// One index the planner can probe. Attribute order is the index order.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct IndexStat {
+    pub(crate) id: u32,
+    pub(crate) attrs: Vec<u16>,
+    pub(crate) unique: bool,
+    pub(crate) clustered: bool,
+    pub(crate) height: u32,
+    pub(crate) overflow: u64,
+}
+
+/// Cardinality and indexes of one stored relation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct RelStat {
+    pub(crate) cardinality: u64,
+    pub(crate) indexes: Vec<IndexStat>,
+}
+
+/// Estimates and indexes. Missing relations are an internal error.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct PhysCatalog {
+    rels: HashMap<RelId, RelStat>,
+}
+
+impl PhysCatalog {
+    pub(crate) fn new() -> Self {
+        Self {
+            rels: HashMap::new(),
+        }
+    }
+
+    pub(crate) fn insert(&mut self, id: RelId, stat: RelStat) {
+        self.rels.insert(id, stat);
+    }
+
+    fn get(&self, id: RelId) -> Result<&RelStat> {
+        self.rels.get(&id).ok_or_else(|| internal("relation"))
+    }
+}
+
+/// A physical operator. Headings use the same ordinals as the logical plan.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PhysOp {
+    pub(crate) heading: Heading,
+    pub(crate) order: Order,
+    pub(crate) est_rows: u64,
+    pub(crate) kind: PhysKind,
+}
+
+/// Operators the executor matches on. `Rename` is erased by rewriting ordinals.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum PhysKind {
+    IndexScan {
+        rel: RelId,
+        index: u32,
+        start: Vec<BoundScalar>,
+        start_inclusive: bool,
+        end: Vec<BoundScalar>,
+        end_inclusive: bool,
+    },
+    IndexLookup {
+        rel: RelId,
+        index: u32,
+        key: Vec<BoundScalar>,
+        /// `height + overflow`. Selection itself uses the prefix rule.
+        cost: u64,
+    },
+    Filter {
+        input: Box<PhysOp>,
+        pred: BoundBool,
+    },
+    Project {
+        input: Box<PhysOp>,
+        keep: Vec<u16>,
+        need_distinct: bool,
+    },
+    HashDistinct {
+        input: Box<PhysOp>,
+    },
+    Extend {
+        input: Box<PhysOp>,
+        items: Vec<BoundScalar>,
+    },
+    HashJoin {
+        build: Box<PhysOp>,
+        probe: Box<PhysOp>,
+        /// `(left ordinal, right ordinal)` in the original join, not build/probe order.
+        on: Vec<(u16, u16)>,
+        build_is_left: bool,
+    },
+    MergeJoin {
+        left: Box<PhysOp>,
+        right: Box<PhysOp>,
+        on: Vec<(u16, u16)>,
+    },
+    IndexNestedLoop {
+        outer: Box<PhysOp>,
+        outer_is_left: bool,
+        rel: RelId,
+        index: u32,
+        key: Vec<BoundScalar>,
+        inner_attrs: Vec<u16>,
+        lookup: bool,
+    },
+    NestedLoop {
+        left: Box<PhysOp>,
+        right: Box<PhysOp>,
+    },
+    HashSemi {
+        outer: Box<PhysOp>,
+        inner: Box<PhysOp>,
+        on: Vec<(u16, u16)>,
+    },
+    HashAnti {
+        outer: Box<PhysOp>,
+        inner: Box<PhysOp>,
+        on: Vec<(u16, u16)>,
+    },
+    IndexSemi {
+        outer: Box<PhysOp>,
+        rel: RelId,
+        index: u32,
+        key: Vec<BoundScalar>,
+        inner_attrs: Vec<u16>,
+        lookup: bool,
+    },
+    IndexAnti {
+        outer: Box<PhysOp>,
+        rel: RelId,
+        index: u32,
+        key: Vec<BoundScalar>,
+        inner_attrs: Vec<u16>,
+        lookup: bool,
+    },
+    HashUnion {
+        left: Box<PhysOp>,
+        right: Box<PhysOp>,
+    },
+    HashMinus {
+        left: Box<PhysOp>,
+        right: Box<PhysOp>,
+    },
+    HashIntersect {
+        left: Box<PhysOp>,
+        right: Box<PhysOp>,
+    },
+    HashAggregate {
+        input: Box<PhysOp>,
+        group: Vec<u16>,
+        aggs: Vec<BoundAgg>,
+    },
+    StreamAggregate {
+        input: Box<PhysOp>,
+        group: Vec<u16>,
+        aggs: Vec<BoundAgg>,
+    },
+    Sort {
+        input: Box<PhysOp>,
+        keys: Vec<u16>,
+    },
+    Materialize {
+        input: Box<PhysOp>,
+        body: Box<PhysOp>,
+        slot: u16,
+    },
+    Group {
+        input: Box<PhysOp>,
+        cols: Vec<u16>,
+    },
+    Ungroup {
+        input: Box<PhysOp>,
+        attr: u16,
+    },
+    Wrap {
+        input: Box<PhysOp>,
+        cols: Vec<u16>,
+    },
+    Unwrap {
+        input: Box<PhysOp>,
+        attr: u16,
+    },
+    Literal {
+        rows: Vec<Vec<BoundScalar>>,
+    },
+    Empty,
+    DeltaInsert {
+        rel: RelId,
+        input: Box<PhysOp>,
+    },
+    DeltaUnion {
+        rel: RelId,
+        input: Box<PhysOp>,
+    },
+    DeltaMinus {
+        rel: RelId,
+        input: Box<PhysOp>,
+    },
+    DeltaDelete {
+        rel: RelId,
+        input: Box<PhysOp>,
+    },
+    DeltaUpdate {
+        rel: RelId,
+        sets: Vec<(u16, BoundScalar)>,
+        input: Box<PhysOp>,
+    },
+    Replace {
+        rel: RelId,
+        input: Box<PhysOp>,
+    },
+    MultiWrite {
+        arms: Vec<PhysOp>,
+    },
+    WithRead {
+        slot: u16,
+    },
+}
+
+/// Plan `op`. The caller rewrites first. This pass does not fold or reorder predicates.
+pub(crate) fn plan(op: &Op, catalog: &PhysCatalog) -> Result<PhysOp> {
+    Planner {
+        catalog,
+        bindings: Vec::new(),
+    }
+    .plan_op(op)
+}
+
+/// `EXPLAIN` rows: logical preorder, then physical preorder. `step` starts at 1.
+pub(crate) fn explain(
+    logical: &Op,
+    physical: &PhysOp,
+    catalog: &PhysCatalog,
+) -> Result<RelationValue> {
+    let mut rows = Vec::new();
+    let mut step = 1i64;
+    walk_logical(logical, catalog, &mut step, &mut rows)?;
+    walk_physical(physical, &mut step, &mut rows)?;
+    RelationValue::try_new(explain_heading()?, rows)
+}
+
+/// The executor is a later pass. Every operator reports the same error.
+pub(crate) fn execute(_plan: &PhysOp) -> Result<RelationValue> {
+    Err(Error::new(
+        ErrorKind::Unsupported("execute"),
+        "physical execution is not implemented",
+    ))
+}
+
+enum Binding {
+    Once(Option<Box<PhysOp>>),
+    Read { est: u64 },
+}
+
+struct Planner<'a> {
+    catalog: &'a PhysCatalog,
+    bindings: Vec<Binding>,
+}
+
+impl Planner<'_> {
+    fn plan_op(&mut self, op: &Op) -> Result<PhysOp> {
+        let heading = op.heading.clone();
+        match &op.kind {
+            OpKind::Get { rel } => self.plan_get(heading, *rel),
+            OpKind::Literal { rows } => Ok(plan_literal(heading, rows)),
+            OpKind::Dee => Ok(node(
+                heading,
+                Order::Keys(Vec::new()),
+                1,
+                PhysKind::Literal {
+                    rows: vec![Vec::new()],
+                },
+            )),
+            OpKind::Dum => Ok(empty_op(heading)),
+            OpKind::Let { value, body } => self.plan_let(heading, value, body),
+            OpKind::WithRef { slot } => self.plan_ref(heading, *slot),
+            OpKind::Project { input, keep } => {
+                let child = self.plan_op(input)?;
+                Ok(plan_project(heading, &op.keys, child, keep))
+            }
+            OpKind::Restrict { input, pred } => self.plan_restrict(heading, input, &op.keys, pred),
+            OpKind::Rename { input } => {
+                let mut child = self.plan_op(input)?;
+                child.heading = heading;
+                Ok(child)
+            }
+            OpKind::Join { left, right, on } => self.plan_join(heading, left, right, on),
+            OpKind::Times { left, right } => {
+                let left = self.plan_op(left)?;
+                let right = self.plan_op(right)?;
+                let est = cost::product(left.est_rows, right.est_rows);
+                Ok(node(
+                    heading,
+                    Order::None,
+                    est,
+                    PhysKind::NestedLoop {
+                        left: Box::new(left),
+                        right: Box::new(right),
+                    },
+                ))
+            }
+            OpKind::Union(left, right) => self.plan_set(heading, left, right, SetOp::Union),
+            OpKind::Minus(left, right) => self.plan_set(heading, left, right, SetOp::Minus),
+            OpKind::Intersect(left, right) => self.plan_set(heading, left, right, SetOp::Intersect),
+            OpKind::Matching { left, right, on } => self.plan_semi(heading, left, right, on, false),
+            OpKind::NotMatching { left, right, on } => {
+                self.plan_semi(heading, left, right, on, true)
+            }
+            OpKind::Extend { input, items } => {
+                let child = self.plan_op(input)?;
+                let order = child.order.clone();
+                let est = child.est_rows;
+                Ok(node(
+                    heading,
+                    order,
+                    est,
+                    PhysKind::Extend {
+                        input: Box::new(child),
+                        items: items.clone(),
+                    },
+                ))
+            }
+            OpKind::Summarize { input, group, aggs } => {
+                let child = self.plan_op(input)?;
+                Ok(plan_summarize(heading, child, group, aggs))
+            }
+            OpKind::Group { input, cols } => {
+                let child = self.plan_op(input)?;
+                let est = child.est_rows;
+                Ok(node(
+                    heading,
+                    Order::None,
+                    est,
+                    PhysKind::Group {
+                        input: Box::new(child),
+                        cols: cols.clone(),
+                    },
+                ))
+            }
+            OpKind::Ungroup { input, attr } => {
+                let child = self.plan_op(input)?;
+                let est = child.est_rows;
+                Ok(node(
+                    heading,
+                    Order::None,
+                    est,
+                    PhysKind::Ungroup {
+                        input: Box::new(child),
+                        attr: *attr,
+                    },
+                ))
+            }
+            OpKind::Wrap { input, cols } => {
+                let child = self.plan_op(input)?;
+                let est = child.est_rows;
+                Ok(node(
+                    heading,
+                    Order::None,
+                    est,
+                    PhysKind::Wrap {
+                        input: Box::new(child),
+                        cols: cols.clone(),
+                    },
+                ))
+            }
+            OpKind::Unwrap { input, attr } => {
+                let child = self.plan_op(input)?;
+                let est = child.est_rows;
+                Ok(node(
+                    heading,
+                    Order::None,
+                    est,
+                    PhysKind::Unwrap {
+                        input: Box::new(child),
+                        attr: *attr,
+                    },
+                ))
+            }
+            OpKind::DeltaInsert { rel, input } => {
+                self.plan_writer(heading, *rel, input, Writer::Insert)
+            }
+            OpKind::DeltaUnion { rel, input } => {
+                self.plan_writer(heading, *rel, input, Writer::Union)
+            }
+            OpKind::DeltaMinus { rel, input } => {
+                self.plan_writer(heading, *rel, input, Writer::Minus)
+            }
+            OpKind::DeltaDelete { rel, pred } => {
+                let access = self.plan_access(heading.clone(), *rel, pred)?;
+                let est = access.est_rows;
+                Ok(node(
+                    heading,
+                    Order::None,
+                    est,
+                    PhysKind::DeltaDelete {
+                        rel: *rel,
+                        input: Box::new(access),
+                    },
+                ))
+            }
+            OpKind::DeltaUpdate { rel, pred, sets } => {
+                let access = self.plan_access(heading.clone(), *rel, pred)?;
+                let est = access.est_rows;
+                Ok(node(
+                    heading,
+                    Order::None,
+                    est,
+                    PhysKind::DeltaUpdate {
+                        rel: *rel,
+                        sets: sets.clone(),
+                        input: Box::new(access),
+                    },
+                ))
+            }
+            OpKind::Replace { rel, input } => {
+                self.plan_writer(heading, *rel, input, Writer::Replace)
+            }
+            OpKind::MultiWrite { arms } => {
+                let mut planned = Vec::with_capacity(arms.len());
+                for arm in arms {
+                    planned.push(self.plan_op(arm)?);
+                }
+                Ok(node(
+                    heading,
+                    Order::None,
+                    0,
+                    PhysKind::MultiWrite { arms: planned },
+                ))
+            }
+        }
+    }
+
+    fn plan_get(&self, heading: Heading, rel: RelId) -> Result<PhysOp> {
+        let stat = self.catalog.get(rel)?;
+        let index = clustered(stat)?;
+        Ok(scan_node(
+            heading,
+            rel,
+            index,
+            &Bounds::open(),
+            cost::scan(stat.cardinality),
+        ))
+    }
+
+    fn plan_let(&mut self, heading: Heading, value: &Op, body: &Op) -> Result<PhysOp> {
+        let value_plan = self.plan_op(value)?;
+        let slot = u16::try_from(self.bindings.len()).map_err(|_| internal("with"))?;
+        let uses = count_slot(body, slot);
+        if uses == 1 {
+            self.bindings
+                .push(Binding::Once(Some(Box::new(value_plan))));
+            let planned = self.plan_op(body);
+            self.bindings.pop();
+            planned
+        } else {
+            let est = value_plan.est_rows;
+            self.bindings.push(Binding::Read { est });
+            let planned = self.plan_op(body);
+            self.bindings.pop();
+            let body_plan = planned?;
+            let body_est = body_plan.est_rows;
+            Ok(node(
+                heading,
+                Order::None,
+                body_est,
+                PhysKind::Materialize {
+                    input: Box::new(value_plan),
+                    body: Box::new(body_plan),
+                    slot,
+                },
+            ))
+        }
+    }
+
+    fn plan_ref(&mut self, heading: Heading, slot: u16) -> Result<PhysOp> {
+        let index = usize::from(slot);
+        match self.bindings.get_mut(index) {
+            Some(Binding::Once(plan)) => plan
+                .take()
+                .map(|plan| *plan)
+                .ok_or_else(|| internal("with")),
+            Some(Binding::Read { est }) => Ok(node(
+                heading,
+                Order::None,
+                *est,
+                PhysKind::WithRead { slot },
+            )),
+            None => Err(internal("with")),
+        }
+    }
+
+    fn plan_restrict(
+        &mut self,
+        heading: Heading,
+        input: &Op,
+        keys: &Option<Vec<Vec<u16>>>,
+        pred: &BoundBool,
+    ) -> Result<PhysOp> {
+        if contradiction(pred) {
+            return Ok(empty_op(heading));
+        }
+        if tautology(pred) {
+            let mut child = self.plan_op(input)?;
+            child.heading = heading;
+            return Ok(child);
+        }
+        if let Some(rel) = base_rel(input)
+            && let Some(access) = self.index_access(heading.clone(), rel, pred)?
+        {
+            return Ok(access);
+        }
+        let child = self.plan_op(input)?;
+        Ok(residual_filter(heading, child, pred.clone(), keys))
+    }
+
+    fn plan_access(&mut self, heading: Heading, rel: RelId, pred: &BoundBool) -> Result<PhysOp> {
+        let get = Op {
+            heading: heading.clone(),
+            keys: None,
+            kind: OpKind::Get { rel },
+        };
+        let restricted = Op {
+            heading,
+            keys: None,
+            kind: OpKind::Restrict {
+                input: Box::new(get),
+                pred: pred.clone(),
+            },
+        };
+        self.plan_op(&restricted)
+    }
+
+    fn plan_join(
+        &mut self,
+        heading: Heading,
+        left: &Op,
+        right: &Op,
+        on: &[(u16, u16)],
+    ) -> Result<PhysOp> {
+        let left_plan = self.plan_op(left)?;
+        let right_plan = self.plan_op(right)?;
+        let est = join_est(&left_plan, &right_plan, on, &left.keys, &right.keys);
+        if on.is_empty() {
+            return Ok(node(
+                heading,
+                Order::None,
+                est,
+                PhysKind::NestedLoop {
+                    left: Box::new(left_plan),
+                    right: Box::new(right_plan),
+                },
+            ));
+        }
+        let hash_cost = cost::hash_join(left_plan.est_rows, right_plan.est_rows);
+        let inl = self.best_inl(&left_plan, &right_plan, on);
+        let merge = merge_keys(&left_plan.order, &right_plan.order, on);
+        let use_inl = inl.as_ref().is_some_and(|side| side.cost < hash_cost);
+        let use_merge =
+            merge.is_some() && hash_cost <= inl.as_ref().map(|side| side.cost).unwrap_or(u64::MAX);
+        // Merge wins a tie with hash. A strictly cheaper index nested loop wins over both.
+        if use_inl && !use_merge {
+            let side = inl.ok_or_else(|| internal("join"))?;
+            return Ok(finish_inl(heading, est, side, left_plan, right_plan, on));
+        }
+        if use_merge {
+            return Ok(node(
+                heading,
+                Order::Keys(merge.ok_or_else(|| internal("join"))?),
+                est,
+                PhysKind::MergeJoin {
+                    left: Box::new(left_plan),
+                    right: Box::new(right_plan),
+                    on: on.to_vec(),
+                },
+            ));
+        }
+        let build_is_left = left_plan.est_rows <= right_plan.est_rows;
+        let (build, probe) = if build_is_left {
+            (left_plan, right_plan)
+        } else {
+            (right_plan, left_plan)
+        };
+        Ok(node(
+            heading,
+            Order::None,
+            est,
+            PhysKind::HashJoin {
+                build: Box::new(build),
+                probe: Box::new(probe),
+                on: on.to_vec(),
+                build_is_left,
+            },
+        ))
+    }
+
+    fn plan_set(&mut self, heading: Heading, left: &Op, right: &Op, kind: SetOp) -> Result<PhysOp> {
+        let left = self.plan_op(left)?;
+        let right = self.plan_op(right)?;
+        let est = match kind {
+            SetOp::Union => left.est_rows.saturating_add(right.est_rows),
+            SetOp::Minus => left.est_rows,
+            SetOp::Intersect => left.est_rows.min(right.est_rows),
+        };
+        let kind = match kind {
+            SetOp::Union => PhysKind::HashUnion {
+                left: Box::new(left),
+                right: Box::new(right),
+            },
+            SetOp::Minus => PhysKind::HashMinus {
+                left: Box::new(left),
+                right: Box::new(right),
+            },
+            SetOp::Intersect => PhysKind::HashIntersect {
+                left: Box::new(left),
+                right: Box::new(right),
+            },
+        };
+        Ok(node(heading, Order::None, est, kind))
+    }
+
+    fn plan_semi(
+        &mut self,
+        heading: Heading,
+        left: &Op,
+        right: &Op,
+        on: &[(u16, u16)],
+        anti: bool,
+    ) -> Result<PhysOp> {
+        let left_plan = self.plan_op(left)?;
+        let right_plan = self.plan_op(right)?;
+        let est = left_plan.est_rows;
+        let order = left_plan.order.clone();
+        if let Some(side) = self.inl_side(&right_plan, &left_plan, on, true) {
+            let hash_cost = cost::hash_join(left_plan.est_rows, right_plan.est_rows);
+            if side.cost < hash_cost {
+                let kind = if anti {
+                    PhysKind::IndexAnti {
+                        outer: Box::new(left_plan),
+                        rel: side.rel,
+                        index: side.index,
+                        key: side.key,
+                        inner_attrs: side.inner_attrs,
+                        lookup: side.lookup,
+                    }
+                } else {
+                    PhysKind::IndexSemi {
+                        outer: Box::new(left_plan),
+                        rel: side.rel,
+                        index: side.index,
+                        key: side.key,
+                        inner_attrs: side.inner_attrs,
+                        lookup: side.lookup,
+                    }
+                };
+                return Ok(node(heading, order, est, kind));
+            }
+        }
+        let kind = if anti {
+            PhysKind::HashAnti {
+                outer: Box::new(left_plan),
+                inner: Box::new(right_plan),
+                on: on.to_vec(),
+            }
+        } else {
+            PhysKind::HashSemi {
+                outer: Box::new(left_plan),
+                inner: Box::new(right_plan),
+                on: on.to_vec(),
+            }
+        };
+        Ok(node(heading, order, est, kind))
+    }
+
+    fn plan_writer(
+        &mut self,
+        heading: Heading,
+        rel: RelId,
+        input: &Op,
+        kind: Writer,
+    ) -> Result<PhysOp> {
+        let input = self.plan_op(input)?;
+        let est = input.est_rows;
+        let kind = match kind {
+            Writer::Insert => PhysKind::DeltaInsert {
+                rel,
+                input: Box::new(input),
+            },
+            Writer::Union => PhysKind::DeltaUnion {
+                rel,
+                input: Box::new(input),
+            },
+            Writer::Minus => PhysKind::DeltaMinus {
+                rel,
+                input: Box::new(input),
+            },
+            Writer::Replace => PhysKind::Replace {
+                rel,
+                input: Box::new(input),
+            },
+        };
+        Ok(node(heading, Order::None, est, kind))
+    }
+
+    fn index_access(
+        &self,
+        heading: Heading,
+        rel: RelId,
+        pred: &BoundBool,
+    ) -> Result<Option<PhysOp>> {
+        let stat = self.catalog.get(rel)?;
+        let pieces = flatten(pred);
+        if pieces
+            .iter()
+            .any(|(_, piece)| matches!(piece, Piece::False))
+        {
+            return Ok(Some(empty_op(heading)));
+        }
+        let Some(candidate) = best_index(stat, &pieces) else {
+            return Ok(None);
+        };
+        let mut residual = Vec::new();
+        for (index, (pred, piece)) in pieces.iter().enumerate() {
+            if candidate.used.contains(&index) {
+                continue;
+            }
+            if !matches!(piece, Piece::True) {
+                residual.push((*pred).clone());
+            }
+        }
+        let unique_full = candidate.rank.0 == 2;
+        let est = cost::restrict(stat.cardinality, unique_full, false);
+        let access = if unique_full {
+            let cost = cost::index_lookup(candidate.index.height, candidate.index.overflow);
+            node(
+                heading.clone(),
+                Order::Keys(candidate.index.attrs.clone()),
+                est,
+                PhysKind::IndexLookup {
+                    rel,
+                    index: candidate.index.id,
+                    key: candidate.eqs,
+                    cost,
+                },
+            )
+        } else {
+            let bounds = bounds_of(&candidate.eqs, candidate.lower, candidate.upper);
+            scan_node(heading.clone(), rel, &candidate.index, &bounds, est)
+        };
+        if let Some(pred) = and_all(residual) {
+            let order = access.order.clone();
+            Ok(Some(node(
+                heading,
+                order,
+                est,
+                PhysKind::Filter {
+                    input: Box::new(access),
+                    pred,
+                },
+            )))
+        } else {
+            Ok(Some(access))
+        }
+    }
+
+    fn best_inl(&self, left: &PhysOp, right: &PhysOp, on: &[(u16, u16)]) -> Option<Inl> {
+        let right_inner = self.inl_side(right, left, on, true);
+        let left_inner = self.inl_side(left, right, on, false);
+        match (right_inner, left_inner) {
+            (Some(right_inner), Some(left_inner)) if right_inner.cost <= left_inner.cost => {
+                Some(right_inner)
+            }
+            (Some(right_inner), None) => Some(right_inner),
+            (_, other) => other,
+        }
+    }
+
+    /// `inner` must be an unbounded index scan whose key has `on` as a prefix.
+    fn inl_side(
+        &self,
+        inner: &PhysOp,
+        outer: &PhysOp,
+        on: &[(u16, u16)],
+        outer_is_left: bool,
+    ) -> Option<Inl> {
+        let (rel, index) = plain_scan(inner, self.catalog)?;
+        let (inner_ords, outer_ords): (Vec<u16>, Vec<u16>) = if outer_is_left {
+            (
+                on.iter().map(|(_, ord)| *ord).collect(),
+                on.iter().map(|(ord, _)| *ord).collect(),
+            )
+        } else {
+            (
+                on.iter().map(|(ord, _)| *ord).collect(),
+                on.iter().map(|(_, ord)| *ord).collect(),
+            )
+        };
+        if inner_ords.is_empty() || inner_ords.len() > index.attrs.len() {
+            return None;
+        }
+        if index.attrs[..inner_ords.len()] != inner_ords[..] {
+            return None;
+        }
+        let lookup = index.unique && inner_ords.len() == index.attrs.len();
+        let key = outer_ords
+            .into_iter()
+            .map(|ordinal| BoundScalar::Attr(AttrRef { input: 0, ordinal }))
+            .collect();
+        Some(Inl {
+            cost: cost::index_nested_loop(outer.est_rows, index.height),
+            outer_is_left,
+            rel,
+            index: index.id,
+            key,
+            inner_attrs: inner_ords,
+            lookup,
+        })
+    }
+}
+
+#[derive(Clone, Copy)]
+enum SetOp {
+    Union,
+    Minus,
+    Intersect,
+}
+
+#[derive(Clone, Copy)]
+enum Writer {
+    Insert,
+    Union,
+    Minus,
+    Replace,
+}
+
+struct Inl {
+    cost: u64,
+    outer_is_left: bool,
+    rel: RelId,
+    index: u32,
+    key: Vec<BoundScalar>,
+    inner_attrs: Vec<u16>,
+    lookup: bool,
+}
+
+struct Bounds {
+    start: Vec<BoundScalar>,
+    start_inclusive: bool,
+    end: Vec<BoundScalar>,
+    end_inclusive: bool,
+}
+
+impl Bounds {
+    fn open() -> Self {
+        Self {
+            start: Vec::new(),
+            start_inclusive: true,
+            end: Vec::new(),
+            end_inclusive: true,
+        }
+    }
+}
+
+struct Candidate {
+    rank: (u8, usize),
+    index: IndexStat,
+    eqs: Vec<BoundScalar>,
+    lower: Option<(BoundScalar, bool)>,
+    upper: Option<(BoundScalar, bool)>,
+    used: Vec<usize>,
+}
+
+enum Piece {
+    Eq {
+        attr: u16,
+        scalar: BoundScalar,
+    },
+    Lower {
+        attr: u16,
+        scalar: BoundScalar,
+        inclusive: bool,
+    },
+    Upper {
+        attr: u16,
+        scalar: BoundScalar,
+        inclusive: bool,
+    },
+    True,
+    False,
+    Other,
+}
+
+fn finish_inl(
+    heading: Heading,
+    est: u64,
+    side: Inl,
+    left_plan: PhysOp,
+    right_plan: PhysOp,
+    on: &[(u16, u16)],
+) -> PhysOp {
+    let order = if side.outer_is_left {
+        left_plan.order.clone()
+    } else {
+        map_right_order(
+            &right_plan.order,
+            on,
+            left_plan.heading.len(),
+            &right_plan.heading,
+        )
+    };
+    let outer = if side.outer_is_left {
+        left_plan
+    } else {
+        right_plan
+    };
+    node(
+        heading,
+        order,
+        est,
+        PhysKind::IndexNestedLoop {
+            outer: Box::new(outer),
+            outer_is_left: side.outer_is_left,
+            rel: side.rel,
+            index: side.index,
+            key: side.key,
+            inner_attrs: side.inner_attrs,
+            lookup: side.lookup,
+        },
+    )
+}
+
+fn plan_literal(heading: Heading, rows: &[Vec<BoundScalar>]) -> PhysOp {
+    if rows.is_empty() {
+        return empty_op(heading);
+    }
+    let est = u64::try_from(rows.len()).unwrap_or(u64::MAX);
+    node(
+        heading,
+        Order::None,
+        est,
+        PhysKind::Literal {
+            rows: rows.to_vec(),
+        },
+    )
+}
+
+fn plan_project(
+    heading: Heading,
+    keys: &Option<Vec<Vec<u16>>>,
+    child: PhysOp,
+    keep: &[u16],
+) -> PhysOp {
+    let need_distinct = needs_distinct(keys);
+    let est = if need_distinct {
+        cost::distinct(child.est_rows)
+    } else {
+        child.est_rows
+    };
+    let order = if need_distinct {
+        Order::None
+    } else {
+        remap_order(&child.order, keep)
+    };
+    node(
+        heading,
+        order,
+        est,
+        PhysKind::Project {
+            input: Box::new(child),
+            keep: keep.to_vec(),
+            need_distinct,
+        },
+    )
+}
+
+fn plan_summarize(heading: Heading, child: PhysOp, group: &[u16], aggs: &[BoundAgg]) -> PhysOp {
+    let est = if group.is_empty() {
+        1
+    } else if child.est_rows == 0 {
+        0
+    } else {
+        (child.est_rows / 2).max(1)
+    };
+    if ordered_on(&child.order, group) {
+        let order = output_group_order(group.len());
+        node(
+            heading,
+            order,
+            est,
+            PhysKind::StreamAggregate {
+                input: Box::new(child),
+                group: group.to_vec(),
+                aggs: aggs.to_vec(),
+            },
+        )
+    } else {
+        node(
+            heading,
+            Order::None,
+            est,
+            PhysKind::HashAggregate {
+                input: Box::new(child),
+                group: group.to_vec(),
+                aggs: aggs.to_vec(),
+            },
+        )
+    }
+}
+
+fn join_est(
+    left: &PhysOp,
+    right: &PhysOp,
+    on: &[(u16, u16)],
+    left_keys: &Option<Vec<Vec<u16>>>,
+    right_keys: &Option<Vec<Vec<u16>>>,
+) -> u64 {
+    if on.is_empty() {
+        return cost::product(left.est_rows, right.est_rows);
+    }
+    let left_shared: BTreeSet<u16> = on.iter().map(|(ord, _)| *ord).collect();
+    let right_shared: BTreeSet<u16> = on.iter().map(|(_, ord)| *ord).collect();
+    cost::join(
+        left.est_rows,
+        right.est_rows,
+        key_covered(left_keys, &left_shared),
+        key_covered(right_keys, &right_shared),
+    )
+}
+
+fn residual_filter(
+    heading: Heading,
+    child: PhysOp,
+    pred: BoundBool,
+    keys: &Option<Vec<Vec<u16>>>,
+) -> PhysOp {
+    let est = cost::restrict(child.est_rows, covers_unique(keys, &pred), false);
+    let order = child.order.clone();
+    node(
+        heading,
+        order,
+        est,
+        PhysKind::Filter {
+            input: Box::new(child),
+            pred,
+        },
+    )
+}
+
+fn best_index(stat: &RelStat, pieces: &[(&BoundBool, Piece)]) -> Option<Candidate> {
+    let mut best: Option<Candidate> = None;
+    for index in &stat.indexes {
+        let Some(candidate) = score_index(index, pieces) else {
+            continue;
+        };
+        if best.as_ref().is_none_or(|old| better(&candidate, old)) {
+            best = Some(candidate);
+        }
+    }
+    best
+}
+
+fn better(new: &Candidate, old: &Candidate) -> bool {
+    if new.rank != old.rank {
+        return new.rank > old.rank;
+    }
+    match (new.index.clustered, old.index.clustered) {
+        (true, false) => true,
+        (false, true) => false,
+        _ => new.index.id < old.index.id,
+    }
+}
+
+fn score_index(index: &IndexStat, pieces: &[(&BoundBool, Piece)]) -> Option<Candidate> {
+    let mut eqs = Vec::new();
+    let mut lower = None;
+    let mut upper = None;
+    let mut used = Vec::new();
+    for attr in &index.attrs {
+        if let Some((pos, scalar)) = find_eq(pieces, *attr, &used) {
+            eqs.push(scalar);
+            used.push(pos);
+            continue;
+        }
+        let low = find_bound(pieces, *attr, &used, true);
+        let high = find_bound(pieces, *attr, &used, false);
+        if low.is_none() && high.is_none() {
+            break;
+        }
+        if let Some((pos, scalar, inclusive)) = low {
+            lower = Some((scalar, inclusive));
+            used.push(pos);
+        }
+        if let Some((pos, scalar, inclusive)) = high {
+            upper = Some((scalar, inclusive));
+            used.push(pos);
+        }
+        break;
+    }
+    let rank = if index.unique
+        && !index.attrs.is_empty()
+        && eqs.len() == index.attrs.len()
+        && lower.is_none()
+        && upper.is_none()
+    {
+        (2, eqs.len())
+    } else if !eqs.is_empty() {
+        (1, eqs.len())
+    } else if lower.is_some() || upper.is_some() {
+        (0, 0)
+    } else {
+        return None;
+    };
+    Some(Candidate {
+        rank,
+        index: index.clone(),
+        eqs,
+        lower,
+        upper,
+        used,
+    })
+}
+
+fn find_eq(
+    pieces: &[(&BoundBool, Piece)],
+    attr: u16,
+    used: &[usize],
+) -> Option<(usize, BoundScalar)> {
+    pieces.iter().enumerate().find_map(|(pos, (_, piece))| {
+        if used.contains(&pos) {
+            return None;
+        }
+        match piece {
+            Piece::Eq {
+                attr: found,
+                scalar,
+            } if *found == attr => Some((pos, scalar.clone())),
+            _ => None,
+        }
+    })
+}
+
+fn find_bound(
+    pieces: &[(&BoundBool, Piece)],
+    attr: u16,
+    used: &[usize],
+    lower: bool,
+) -> Option<(usize, BoundScalar, bool)> {
+    pieces.iter().enumerate().find_map(|(pos, (_, piece))| {
+        if used.contains(&pos) {
+            return None;
+        }
+        match piece {
+            Piece::Lower {
+                attr: found,
+                scalar,
+                inclusive,
+            } if lower && *found == attr => Some((pos, scalar.clone(), *inclusive)),
+            Piece::Upper {
+                attr: found,
+                scalar,
+                inclusive,
+            } if !lower && *found == attr => Some((pos, scalar.clone(), *inclusive)),
+            _ => None,
+        }
+    })
+}
+
+fn bounds_of(
+    eqs: &[BoundScalar],
+    lower: Option<(BoundScalar, bool)>,
+    upper: Option<(BoundScalar, bool)>,
+) -> Bounds {
+    let mut start = eqs.to_vec();
+    let mut end = eqs.to_vec();
+    let mut start_inclusive = true;
+    let mut end_inclusive = true;
+    if let Some((scalar, inclusive)) = lower {
+        start.push(scalar);
+        start_inclusive = inclusive;
+    }
+    if let Some((scalar, inclusive)) = upper {
+        end.push(scalar);
+        end_inclusive = inclusive;
+    }
+    Bounds {
+        start,
+        start_inclusive,
+        end,
+        end_inclusive,
+    }
+}
+
+fn flatten(pred: &BoundBool) -> Vec<(&BoundBool, Piece)> {
+    let mut out = Vec::new();
+    flatten_into(pred, &mut out);
+    out
+}
+
+fn flatten_into<'a>(pred: &'a BoundBool, out: &mut Vec<(&'a BoundBool, Piece)>) {
+    if let BoundBool::And(left, right) = pred {
+        flatten_into(left, out);
+        flatten_into(right, out);
+    } else {
+        out.push((pred, classify(pred)));
+    }
+}
+
+fn classify(pred: &BoundBool) -> Piece {
+    match pred {
+        BoundBool::Lit(true) => Piece::True,
+        BoundBool::Lit(false) => Piece::False,
+        BoundBool::Cmp(left, op, right) => classify_cmp(left, *op, right),
+        _ => Piece::Other,
+    }
+}
+
+fn classify_cmp(left: &BoundScalar, op: CmpOp, right: &BoundScalar) -> Piece {
+    match (left, op, right) {
+        (BoundScalar::Attr(attr), CmpOp::Eq, scalar) if attr.input == 0 && is_bound(scalar) => {
+            Piece::Eq {
+                attr: attr.ordinal,
+                scalar: scalar.clone(),
+            }
+        }
+        (scalar, CmpOp::Eq, BoundScalar::Attr(attr)) if attr.input == 0 && is_bound(scalar) => {
+            Piece::Eq {
+                attr: attr.ordinal,
+                scalar: scalar.clone(),
+            }
+        }
+        (BoundScalar::Attr(attr), CmpOp::Gt, scalar) if attr.input == 0 && is_bound(scalar) => {
+            Piece::Lower {
+                attr: attr.ordinal,
+                scalar: scalar.clone(),
+                inclusive: false,
+            }
+        }
+        (BoundScalar::Attr(attr), CmpOp::Ge, scalar) if attr.input == 0 && is_bound(scalar) => {
+            Piece::Lower {
+                attr: attr.ordinal,
+                scalar: scalar.clone(),
+                inclusive: true,
+            }
+        }
+        (BoundScalar::Attr(attr), CmpOp::Lt, scalar) if attr.input == 0 && is_bound(scalar) => {
+            Piece::Upper {
+                attr: attr.ordinal,
+                scalar: scalar.clone(),
+                inclusive: false,
+            }
+        }
+        (BoundScalar::Attr(attr), CmpOp::Le, scalar) if attr.input == 0 && is_bound(scalar) => {
+            Piece::Upper {
+                attr: attr.ordinal,
+                scalar: scalar.clone(),
+                inclusive: true,
+            }
+        }
+        (scalar, CmpOp::Lt, BoundScalar::Attr(attr)) if attr.input == 0 && is_bound(scalar) => {
+            Piece::Lower {
+                attr: attr.ordinal,
+                scalar: scalar.clone(),
+                inclusive: false,
+            }
+        }
+        (scalar, CmpOp::Le, BoundScalar::Attr(attr)) if attr.input == 0 && is_bound(scalar) => {
+            Piece::Lower {
+                attr: attr.ordinal,
+                scalar: scalar.clone(),
+                inclusive: true,
+            }
+        }
+        (scalar, CmpOp::Gt, BoundScalar::Attr(attr)) if attr.input == 0 && is_bound(scalar) => {
+            Piece::Upper {
+                attr: attr.ordinal,
+                scalar: scalar.clone(),
+                inclusive: false,
+            }
+        }
+        (scalar, CmpOp::Ge, BoundScalar::Attr(attr)) if attr.input == 0 && is_bound(scalar) => {
+            Piece::Upper {
+                attr: attr.ordinal,
+                scalar: scalar.clone(),
+                inclusive: true,
+            }
+        }
+        _ => Piece::Other,
+    }
+}
+
+fn is_bound(scalar: &BoundScalar) -> bool {
+    matches!(scalar, BoundScalar::Lit(_) | BoundScalar::Param(_))
+}
+
+fn and_all(preds: Vec<BoundBool>) -> Option<BoundBool> {
+    let mut iter = preds.into_iter();
+    let first = iter.next()?;
+    Some(iter.fold(first, |acc, next| {
+        BoundBool::And(Box::new(acc), Box::new(next))
+    }))
+}
+
+fn contradiction(pred: &BoundBool) -> bool {
+    match pred {
+        BoundBool::Lit(false) => true,
+        BoundBool::And(left, right) => contradiction(left) || contradiction(right),
+        _ => false,
+    }
+}
+
+fn tautology(pred: &BoundBool) -> bool {
+    match pred {
+        BoundBool::Lit(true) => true,
+        BoundBool::And(left, right) => tautology(left) && tautology(right),
+        _ => false,
+    }
+}
+
+fn covers_unique(keys: &Option<Vec<Vec<u16>>>, pred: &BoundBool) -> bool {
+    let Some(keys) = keys else {
+        return false;
+    };
+    let eqs = eq_set(pred);
+    keys.iter()
+        .any(|key| key.iter().all(|ord| eqs.contains(ord)))
+}
+
+fn eq_set(pred: &BoundBool) -> BTreeSet<u16> {
+    let mut out = BTreeSet::new();
+    eq_ords(pred, &mut out);
+    out
+}
+
+fn eq_ords(pred: &BoundBool, out: &mut BTreeSet<u16>) {
+    match pred {
+        BoundBool::And(left, right) => {
+            eq_ords(left, out);
+            eq_ords(right, out);
+        }
+        BoundBool::Cmp(left, CmpOp::Eq, right) => {
+            if let Some(ord) = cmp_attr(left, right) {
+                out.insert(ord);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn cmp_attr(left: &BoundScalar, right: &BoundScalar) -> Option<u16> {
+    match (left, right) {
+        (BoundScalar::Attr(attr), scalar) if attr.input == 0 && is_bound(scalar) => {
+            Some(attr.ordinal)
+        }
+        (scalar, BoundScalar::Attr(attr)) if attr.input == 0 && is_bound(scalar) => {
+            Some(attr.ordinal)
+        }
+        _ => None,
+    }
+}
+
+fn key_covered(keys: &Option<Vec<Vec<u16>>>, shared: &BTreeSet<u16>) -> bool {
+    keys.as_ref().is_some_and(|keys| {
+        keys.iter()
+            .any(|key| key.iter().all(|ord| shared.contains(ord)))
+    })
+}
+
+fn needs_distinct(keys: &Option<Vec<Vec<u16>>>) -> bool {
+    !keys.as_ref().is_some_and(|keys| !keys.is_empty())
+}
+
+fn base_rel(op: &Op) -> Option<RelId> {
+    match &op.kind {
+        OpKind::Get { rel } => Some(*rel),
+        OpKind::Rename { input } => base_rel(input),
+        _ => None,
+    }
+}
+
+fn clustered(stat: &RelStat) -> Result<&IndexStat> {
+    stat.indexes
+        .iter()
+        .find(|index| index.clustered)
+        .ok_or_else(|| internal("index"))
+}
+
+fn plain_scan<'a>(op: &PhysOp, catalog: &'a PhysCatalog) -> Option<(RelId, &'a IndexStat)> {
+    let PhysKind::IndexScan {
+        rel,
+        index,
+        start,
+        end,
+        ..
+    } = &op.kind
+    else {
+        return None;
+    };
+    if !start.is_empty() || !end.is_empty() {
+        return None;
+    }
+    let stat = catalog.rels.get(rel)?;
+    let found = stat.indexes.iter().find(|item| item.id == *index)?;
+    Some((*rel, found))
+}
+
+fn scan_node(heading: Heading, rel: RelId, index: &IndexStat, bounds: &Bounds, est: u64) -> PhysOp {
+    node(
+        heading,
+        Order::Keys(index.attrs.clone()),
+        est,
+        PhysKind::IndexScan {
+            rel,
+            index: index.id,
+            start: bounds.start.clone(),
+            start_inclusive: bounds.start_inclusive,
+            end: bounds.end.clone(),
+            end_inclusive: bounds.end_inclusive,
+        },
+    )
+}
+
+fn node(heading: Heading, order: Order, est_rows: u64, kind: PhysKind) -> PhysOp {
+    PhysOp {
+        heading,
+        order,
+        est_rows,
+        kind,
+    }
+}
+
+fn empty_op(heading: Heading) -> PhysOp {
+    node(heading, Order::Empty, 0, PhysKind::Empty)
+}
+
+fn ordered_on(order: &Order, key: &[u16]) -> bool {
+    match order {
+        Order::Empty => true,
+        Order::None => false,
+        Order::Keys(keys) => keys.len() >= key.len() && keys[..key.len()] == *key,
+    }
+}
+
+fn remap_order(order: &Order, keep: &[u16]) -> Order {
+    match order {
+        Order::Empty => Order::Empty,
+        Order::None => Order::None,
+        Order::Keys(keys) => {
+            let mut mapped = Vec::new();
+            for ord in keys {
+                let Some(pos) = keep.iter().position(|item| item == ord) else {
+                    break;
+                };
+                let Ok(pos) = u16::try_from(pos) else {
+                    return Order::None;
+                };
+                mapped.push(pos);
+            }
+            if mapped.is_empty() && !keys.is_empty() {
+                Order::None
+            } else {
+                Order::Keys(mapped)
+            }
+        }
+    }
+}
+
+fn output_group_order(width: usize) -> Order {
+    let mut keys = Vec::with_capacity(width);
+    for ord in 0..width {
+        let Ok(ord) = u16::try_from(ord) else {
+            return Order::None;
+        };
+        keys.push(ord);
+    }
+    Order::Keys(keys)
+}
+
+fn merge_keys(left: &Order, right: &Order, on: &[(u16, u16)]) -> Option<Vec<u16>> {
+    let left_needed: BTreeSet<u16> = on.iter().map(|(ord, _)| *ord).collect();
+    let right_needed: BTreeSet<u16> = on.iter().map(|(_, ord)| *ord).collect();
+    if left_needed.len() != on.len() || right_needed.len() != on.len() {
+        return None;
+    }
+    match (left, right) {
+        (Order::None, _) | (_, Order::None) => None,
+        (Order::Empty, Order::Empty) => Some(on.iter().map(|(ord, _)| *ord).collect()),
+        (Order::Empty, _) => {
+            let right_seq = prefix(right, &right_needed)?;
+            map_through(&right_seq, on, false)
+        }
+        (_, Order::Empty) => prefix(left, &left_needed),
+        _ => {
+            let left_seq = prefix(left, &left_needed)?;
+            let right_seq = prefix(right, &right_needed)?;
+            let aligned = left_seq
+                .iter()
+                .zip(&right_seq)
+                .all(|(left, right)| on.iter().any(|(ol, or)| ol == left && or == right));
+            if aligned { Some(left_seq) } else { None }
+        }
+    }
+}
+
+fn prefix(order: &Order, needed: &BTreeSet<u16>) -> Option<Vec<u16>> {
+    let Order::Keys(keys) = order else {
+        return None;
+    };
+    if needed.is_empty() || keys.len() < needed.len() {
+        return None;
+    }
+    let seq = keys[..needed.len()].to_vec();
+    let have: BTreeSet<u16> = seq.iter().copied().collect();
+    if have == *needed { Some(seq) } else { None }
+}
+
+fn map_through(seq: &[u16], on: &[(u16, u16)], from_left: bool) -> Option<Vec<u16>> {
+    let mut out = Vec::with_capacity(seq.len());
+    for ord in seq {
+        let found = if from_left {
+            on.iter()
+                .find(|(left, _)| left == ord)
+                .map(|(_, right)| *right)
+        } else {
+            on.iter()
+                .find(|(_, right)| right == ord)
+                .map(|(left, _)| *left)
+        };
+        out.push(found?);
+    }
+    Some(out)
+}
+
+fn map_right_order(order: &Order, on: &[(u16, u16)], left_len: usize, right: &Heading) -> Order {
+    match order {
+        Order::None => Order::None,
+        Order::Empty => Order::Empty,
+        Order::Keys(keys) => {
+            let right_only = right_only(right, on);
+            let mut mapped = Vec::new();
+            for ord in keys {
+                if let Some((left, _)) = on.iter().find(|(_, right)| right == ord) {
+                    mapped.push(*left);
+                    continue;
+                }
+                let Some(pos) = right_only.iter().position(|item| item == ord) else {
+                    return Order::None;
+                };
+                let Ok(out) = u16::try_from(left_len + pos) else {
+                    return Order::None;
+                };
+                mapped.push(out);
+            }
+            Order::Keys(mapped)
+        }
+    }
+}
+
+fn right_only(heading: &Heading, on: &[(u16, u16)]) -> Vec<u16> {
+    let shared: BTreeSet<u16> = on.iter().map(|(_, ord)| *ord).collect();
+    heading
+        .attrs()
+        .iter()
+        .map(|attr| attr.ordinal)
+        .filter(|ord| !shared.contains(ord))
+        .collect()
+}
+
+fn count_slot(op: &Op, slot: u16) -> usize {
+    match &op.kind {
+        OpKind::WithRef { slot: found } => usize::from(*found == slot),
+        OpKind::Let { value, body } => count_slot(value, slot) + count_slot(body, slot),
+        OpKind::Project { input, .. }
+        | OpKind::Restrict { input, .. }
+        | OpKind::Rename { input }
+        | OpKind::Extend { input, .. }
+        | OpKind::Summarize { input, .. }
+        | OpKind::Group { input, .. }
+        | OpKind::Ungroup { input, .. }
+        | OpKind::Wrap { input, .. }
+        | OpKind::Unwrap { input, .. }
+        | OpKind::DeltaInsert { input, .. }
+        | OpKind::DeltaUnion { input, .. }
+        | OpKind::DeltaMinus { input, .. }
+        | OpKind::Replace { input, .. } => count_slot(input, slot),
+        OpKind::Join { left, right, .. }
+        | OpKind::Times { left, right }
+        | OpKind::Matching { left, right, .. }
+        | OpKind::NotMatching { left, right, .. } => {
+            count_slot(left, slot) + count_slot(right, slot)
+        }
+        OpKind::Union(left, right)
+        | OpKind::Minus(left, right)
+        | OpKind::Intersect(left, right) => count_slot(left, slot) + count_slot(right, slot),
+        OpKind::MultiWrite { arms } => arms.iter().map(|arm| count_slot(arm, slot)).sum(),
+        OpKind::Get { .. }
+        | OpKind::Literal { .. }
+        | OpKind::Dee
+        | OpKind::Dum
+        | OpKind::DeltaDelete { .. }
+        | OpKind::DeltaUpdate { .. } => 0,
+    }
+}
+
+fn explain_heading() -> Result<Heading> {
+    Heading::try_new(vec![
+        (Ident::new("step")?, named("Int")),
+        (Ident::new("kind")?, named("Text")),
+        (Ident::new("operator")?, named("Text")),
+        (Ident::new("detail")?, named("Text")),
+        (Ident::new("est_rows")?, named("Int")),
+    ])
+}
+
+fn named(name: &'static str) -> TypeRef {
+    TypeRef::named(Ident::builtin(name))
+}
+
+fn walk_logical(
+    op: &Op,
+    catalog: &PhysCatalog,
+    step: &mut i64,
+    rows: &mut Vec<Tuple>,
+) -> Result<()> {
+    push_row(
+        step,
+        "logical",
+        logical_name(&op.kind),
+        logical_detail(op),
+        logical_est(op, catalog),
+        rows,
+    )?;
+    for child in logical_children(op) {
+        walk_logical(child, catalog, step, rows)?;
+    }
+    Ok(())
+}
+
+fn walk_physical(op: &PhysOp, step: &mut i64, rows: &mut Vec<Tuple>) -> Result<()> {
+    push_row(
+        step,
+        "physical",
+        kind_name(&op.kind),
+        detail(op),
+        op.est_rows,
+        rows,
+    )?;
+    for child in children(op) {
+        walk_physical(child, step, rows)?;
+    }
+    Ok(())
+}
+
+fn push_row(
+    step: &mut i64,
+    kind: &str,
+    operator: &str,
+    detail: String,
+    est: u64,
+    rows: &mut Vec<Tuple>,
+) -> Result<()> {
+    let current = *step;
+    *step = step.checked_add(1).ok_or_else(|| internal("step"))?;
+    rows.push(Tuple::new(vec![
+        Value::Int(current),
+        Value::Text(kind.to_owned()),
+        Value::Text(operator.to_owned()),
+        Value::Text(detail),
+        Value::Int(i64::try_from(est).unwrap_or(i64::MAX)),
+    ]));
+    Ok(())
+}
+
+fn logical_est(op: &Op, catalog: &PhysCatalog) -> u64 {
+    match &op.kind {
+        OpKind::Get { rel } => catalog
+            .rels
+            .get(rel)
+            .map(|rel| rel.cardinality)
+            .unwrap_or(0),
+        OpKind::Literal { rows } => u64::try_from(rows.len()).unwrap_or(u64::MAX),
+        OpKind::Dee => 1,
+        OpKind::Dum => 0,
+        OpKind::Let { body, .. } | OpKind::Rename { input: body } => logical_est(body, catalog),
+        OpKind::WithRef { .. } => 0,
+        OpKind::Project { input, .. } => {
+            let card = logical_est(input, catalog);
+            if needs_distinct(&op.keys) {
+                cost::distinct(card)
+            } else {
+                card
+            }
+        }
+        OpKind::Restrict { input, pred } => {
+            let card = logical_est(input, catalog);
+            cost::restrict(card, covers_unique(&input.keys, pred), contradiction(pred))
+        }
+        OpKind::Join { left, right, on } => {
+            let left_est = logical_est(left, catalog);
+            let right_est = logical_est(right, catalog);
+            if on.is_empty() {
+                cost::product(left_est, right_est)
+            } else {
+                let left_shared: BTreeSet<u16> = on.iter().map(|(ord, _)| *ord).collect();
+                let right_shared: BTreeSet<u16> = on.iter().map(|(_, ord)| *ord).collect();
+                cost::join(
+                    left_est,
+                    right_est,
+                    key_covered(&left.keys, &left_shared),
+                    key_covered(&right.keys, &right_shared),
+                )
+            }
+        }
+        OpKind::Times { left, right } => {
+            cost::product(logical_est(left, catalog), logical_est(right, catalog))
+        }
+        OpKind::Union(left, right) => {
+            logical_est(left, catalog).saturating_add(logical_est(right, catalog))
+        }
+        OpKind::Minus(left, _)
+        | OpKind::Matching { left, .. }
+        | OpKind::NotMatching { left, .. } => logical_est(left, catalog),
+        OpKind::Intersect(left, right) => {
+            logical_est(left, catalog).min(logical_est(right, catalog))
+        }
+        OpKind::Extend { input, .. }
+        | OpKind::Group { input, .. }
+        | OpKind::Ungroup { input, .. }
+        | OpKind::Wrap { input, .. }
+        | OpKind::Unwrap { input, .. } => logical_est(input, catalog),
+        OpKind::Summarize { input, group, .. } => {
+            let card = logical_est(input, catalog);
+            if group.is_empty() {
+                1
+            } else if card == 0 {
+                0
+            } else {
+                (card / 2).max(1)
+            }
+        }
+        OpKind::DeltaInsert { input, .. }
+        | OpKind::DeltaUnion { input, .. }
+        | OpKind::DeltaMinus { input, .. }
+        | OpKind::Replace { input, .. } => logical_est(input, catalog),
+        OpKind::DeltaDelete { .. } | OpKind::DeltaUpdate { .. } | OpKind::MultiWrite { .. } => 0,
+    }
+}
+
+fn logical_children(op: &Op) -> Vec<&Op> {
+    match &op.kind {
+        OpKind::Let { value, body } => vec![value, body],
+        OpKind::Project { input, .. }
+        | OpKind::Restrict { input, .. }
+        | OpKind::Rename { input }
+        | OpKind::Extend { input, .. }
+        | OpKind::Summarize { input, .. }
+        | OpKind::Group { input, .. }
+        | OpKind::Ungroup { input, .. }
+        | OpKind::Wrap { input, .. }
+        | OpKind::Unwrap { input, .. }
+        | OpKind::DeltaInsert { input, .. }
+        | OpKind::DeltaUnion { input, .. }
+        | OpKind::DeltaMinus { input, .. }
+        | OpKind::Replace { input, .. } => vec![input],
+        OpKind::Join { left, right, .. }
+        | OpKind::Times { left, right }
+        | OpKind::Matching { left, right, .. }
+        | OpKind::NotMatching { left, right, .. } => vec![left, right],
+        OpKind::Union(left, right)
+        | OpKind::Minus(left, right)
+        | OpKind::Intersect(left, right) => {
+            vec![left, right]
+        }
+        OpKind::MultiWrite { arms } => arms.iter().collect(),
+        OpKind::Get { .. }
+        | OpKind::Literal { .. }
+        | OpKind::Dee
+        | OpKind::Dum
+        | OpKind::WithRef { .. }
+        | OpKind::DeltaDelete { .. }
+        | OpKind::DeltaUpdate { .. } => Vec::new(),
+    }
+}
+
+fn logical_name(kind: &OpKind) -> &'static str {
+    match kind {
+        OpKind::Get { .. } => "Get",
+        OpKind::Literal { .. } => "Literal",
+        OpKind::Dee => "Dee",
+        OpKind::Dum => "Dum",
+        OpKind::Let { .. } => "Let",
+        OpKind::WithRef { .. } => "WithRef",
+        OpKind::Project { .. } => "Project",
+        OpKind::Restrict { .. } => "Restrict",
+        OpKind::Rename { .. } => "Rename",
+        OpKind::Join { .. } => "Join",
+        OpKind::Times { .. } => "Times",
+        OpKind::Union(_, _) => "Union",
+        OpKind::Minus(_, _) => "Minus",
+        OpKind::Intersect(_, _) => "Intersect",
+        OpKind::Matching { .. } => "Matching",
+        OpKind::NotMatching { .. } => "NotMatching",
+        OpKind::Extend { .. } => "Extend",
+        OpKind::Summarize { .. } => "Summarize",
+        OpKind::Group { .. } => "Group",
+        OpKind::Ungroup { .. } => "Ungroup",
+        OpKind::Wrap { .. } => "Wrap",
+        OpKind::Unwrap { .. } => "Unwrap",
+        OpKind::DeltaInsert { .. } => "DeltaInsert",
+        OpKind::DeltaUnion { .. } => "DeltaUnion",
+        OpKind::DeltaMinus { .. } => "DeltaMinus",
+        OpKind::DeltaDelete { .. } => "DeltaDelete",
+        OpKind::DeltaUpdate { .. } => "DeltaUpdate",
+        OpKind::Replace { .. } => "Replace",
+        OpKind::MultiWrite { .. } => "MultiWrite",
+    }
+}
+
+fn logical_detail(op: &Op) -> String {
+    match &op.kind {
+        OpKind::Get { rel }
+        | OpKind::DeltaInsert { rel, .. }
+        | OpKind::DeltaUnion { rel, .. }
+        | OpKind::DeltaMinus { rel, .. }
+        | OpKind::DeltaDelete { rel, .. }
+        | OpKind::DeltaUpdate { rel, .. }
+        | OpKind::Replace { rel, .. } => format!("rel {}", rel.0),
+        OpKind::WithRef { slot } => format!("slot {slot}"),
+        _ => String::new(),
+    }
+}
+
+fn children(op: &PhysOp) -> Vec<&PhysOp> {
+    match &op.kind {
+        PhysKind::Filter { input, .. }
+        | PhysKind::Project { input, .. }
+        | PhysKind::HashDistinct { input }
+        | PhysKind::Extend { input, .. }
+        | PhysKind::HashAggregate { input, .. }
+        | PhysKind::StreamAggregate { input, .. }
+        | PhysKind::Sort { input, .. }
+        | PhysKind::Group { input, .. }
+        | PhysKind::Ungroup { input, .. }
+        | PhysKind::Wrap { input, .. }
+        | PhysKind::Unwrap { input, .. }
+        | PhysKind::DeltaInsert { input, .. }
+        | PhysKind::DeltaUnion { input, .. }
+        | PhysKind::DeltaMinus { input, .. }
+        | PhysKind::DeltaDelete { input, .. }
+        | PhysKind::DeltaUpdate { input, .. }
+        | PhysKind::Replace { input, .. }
+        | PhysKind::IndexNestedLoop { outer: input, .. }
+        | PhysKind::IndexSemi { outer: input, .. }
+        | PhysKind::IndexAnti { outer: input, .. } => vec![input],
+        PhysKind::HashJoin { build, probe, .. } => vec![build, probe],
+        PhysKind::MergeJoin { left, right, .. }
+        | PhysKind::NestedLoop { left, right }
+        | PhysKind::HashUnion { left, right }
+        | PhysKind::HashMinus { left, right }
+        | PhysKind::HashIntersect { left, right } => vec![left, right],
+        PhysKind::HashSemi { outer, inner, .. } | PhysKind::HashAnti { outer, inner, .. } => {
+            vec![outer, inner]
+        }
+        PhysKind::Materialize { input, body, .. } => vec![input, body],
+        PhysKind::MultiWrite { arms } => arms.iter().collect(),
+        PhysKind::IndexScan { .. }
+        | PhysKind::IndexLookup { .. }
+        | PhysKind::Literal { .. }
+        | PhysKind::Empty
+        | PhysKind::WithRead { .. } => Vec::new(),
+    }
+}
+
+fn kind_name(kind: &PhysKind) -> &'static str {
+    match kind {
+        PhysKind::IndexScan { .. } => "IndexScan",
+        PhysKind::IndexLookup { .. } => "IndexLookup",
+        PhysKind::Filter { .. } => "Filter",
+        PhysKind::Project { .. } => "Project",
+        PhysKind::HashDistinct { .. } => "HashDistinct",
+        PhysKind::Extend { .. } => "Extend",
+        PhysKind::HashJoin { .. } => "HashJoin",
+        PhysKind::MergeJoin { .. } => "MergeJoin",
+        PhysKind::IndexNestedLoop { .. } => "IndexNestedLoop",
+        PhysKind::NestedLoop { .. } => "NestedLoop",
+        PhysKind::HashSemi { .. } => "HashSemi",
+        PhysKind::HashAnti { .. } => "HashAnti",
+        PhysKind::IndexSemi { .. } => "IndexSemi",
+        PhysKind::IndexAnti { .. } => "IndexAnti",
+        PhysKind::HashUnion { .. } => "HashUnion",
+        PhysKind::HashMinus { .. } => "HashMinus",
+        PhysKind::HashIntersect { .. } => "HashIntersect",
+        PhysKind::HashAggregate { .. } => "HashAggregate",
+        PhysKind::StreamAggregate { .. } => "StreamAggregate",
+        PhysKind::Sort { .. } => "Sort",
+        PhysKind::Materialize { .. } => "Materialize",
+        PhysKind::Group { .. } => "Group",
+        PhysKind::Ungroup { .. } => "Ungroup",
+        PhysKind::Wrap { .. } => "Wrap",
+        PhysKind::Unwrap { .. } => "Unwrap",
+        PhysKind::Literal { .. } => "Literal",
+        PhysKind::Empty => "Empty",
+        PhysKind::DeltaInsert { .. } => "DeltaInsert",
+        PhysKind::DeltaUnion { .. } => "DeltaUnion",
+        PhysKind::DeltaMinus { .. } => "DeltaMinus",
+        PhysKind::DeltaDelete { .. } => "DeltaDelete",
+        PhysKind::DeltaUpdate { .. } => "DeltaUpdate",
+        PhysKind::Replace { .. } => "Replace",
+        PhysKind::MultiWrite { .. } => "MultiWrite",
+        PhysKind::WithRead { .. } => "WithRead",
+    }
+}
+
+fn detail(op: &PhysOp) -> String {
+    match &op.kind {
+        PhysKind::IndexScan {
+            rel,
+            index,
+            start,
+            start_inclusive,
+            end,
+            end_inclusive,
+        } => format!(
+            "rel {} index {index} start {} incl {start_inclusive} end {} incl {end_inclusive}",
+            rel.0,
+            start.len(),
+            end.len()
+        ),
+        PhysKind::IndexLookup {
+            rel,
+            index,
+            key,
+            cost,
+        } => format!("rel {} index {index} keys {} cost {cost}", rel.0, key.len()),
+        PhysKind::Filter { pred, .. } => format!("pred {}", bool_name(pred)),
+        PhysKind::Project {
+            keep,
+            need_distinct,
+            ..
+        } => format!("keep {} distinct {need_distinct}", keep.len()),
+        PhysKind::HashDistinct { .. } => String::new(),
+        PhysKind::Extend { items, .. } => format!("items {}", items.len()),
+        PhysKind::HashJoin {
+            on, build_is_left, ..
+        } => format!(
+            "build {} on {}",
+            if *build_is_left { "left" } else { "right" },
+            on.len()
+        ),
+        PhysKind::MergeJoin { on, .. } => format!("on {}", on.len()),
+        PhysKind::IndexNestedLoop {
+            outer_is_left,
+            rel,
+            index,
+            key,
+            inner_attrs,
+            lookup,
+            ..
+        } => format!(
+            "rel {} index {index} outer_left {outer_is_left} lookup {lookup} inners {} keys {}",
+            rel.0,
+            inner_attrs.len(),
+            key.len()
+        ),
+        PhysKind::NestedLoop { .. } => format!("product {}", op.est_rows),
+        PhysKind::HashSemi { on, .. } | PhysKind::HashAnti { on, .. } => format!("on {}", on.len()),
+        PhysKind::IndexSemi {
+            rel,
+            index,
+            key,
+            inner_attrs,
+            lookup,
+            ..
+        }
+        | PhysKind::IndexAnti {
+            rel,
+            index,
+            key,
+            inner_attrs,
+            lookup,
+            ..
+        } => format!(
+            "rel {} index {index} lookup {lookup} inners {} keys {}",
+            rel.0,
+            inner_attrs.len(),
+            key.len()
+        ),
+        PhysKind::HashUnion { .. }
+        | PhysKind::HashMinus { .. }
+        | PhysKind::HashIntersect { .. } => String::new(),
+        PhysKind::HashAggregate { group, aggs, .. }
+        | PhysKind::StreamAggregate { group, aggs, .. } => {
+            format!("group {} aggs {}", group.len(), aggs.len())
+        }
+        PhysKind::Sort { keys, .. } => format!("keys {}", keys.len()),
+        PhysKind::Materialize { slot, .. } => format!("slot {slot}"),
+        PhysKind::Group { cols, .. } | PhysKind::Wrap { cols, .. } => {
+            format!("cols {}", cols.len())
+        }
+        PhysKind::Ungroup { attr, .. } | PhysKind::Unwrap { attr, .. } => format!("attr {attr}"),
+        PhysKind::Literal { rows } => format!("rows {}", rows.len()),
+        PhysKind::Empty => String::new(),
+        PhysKind::DeltaInsert { rel, .. }
+        | PhysKind::DeltaUnion { rel, .. }
+        | PhysKind::DeltaMinus { rel, .. }
+        | PhysKind::DeltaDelete { rel, .. }
+        | PhysKind::DeltaUpdate { rel, .. }
+        | PhysKind::Replace { rel, .. } => format!("rel {}", rel.0),
+        PhysKind::MultiWrite { arms } => format!("arms {}", arms.len()),
+        PhysKind::WithRead { slot } => format!("slot {slot}"),
+    }
+}
+
+fn bool_name(pred: &BoundBool) -> &'static str {
+    match pred {
+        BoundBool::Lit(_) => "lit",
+        BoundBool::Not(_) => "not",
+        BoundBool::And(_, _) => "and",
+        BoundBool::Or(_, _) => "or",
+        BoundBool::Cmp(_, _, _) => "cmp",
+        BoundBool::RelCmp(_, _, _) => "rel",
+        BoundBool::Exists(_) => "exists",
+        BoundBool::Is { .. } => "is",
+        BoundBool::Case { .. } => "case",
+    }
+}
+
+fn internal(what: &'static str) -> Error {
+    Error::new(ErrorKind::Internal(what), what)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ast::AggFunc;
+    use crate::logical::BoundAgg;
+
+    fn names(cols: &[&str]) -> Heading {
+        Heading::try_new(
+            cols.iter()
+                .map(|name| {
+                    (
+                        Ident::new(*name).expect(name),
+                        TypeRef::named(Ident::builtin("Int")),
+                    )
+                })
+                .collect(),
+        )
+        .expect("heading")
+    }
+
+    fn lit(value: i64) -> BoundScalar {
+        BoundScalar::Lit(Value::Int(value))
+    }
+
+    fn param(slot: u32) -> BoundScalar {
+        BoundScalar::Param(slot)
+    }
+
+    fn cmp(ordinal: u16, op: CmpOp, scalar: BoundScalar) -> BoundBool {
+        BoundBool::Cmp(BoundScalar::Attr(AttrRef { input: 0, ordinal }), op, scalar)
+    }
+
+    fn eq(ordinal: u16, scalar: BoundScalar) -> BoundBool {
+        cmp(ordinal, CmpOp::Eq, scalar)
+    }
+
+    fn and(left: BoundBool, right: BoundBool) -> BoundBool {
+        BoundBool::And(Box::new(left), Box::new(right))
+    }
+
+    fn leaf(heading: Heading, keys: Option<Vec<Vec<u16>>>, kind: OpKind) -> Op {
+        Op {
+            heading,
+            keys,
+            kind,
+        }
+    }
+
+    fn get(id: u32, cols: &[&str], keys: &[&[u16]]) -> Op {
+        leaf(
+            names(cols),
+            Some(keys.iter().map(|key| key.to_vec()).collect()),
+            OpKind::Get { rel: RelId(id) },
+        )
+    }
+
+    fn index(id: u32, attrs: &[u16], unique: bool, clustered: bool, height: u32) -> IndexStat {
+        IndexStat {
+            id,
+            attrs: attrs.to_vec(),
+            unique,
+            clustered,
+            height,
+            overflow: 0,
+        }
+    }
+
+    fn stats(rows: &[(u32, u64, Vec<IndexStat>)]) -> PhysCatalog {
+        let mut catalog = PhysCatalog::new();
+        for (id, card, indexes) in rows {
+            catalog.insert(
+                RelId(*id),
+                RelStat {
+                    cardinality: *card,
+                    indexes: indexes.clone(),
+                },
+            );
+        }
+        catalog
+    }
+
+    fn primary(id: u32, card: u64, height: u32) -> (u32, u64, Vec<IndexStat>) {
+        (id, card, vec![index(0, &[0], true, true, height)])
+    }
+
+    fn planned(op: &Op, catalog: &PhysCatalog) -> PhysOp {
+        plan(op, catalog).expect("plan")
+    }
+
+    fn has_sort(op: &PhysOp) -> bool {
+        matches!(op.kind, PhysKind::Sort { .. }) || children(op).into_iter().any(has_sort)
+    }
+
+    #[test]
+    fn primary_key_equality_is_a_lookup_and_a_parameter_stays_bound() {
+        let catalog = stats(&[primary(1, 100, 1)]);
+        let op = leaf(
+            names(&["a", "b"]),
+            Some(vec![vec![0]]),
+            OpKind::Restrict {
+                input: Box::new(get(1, &["a", "b"], &[&[0]])),
+                pred: eq(0, param(0)),
+            },
+        );
+        let plan = planned(&op, &catalog);
+        match &plan.kind {
+            PhysKind::IndexLookup {
+                key, cost, index, ..
+            } => {
+                assert_eq!(*index, 0);
+                assert_eq!(key, &vec![param(0)]);
+                assert_eq!(*cost, 1);
+            }
+            other => panic!("lookup, got {}", kind_name(other)),
+        }
+        assert_eq!(plan.est_rows, 1);
+
+        let ranged = leaf(
+            names(&["a", "b"]),
+            Some(vec![vec![0]]),
+            OpKind::Restrict {
+                input: Box::new(get(1, &["a", "b"], &[&[0]])),
+                pred: cmp(0, CmpOp::Gt, lit(1)),
+            },
+        );
+        let plan = planned(&ranged, &catalog);
+        match &plan.kind {
+            PhysKind::IndexScan {
+                start,
+                start_inclusive,
+                end,
+                ..
+            } => {
+                assert_eq!(start, &vec![lit(1)]);
+                assert!(!start_inclusive);
+                assert!(end.is_empty());
+            }
+            other => panic!("scan, got {}", kind_name(other)),
+        }
+        assert_eq!(plan.est_rows, 10);
+    }
+
+    #[test]
+    fn residual_or_and_not_stay_a_filter_over_a_scan() {
+        let catalog = stats(&[primary(1, 100, 1)]);
+        let base = get(1, &["a", "b"], &[&[0]]);
+        let residual = leaf(
+            names(&["a", "b"]),
+            Some(vec![vec![0]]),
+            OpKind::Restrict {
+                input: Box::new(base.clone()),
+                pred: and(eq(0, lit(1)), eq(1, lit(2))),
+            },
+        );
+        let plan = planned(&residual, &catalog);
+        match &plan.kind {
+            PhysKind::Filter { input, pred, .. } => {
+                assert!(matches!(input.kind, PhysKind::IndexLookup { .. }));
+                assert!(matches!(
+                    pred,
+                    BoundBool::Cmp(BoundScalar::Attr(attr), CmpOp::Eq, _) if attr.ordinal == 1
+                ));
+            }
+            other => panic!("filter, got {}", kind_name(other)),
+        }
+
+        let either = leaf(
+            names(&["a", "b"]),
+            Some(vec![vec![0]]),
+            OpKind::Restrict {
+                input: Box::new(base.clone()),
+                pred: BoundBool::Or(Box::new(eq(0, lit(1))), Box::new(eq(0, lit(2)))),
+            },
+        );
+        let plan = planned(&either, &catalog);
+        match &plan.kind {
+            PhysKind::Filter { input, .. } => match &input.kind {
+                PhysKind::IndexScan { start, end, .. } => {
+                    assert!(start.is_empty());
+                    assert!(end.is_empty());
+                }
+                other => panic!("scan, got {}", kind_name(other)),
+            },
+            other => panic!("filter, got {}", kind_name(other)),
+        }
+        assert_eq!(plan.order, Order::Keys(vec![0]));
+
+        let negated = leaf(
+            names(&["a", "b"]),
+            Some(vec![vec![0]]),
+            OpKind::Restrict {
+                input: Box::new(base),
+                pred: BoundBool::Not(Box::new(eq(0, lit(1)))),
+            },
+        );
+        let plan = planned(&negated, &catalog);
+        assert!(matches!(
+            plan.kind,
+            PhysKind::Filter {
+                input: ref child,
+                ..
+            } if matches!(child.kind, PhysKind::IndexScan { .. })
+        ));
+    }
+
+    #[test]
+    fn the_longest_unique_index_wins_and_a_non_unique_equality_scans() {
+        let mut indexes = vec![index(0, &[0], true, true, 1)];
+        indexes.push(IndexStat {
+            id: 1,
+            attrs: vec![1, 0],
+            unique: true,
+            clustered: false,
+            height: 2,
+            overflow: 3,
+        });
+        let catalog = stats(&[(1, 80, indexes)]);
+        let both = leaf(
+            names(&["a", "b"]),
+            Some(vec![vec![0]]),
+            OpKind::Restrict {
+                input: Box::new(get(1, &["a", "b"], &[&[0]])),
+                pred: and(eq(0, lit(1)), eq(1, lit(2))),
+            },
+        );
+        let plan = planned(&both, &catalog);
+        match &plan.kind {
+            PhysKind::IndexLookup {
+                index, key, cost, ..
+            } => {
+                assert_eq!(*index, 1);
+                assert_eq!(key, &vec![lit(2), lit(1)]);
+                assert_eq!(*cost, 5);
+            }
+            other => panic!("lookup, got {}", kind_name(other)),
+        }
+
+        let catalog = stats(&[(1, 50, vec![index(0, &[0], false, true, 1)])]);
+        let op = leaf(
+            names(&["a"]),
+            Some(vec![vec![]]),
+            OpKind::Restrict {
+                input: Box::new(get(1, &["a"], &[])),
+                pred: eq(0, lit(4)),
+            },
+        );
+        let plan = planned(&op, &catalog);
+        assert!(matches!(
+            plan.kind,
+            PhysKind::IndexScan {
+                start_inclusive: true,
+                end_inclusive: true,
+                ..
+            }
+        ));
+        assert_eq!(plan.est_rows, 5);
+    }
+
+    #[test]
+    fn merge_requires_order_and_hash_builds_the_smaller_side() {
+        let catalog = stats(&[primary(1, 10, 1), primary(2, 10, 1)]);
+        let joined = leaf(
+            names(&["a", "b", "c"]),
+            Some(vec![vec![0]]),
+            OpKind::Join {
+                left: Box::new(get(1, &["a", "b"], &[&[0]])),
+                right: Box::new(get(2, &["a", "c"], &[&[0]])),
+                on: vec![(0, 0)],
+            },
+        );
+        let plan = planned(&joined, &catalog);
+        assert!(matches!(plan.kind, PhysKind::MergeJoin { .. }));
+        assert_eq!(plan.order, Order::Keys(vec![0]));
+        assert_eq!(plan.est_rows, 10);
+        assert!(!has_sort(&plan));
+
+        // Join on b. The scans are ordered on a, so neither merge nor an index prefix applies.
+        let right = get(2, &["b", "a"], &[&[1]]);
+        let catalog = stats(&[
+            (1, 10, vec![index(0, &[0], true, true, 1)]),
+            (2, 100, vec![index(0, &[1], true, true, 1)]),
+        ]);
+        let off_key = leaf(
+            names(&["a", "b"]),
+            None,
+            OpKind::Join {
+                left: Box::new(get(1, &["a", "b"], &[&[0]])),
+                right: Box::new(right),
+                on: vec![(1, 0)],
+            },
+        );
+        let plan = planned(&off_key, &catalog);
+        match &plan.kind {
+            PhysKind::HashJoin {
+                build_is_left,
+                build,
+                ..
+            } => {
+                assert!(*build_is_left);
+                assert_eq!(build.est_rows, 10);
+            }
+            other => panic!("hash, got {}", kind_name(other)),
+        }
+        assert_eq!(plan.order, Order::None);
+        assert!(!has_sort(&plan));
+        assert_eq!(plan.est_rows, 100);
+    }
+
+    #[test]
+    fn index_nested_loop_wins_when_it_is_strictly_cheaper() {
+        let catalog = stats(&[primary(1, 10, 0), primary(2, 100, 0)]);
+        let joined = leaf(
+            names(&["a", "b"]),
+            Some(vec![vec![0]]),
+            OpKind::Join {
+                left: Box::new(get(1, &["a"], &[&[0]])),
+                right: Box::new(get(2, &["a", "b"], &[&[0]])),
+                on: vec![(0, 0)],
+            },
+        );
+        let plan = planned(&joined, &catalog);
+        match &plan.kind {
+            PhysKind::IndexNestedLoop {
+                outer_is_left,
+                lookup,
+                key,
+                ..
+            } => {
+                assert!(*outer_is_left);
+                assert!(*lookup);
+                assert_eq!(
+                    key,
+                    &vec![BoundScalar::Attr(AttrRef {
+                        input: 0,
+                        ordinal: 0
+                    })]
+                );
+            }
+            other => panic!("inl, got {}", kind_name(other)),
+        }
+        assert_eq!(plan.est_rows, 10);
+    }
+
+    #[test]
+    fn nested_loop_covers_times_and_a_disjoint_join_at_every_size() {
+        let catalog = stats(&[primary(1, 1, 0), primary(2, 1, 0)]);
+        let times = leaf(
+            names(&["a", "b"]),
+            None,
+            OpKind::Times {
+                left: Box::new(get(1, &["a"], &[&[0]])),
+                right: Box::new(get(2, &["b"], &[&[0]])),
+            },
+        );
+        let plan = planned(&times, &catalog);
+        assert!(matches!(plan.kind, PhysKind::NestedLoop { .. }));
+        assert_eq!(plan.est_rows, 1);
+
+        let catalog = stats(&[primary(1, 2, 0), primary(2, 3, 0)]);
+        let disjoint = leaf(
+            names(&["a", "b"]),
+            None,
+            OpKind::Join {
+                left: Box::new(get(1, &["a"], &[&[0]])),
+                right: Box::new(get(2, &["b"], &[&[0]])),
+                on: Vec::new(),
+            },
+        );
+        let plan = planned(&disjoint, &catalog);
+        assert!(matches!(plan.kind, PhysKind::NestedLoop { .. }));
+        assert_eq!(plan.est_rows, 6);
+    }
+
+    #[test]
+    fn semi_uses_an_index_probe_only_when_that_costs_less_than_hash() {
+        let catalog = stats(&[primary(1, 10, 0), primary(2, 40, 0)]);
+        let matched = leaf(
+            names(&["a"]),
+            Some(vec![vec![0]]),
+            OpKind::Matching {
+                left: Box::new(get(1, &["a"], &[&[0]])),
+                right: Box::new(get(2, &["a"], &[&[0]])),
+                on: vec![(0, 0)],
+            },
+        );
+        let plan = planned(&matched, &catalog);
+        assert!(matches!(
+            plan.kind,
+            PhysKind::IndexSemi { lookup: true, .. }
+        ));
+        assert_eq!(plan.order, Order::Keys(vec![0]));
+
+        let catalog = stats(&[
+            (1, 10, vec![index(0, &[0], true, true, 4)]),
+            primary(2, 10, 4),
+        ]);
+        let missed = leaf(
+            names(&["a", "b"]),
+            Some(vec![vec![0]]),
+            OpKind::NotMatching {
+                left: Box::new(get(1, &["a", "b"], &[&[0]])),
+                right: Box::new(get(2, &["b"], &[&[0]])),
+                on: vec![(1, 0)],
+            },
+        );
+        let plan = planned(&missed, &catalog);
+        assert!(matches!(plan.kind, PhysKind::HashAnti { .. }));
+    }
+
+    #[test]
+    fn stream_aggregate_needs_the_group_order_and_does_not_sort() {
+        let catalog = stats(&[primary(1, 20, 1)]);
+        let grouped = leaf(
+            names(&["a", "n"]),
+            Some(vec![vec![0]]),
+            OpKind::Summarize {
+                input: Box::new(get(1, &["a", "b"], &[&[0]])),
+                group: vec![0],
+                aggs: vec![BoundAgg {
+                    func: AggFunc::Count,
+                    arg: None,
+                }],
+            },
+        );
+        let plan = planned(&grouped, &catalog);
+        assert!(matches!(plan.kind, PhysKind::StreamAggregate { .. }));
+        assert_eq!(plan.order, Order::Keys(vec![0]));
+        assert!(!has_sort(&plan));
+
+        let hashed = leaf(
+            names(&["b", "n"]),
+            Some(vec![vec![0]]),
+            OpKind::Summarize {
+                input: Box::new(get(1, &["a", "b"], &[&[0]])),
+                group: vec![1],
+                aggs: vec![BoundAgg {
+                    func: AggFunc::Count,
+                    arg: None,
+                }],
+            },
+        );
+        let plan = planned(&hashed, &catalog);
+        assert!(matches!(plan.kind, PhysKind::HashAggregate { .. }));
+        assert_eq!(plan.order, Order::None);
+        assert!(!has_sort(&plan));
+    }
+
+    #[test]
+    fn project_distinct_follows_the_keys_and_rename_disappears() {
+        let catalog = stats(&[primary(1, 100, 1)]);
+        let kept = leaf(
+            names(&["a"]),
+            Some(vec![vec![0]]),
+            OpKind::Project {
+                input: Box::new(get(1, &["a", "b"], &[&[0]])),
+                keep: vec![0],
+            },
+        );
+        let plan = planned(&kept, &catalog);
+        match &plan.kind {
+            PhysKind::Project { need_distinct, .. } => assert!(!need_distinct),
+            other => panic!("project, got {}", kind_name(other)),
+        }
+        assert_eq!(plan.est_rows, 100);
+        assert_eq!(plan.order, Order::Keys(vec![0]));
+
+        let dropped = leaf(
+            names(&["b"]),
+            None,
+            OpKind::Project {
+                input: Box::new(get(1, &["a", "b"], &[&[0]])),
+                keep: vec![1],
+            },
+        );
+        let plan = planned(&dropped, &catalog);
+        match &plan.kind {
+            PhysKind::Project { need_distinct, .. } => assert!(*need_distinct),
+            other => panic!("project, got {}", kind_name(other)),
+        }
+        assert_eq!(plan.est_rows, 50);
+        assert_eq!(plan.order, Order::None);
+
+        let empty_key = leaf(
+            names(&["a"]),
+            Some(vec![vec![]]),
+            OpKind::Project {
+                input: Box::new(get(1, &["a"], &[&[]])),
+                keep: vec![0],
+            },
+        );
+        let plan = planned(&empty_key, &catalog);
+        assert!(matches!(
+            plan.kind,
+            PhysKind::Project {
+                need_distinct: false,
+                ..
+            }
+        ));
+
+        let renamed = leaf(
+            names(&["z", "b"]),
+            Some(vec![vec![0]]),
+            OpKind::Rename {
+                input: Box::new(get(1, &["a", "b"], &[&[0]])),
+            },
+        );
+        let plan = planned(&renamed, &catalog);
+        assert!(matches!(plan.kind, PhysKind::IndexScan { .. }));
+        assert_eq!(plan.heading.attrs()[0].name, Ident::new("z").expect("z"));
+    }
+
+    #[test]
+    fn assignment_of_union_is_a_delta_over_hash_union() {
+        let catalog = stats(&[primary(1, 4, 1)]);
+        let scan = get(1, &["a"], &[&[0]]);
+        let op = leaf(
+            names(&["a"]),
+            None,
+            OpKind::DeltaUnion {
+                rel: RelId(1),
+                input: Box::new(leaf(
+                    names(&["a"]),
+                    None,
+                    OpKind::Union(Box::new(scan.clone()), Box::new(scan)),
+                )),
+            },
+        );
+        let plan = planned(&op, &catalog);
+        match &plan.kind {
+            PhysKind::DeltaUnion { input, .. } => {
+                assert!(matches!(input.kind, PhysKind::HashUnion { .. }));
+            }
+            other => panic!("delta, got {}", kind_name(other)),
+        }
+
+        let deleted = leaf(
+            names(&["a"]),
+            None,
+            OpKind::DeltaDelete {
+                rel: RelId(1),
+                pred: eq(0, lit(1)),
+            },
+        );
+        let plan = planned(&deleted, &catalog);
+        match &plan.kind {
+            PhysKind::DeltaDelete { input, .. } => {
+                assert!(matches!(input.kind, PhysKind::IndexLookup { .. }));
+            }
+            other => panic!("delete, got {}", kind_name(other)),
+        }
+    }
+
+    #[test]
+    fn with_materializes_a_repeated_use_and_inlines_one_use() {
+        let catalog = stats(&[primary(1, 3, 1)]);
+        let value = get(1, &["a"], &[&[0]]);
+        let repeated = leaf(
+            names(&["a"]),
+            None,
+            OpKind::Let {
+                value: Box::new(value.clone()),
+                body: Box::new(leaf(
+                    names(&["a"]),
+                    None,
+                    OpKind::Union(
+                        Box::new(leaf(names(&["a"]), None, OpKind::WithRef { slot: 0 })),
+                        Box::new(leaf(names(&["a"]), None, OpKind::WithRef { slot: 0 })),
+                    ),
+                )),
+            },
+        );
+        let plan = planned(&repeated, &catalog);
+        match &plan.kind {
+            PhysKind::Materialize { input, body, slot } => {
+                assert_eq!(*slot, 0);
+                assert!(matches!(input.kind, PhysKind::IndexScan { .. }));
+                assert!(matches!(body.kind, PhysKind::HashUnion { .. }));
+            }
+            other => panic!("materialize, got {}", kind_name(other)),
+        }
+        assert_eq!(plan.order, Order::None);
+
+        let once = leaf(
+            names(&["a"]),
+            Some(vec![vec![0]]),
+            OpKind::Let {
+                value: Box::new(value),
+                body: Box::new(leaf(
+                    names(&["a"]),
+                    Some(vec![vec![0]]),
+                    OpKind::WithRef { slot: 0 },
+                )),
+            },
+        );
+        let plan = planned(&once, &catalog);
+        assert!(matches!(plan.kind, PhysKind::IndexScan { .. }));
+        assert_eq!(plan.order, Order::Keys(vec![0]));
+    }
+
+    #[test]
+    fn explain_is_a_relation_and_execute_is_unsupported() {
+        let catalog = stats(&[primary(1, 100, 1)]);
+        let op = leaf(
+            names(&["a"]),
+            Some(vec![vec![0]]),
+            OpKind::Restrict {
+                input: Box::new(get(1, &["a"], &[&[0]])),
+                pred: eq(0, lit(7)),
+            },
+        );
+        let plan = planned(&op, &catalog);
+        let explained = explain(&op, &plan, &catalog).expect("explain");
+        assert_eq!(
+            explained
+                .heading()
+                .attrs()
+                .iter()
+                .map(|attr| attr.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["step", "kind", "operator", "detail", "est_rows"]
+        );
+        let mut saw_lookup = false;
+        let mut steps = BTreeSet::new();
+        for tuple in explained.iter() {
+            let values = tuple.values();
+            let Value::Int(step) = values[0] else {
+                panic!("step")
+            };
+            steps.insert(step);
+            if values[1] == Value::Text("physical".into())
+                && values[2] == Value::Text("IndexLookup".into())
+            {
+                saw_lookup = true;
+                assert_eq!(values[4], Value::Int(1));
+            }
+        }
+        assert!(saw_lookup);
+        assert_eq!(steps.len(), explained.len());
+        let err = execute(&plan).expect_err("execute");
+        assert_eq!(err.kind, ErrorKind::Unsupported("execute"));
+    }
+
+    #[test]
+    fn nested_value_operators_keep_their_names() {
+        let catalog = stats(&[primary(1, 2, 0)]);
+        let input = get(1, &["a", "b"], &[&[0]]);
+        let grouped = leaf(
+            names(&["a", "g"]),
+            Some(vec![vec![0]]),
+            OpKind::Group {
+                input: Box::new(input.clone()),
+                cols: vec![1],
+            },
+        );
+        assert!(matches!(
+            planned(&grouped, &catalog).kind,
+            PhysKind::Group { .. }
+        ));
+        let wrapped = leaf(
+            names(&["a", "t"]),
+            Some(vec![vec![0]]),
+            OpKind::Wrap {
+                input: Box::new(input),
+                cols: vec![1],
+            },
+        );
+        assert!(matches!(
+            planned(&wrapped, &catalog).kind,
+            PhysKind::Wrap { .. }
+        ));
+    }
+
+    #[test]
+    fn every_physical_arm_can_be_built() {
+        let heading = Heading::empty();
+        let child = || Box::new(node(heading.clone(), Order::None, 0, PhysKind::Empty));
+        let key = vec![BoundScalar::Lit(Value::Int(1))];
+        let arms = [
+            node(
+                heading.clone(),
+                Order::Keys(vec![0]),
+                1,
+                PhysKind::IndexScan {
+                    rel: RelId(1),
+                    index: 0,
+                    start: Vec::new(),
+                    start_inclusive: true,
+                    end: Vec::new(),
+                    end_inclusive: true,
+                },
+            ),
+            node(
+                heading.clone(),
+                Order::None,
+                1,
+                PhysKind::IndexLookup {
+                    rel: RelId(1),
+                    index: 0,
+                    key: key.clone(),
+                    cost: 1,
+                },
+            ),
+            node(
+                heading.clone(),
+                Order::None,
+                1,
+                PhysKind::Filter {
+                    input: child(),
+                    pred: BoundBool::Lit(true),
+                },
+            ),
+            node(
+                heading.clone(),
+                Order::None,
+                1,
+                PhysKind::Project {
+                    input: child(),
+                    keep: vec![0],
+                    need_distinct: true,
+                },
+            ),
+            node(
+                heading.clone(),
+                Order::None,
+                1,
+                PhysKind::HashDistinct { input: child() },
+            ),
+            node(
+                heading.clone(),
+                Order::None,
+                1,
+                PhysKind::Extend {
+                    input: child(),
+                    items: Vec::new(),
+                },
+            ),
+            node(
+                heading.clone(),
+                Order::None,
+                1,
+                PhysKind::HashJoin {
+                    build: child(),
+                    probe: child(),
+                    on: Vec::new(),
+                    build_is_left: true,
+                },
+            ),
+            node(
+                heading.clone(),
+                Order::None,
+                1,
+                PhysKind::MergeJoin {
+                    left: child(),
+                    right: child(),
+                    on: Vec::new(),
+                },
+            ),
+            node(
+                heading.clone(),
+                Order::None,
+                1,
+                PhysKind::IndexNestedLoop {
+                    outer: child(),
+                    outer_is_left: true,
+                    rel: RelId(1),
+                    index: 0,
+                    key: key.clone(),
+                    inner_attrs: vec![0],
+                    lookup: true,
+                },
+            ),
+            node(
+                heading.clone(),
+                Order::None,
+                1,
+                PhysKind::NestedLoop {
+                    left: child(),
+                    right: child(),
+                },
+            ),
+            node(
+                heading.clone(),
+                Order::None,
+                1,
+                PhysKind::HashSemi {
+                    outer: child(),
+                    inner: child(),
+                    on: Vec::new(),
+                },
+            ),
+            node(
+                heading.clone(),
+                Order::None,
+                1,
+                PhysKind::HashAnti {
+                    outer: child(),
+                    inner: child(),
+                    on: Vec::new(),
+                },
+            ),
+            node(
+                heading.clone(),
+                Order::None,
+                1,
+                PhysKind::IndexSemi {
+                    outer: child(),
+                    rel: RelId(1),
+                    index: 0,
+                    key: key.clone(),
+                    inner_attrs: vec![0],
+                    lookup: true,
+                },
+            ),
+            node(
+                heading.clone(),
+                Order::None,
+                1,
+                PhysKind::IndexAnti {
+                    outer: child(),
+                    rel: RelId(1),
+                    index: 0,
+                    key: key.clone(),
+                    inner_attrs: vec![0],
+                    lookup: false,
+                },
+            ),
+            node(
+                heading.clone(),
+                Order::None,
+                1,
+                PhysKind::HashUnion {
+                    left: child(),
+                    right: child(),
+                },
+            ),
+            node(
+                heading.clone(),
+                Order::None,
+                1,
+                PhysKind::HashMinus {
+                    left: child(),
+                    right: child(),
+                },
+            ),
+            node(
+                heading.clone(),
+                Order::None,
+                1,
+                PhysKind::HashIntersect {
+                    left: child(),
+                    right: child(),
+                },
+            ),
+            node(
+                heading.clone(),
+                Order::None,
+                1,
+                PhysKind::HashAggregate {
+                    input: child(),
+                    group: Vec::new(),
+                    aggs: Vec::new(),
+                },
+            ),
+            node(
+                heading.clone(),
+                Order::None,
+                1,
+                PhysKind::StreamAggregate {
+                    input: child(),
+                    group: Vec::new(),
+                    aggs: Vec::new(),
+                },
+            ),
+            node(
+                heading.clone(),
+                Order::Keys(vec![0]),
+                1,
+                PhysKind::Sort {
+                    input: child(),
+                    keys: vec![0],
+                },
+            ),
+            node(
+                heading.clone(),
+                Order::None,
+                1,
+                PhysKind::Materialize {
+                    input: child(),
+                    body: child(),
+                    slot: 0,
+                },
+            ),
+            node(
+                heading.clone(),
+                Order::None,
+                1,
+                PhysKind::Group {
+                    input: child(),
+                    cols: Vec::new(),
+                },
+            ),
+            node(
+                heading.clone(),
+                Order::None,
+                1,
+                PhysKind::Ungroup {
+                    input: child(),
+                    attr: 0,
+                },
+            ),
+            node(
+                heading.clone(),
+                Order::None,
+                1,
+                PhysKind::Wrap {
+                    input: child(),
+                    cols: Vec::new(),
+                },
+            ),
+            node(
+                heading.clone(),
+                Order::None,
+                1,
+                PhysKind::Unwrap {
+                    input: child(),
+                    attr: 0,
+                },
+            ),
+            node(
+                heading.clone(),
+                Order::None,
+                1,
+                PhysKind::Literal { rows: Vec::new() },
+            ),
+            node(heading.clone(), Order::Empty, 0, PhysKind::Empty),
+            node(
+                heading.clone(),
+                Order::None,
+                1,
+                PhysKind::DeltaInsert {
+                    rel: RelId(1),
+                    input: child(),
+                },
+            ),
+            node(
+                heading.clone(),
+                Order::None,
+                1,
+                PhysKind::DeltaUnion {
+                    rel: RelId(1),
+                    input: child(),
+                },
+            ),
+            node(
+                heading.clone(),
+                Order::None,
+                1,
+                PhysKind::DeltaMinus {
+                    rel: RelId(1),
+                    input: child(),
+                },
+            ),
+            node(
+                heading.clone(),
+                Order::None,
+                1,
+                PhysKind::DeltaDelete {
+                    rel: RelId(1),
+                    input: child(),
+                },
+            ),
+            node(
+                heading.clone(),
+                Order::None,
+                1,
+                PhysKind::DeltaUpdate {
+                    rel: RelId(1),
+                    sets: Vec::new(),
+                    input: child(),
+                },
+            ),
+            node(
+                heading.clone(),
+                Order::None,
+                1,
+                PhysKind::Replace {
+                    rel: RelId(1),
+                    input: child(),
+                },
+            ),
+            node(
+                heading.clone(),
+                Order::None,
+                0,
+                PhysKind::MultiWrite { arms: Vec::new() },
+            ),
+            node(
+                heading.clone(),
+                Order::None,
+                0,
+                PhysKind::WithRead { slot: 0 },
+            ),
+        ];
+        assert_eq!(arms.len(), 35);
+        assert!(
+            arms.iter()
+                .any(|op| matches!(op.kind, PhysKind::Sort { .. }))
+        );
+        assert!(arms.iter().any(|op| kind_name(&op.kind) == "HashDistinct"));
+        let _ = detail(&arms[0]);
+    }
+}
