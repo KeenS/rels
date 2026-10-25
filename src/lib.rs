@@ -2,6 +2,7 @@
 
 pub mod ast;
 pub mod builder;
+pub(crate) mod catalog;
 pub mod error;
 pub(crate) mod exec;
 pub mod limits;
