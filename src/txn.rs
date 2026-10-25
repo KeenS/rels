@@ -340,9 +340,9 @@ impl<'a> Cursor<'a> {
 
     /// The next tuple, or `None` when the cursor is exhausted.
     ///
-    /// A stored tuple, a literal row, or a join or set output spends one unit of
-    /// fuel. Zero fuel is [`ErrorKind::Limits`] with [`LimitKind::Fuel`]. A set
-    /// cancel flag is [`ErrorKind::Aborted`].
+    /// A stored tuple, a literal row, or a join, set, or aggregate output spends
+    /// one unit of fuel. Zero fuel is [`ErrorKind::Limits`] with [`LimitKind::Fuel`].
+    /// A set cancel flag is [`ErrorKind::Aborted`].
     ///
     /// Named `next` by the query API. [`Iterator::next`] cannot return [`Result`].
     #[allow(clippy::should_implement_trait)]
@@ -1639,12 +1639,28 @@ mod tests {
         TypeRef::named(Ident::builtin("Text"))
     }
 
+    fn bool_ty() -> TypeRef {
+        TypeRef::named(Ident::builtin("Bool"))
+    }
+
     fn agree(txn: &mut Txn<'_>, env: &mut Env, src: &str) -> RelationValue {
         let expr = parse_expr(src).expect(src);
         let expected = interpret::interpret(env, &expr).expect(src);
         let got = txn.query_ast(&expr).expect(src).collect().expect(src);
         assert_eq!(got, expected, "{src}");
         got
+    }
+
+    fn agree_outcome(txn: &mut Txn<'_>, env: &mut Env, src: &str) {
+        let expr = parse_expr(src).expect(src);
+        let expected = interpret::interpret(env, &expr);
+        let got = txn.query_ast(&expr).and_then(|cursor| cursor.collect());
+        match (expected, got) {
+            (Ok(left), Ok(right)) => assert_eq!(left, right, "{src}"),
+            (Err(left), Err(right)) => assert_eq!(left.kind, right.kind, "{src}"),
+            (Ok(_), Err(err)) => panic!("{src} executor failed: {err:?}"),
+            (Err(err), Ok(_)) => panic!("{src} executor succeeded, oracle: {err:?}"),
+        }
     }
 
     #[test]
@@ -1740,8 +1756,10 @@ mod tests {
             .collect()
             .expect("project");
         assert_eq!(view, projected);
-        let err = must_err(txn.query("S EXTEND { n := 1 }"));
-        assert_eq!(err.kind, ErrorKind::Unsupported("extend"));
+        agree(&mut txn, &mut env, "S EXTEND { n := 1 }");
+        agree(&mut txn, &mut env, "S EXTEND { n := id, m := id }");
+        let err = must_err(txn.query("S GROUP { city } AS g"));
+        assert_eq!(err.kind, ErrorKind::Unsupported("group"));
         txn.rollback().expect("end");
     }
 
@@ -1951,6 +1969,136 @@ mod tests {
         };
         assert!(yielded >= 1);
         assert!(yielded < 9);
+        assert_eq!(err.kind, ErrorKind::Limits(LimitKind::Fuel));
+        drop(cur);
+        txn.rollback().expect("end");
+    }
+
+    #[test]
+    fn extend_and_summarize_match_the_interpreter() {
+        let (_tmp, mut db) = fresh();
+        exec(
+            &mut db,
+            "RELATION S { id Int, city Text, status Int, ok Bool } { KEY { id } };
+             RELATION E { id Int, city Text, status Int, ok Bool } { KEY { id } };",
+        );
+        let s_rows = vec![
+            row(vec![
+                Value::Int(1),
+                text("London"),
+                Value::Int(20),
+                Value::Bool(true),
+            ]),
+            row(vec![
+                Value::Int(2),
+                text("Paris"),
+                Value::Int(10),
+                Value::Bool(false),
+            ]),
+            row(vec![
+                Value::Int(3),
+                text("London"),
+                Value::Int(30),
+                Value::Bool(true),
+            ]),
+        ];
+        let types = load_type_env(&mut db.pager).expect("types");
+        let mut env = Env::with_types(types);
+        let heading = heading(vec![
+            ("id", int_ty()),
+            ("city", text_ty()),
+            ("status", int_ty()),
+            ("ok", bool_ty()),
+        ]);
+        env.insert_rel(
+            "S",
+            RelationValue::try_new(heading.clone(), s_rows.clone()).expect("S"),
+        )
+        .expect("S");
+        env.insert_rel("E", RelationValue::try_new(heading, Vec::new()).expect("E"))
+            .expect("E");
+        let mut txn = db.begin().expect("begin");
+        load(&mut txn, "S", &s_rows);
+        for src in [
+            "S EXTEND { n := status + 1 }",
+            "S EXTEND { n := status } EXTEND { m := n + 1 }",
+            "S EXTEND { n := 1, m := status }",
+            "SUMMARIZE S BY { id } : { n := COUNT(), total := SUM(status), lo := MIN(status), hi := MAX(status) }",
+            "SUMMARIZE S BY { city } : { n := COUNT(), top := MAX(status), bot := MIN(status) }",
+            "SUMMARIZE S : { n := COUNT(), a := AND(ok), o := OR(ok) }",
+            "SUMMARIZE S BY { city } : { lo := MIN(id), hi := MAX(id) }",
+            "SUMMARIZE E : { n := COUNT() }",
+            "SUMMARIZE E BY { city } : { n := COUNT() }",
+            "SUMMARIZE E BY { id } : { total := SUM(status) }",
+            "E EXTEND { n := 1 / 0 }",
+            "(E EXTEND { n := 1 / 0 }) JOIN TABLE_DUM",
+            "SUMMARIZE E BY { id } : { total := SUM(1 / 0) }",
+            "(S EXTEND { n := 1 / 0 }) JOIN TABLE_DUM",
+            "SUMMARIZE E : { total := SUM(status) }",
+            "SUMMARIZE S : { total := SUM(1 / 0) }",
+            "SUMMARIZE S BY { city } : { total := SUM(1 / 0) }",
+        ] {
+            agree_outcome(&mut txn, &mut env, src);
+        }
+        txn.rollback().expect("end");
+    }
+
+    #[test]
+    fn hash_memory_stops_a_grouped_summarize() {
+        let tmp = TempDir::new();
+        let mut db = Database::open(
+            tmp.0.join("foo.rels"),
+            OpenOptions {
+                create: true,
+                hash_memory: 1,
+                ..OpenOptions::default()
+            },
+        )
+        .expect("create");
+        exec(&mut db, "RELATION P { id Int, city Text } { KEY { id } };");
+        let mut txn = db.begin().expect("begin");
+        txn.insert("P", &row(vec![Value::Int(1), text("London")]))
+            .expect("P");
+        let err = must_err(
+            txn.query("SUMMARIZE P BY { city } : { n := COUNT() }")
+                .expect("open")
+                .collect(),
+        );
+        assert_eq!(err.kind, ErrorKind::Limits(LimitKind::Memory));
+        assert_eq!(err.message, "hash memory is exhausted");
+        txn.rollback().expect("end");
+    }
+
+    #[test]
+    fn fuel_stops_a_summarize_after_a_group_is_yielded() {
+        let tmp = TempDir::new();
+        let mut db = Database::open(
+            tmp.0.join("foo.rels"),
+            OpenOptions {
+                create: true,
+                fuel: 4,
+                ..OpenOptions::default()
+            },
+        )
+        .expect("create");
+        exec(&mut db, "RELATION S { id Int } { KEY { id } };");
+        let mut txn = db.begin().expect("begin");
+        for id in 1..=3 {
+            txn.insert("S", &row(vec![Value::Int(id)])).expect("S");
+        }
+        let mut cur = txn
+            .query("SUMMARIZE S BY { id } : { n := COUNT() }")
+            .expect("summarize");
+        let mut yielded = 0;
+        let err = loop {
+            match cur.next() {
+                Ok(Some(_)) => yielded += 1,
+                Ok(None) => panic!("summarize finished inside the fuel cap"),
+                Err(err) => break err,
+            }
+        };
+        assert!(yielded >= 1);
+        assert!(yielded < 3);
         assert_eq!(err.kind, ErrorKind::Limits(LimitKind::Fuel));
         drop(cur);
         txn.rollback().expect("end");

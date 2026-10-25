@@ -1,13 +1,16 @@
 //! Streaming physical operators.
 //!
 //! `IndexScan`, `IndexLookup`, `Filter`, `Project`, `HashDistinct`, `Sort`,
-//! join, semi, set operators, `Literal`, and `Empty` produce tuples. Extend,
-//! aggregate, group, and writers return [`ErrorKind::Unsupported`]. A stored
-//! tuple, a literal row, or a join or set output spends one unit of fuel. Sort
-//! does not spend it again. It keeps encoded tuples up to `sort_memory`, then
-//! writes `{db}-tmp-{pid}-{seq}` runs and merges them. Dropping the cursor
-//! unlinks those runs. Hash tables count encoded bytes against `hash_memory`
-//! and do not spill. `IS` is evaluated by [`Filter`]; it is not an index bound.
+//! join, semi, set operators, `Extend`, aggregates, `Literal`, and `Empty`
+//! produce tuples. Group and writers return [`ErrorKind::Unsupported`]. A stored
+//! tuple, a literal row, a join or set output, or an aggregate output spends one
+//! unit of fuel. Extend and sort do not spend it again. Sort keeps encoded
+//! tuples up to `sort_memory`, then writes `{db}-tmp-{pid}-{seq}` runs and
+//! merges them. Dropping the cursor unlinks those runs. Hash tables count
+//! encoded bytes against `hash_memory` and do not spill. An empty extend does
+//! not evaluate its items. A grand aggregate is one row: `COUNT` is 0, and
+//! `SUM`, `MIN`, `MAX`, `AND`, and `OR` of that empty group are arithmetic
+//! errors. `IS` is evaluated by [`Filter`]; it is not an index bound.
 //!
 //! [`ErrorKind::Unsupported`]: crate::error::ErrorKind::Unsupported
 //! [`Filter`]: crate::physical::PhysKind::Filter
@@ -25,8 +28,8 @@ use crate::catalog::{catalog_rows, layout_of, load_snapshot, spell_type};
 use crate::error::{Error, ErrorKind, LimitKind, Result};
 use crate::limits::MAX_TUPLE_BYTES;
 use crate::logical::{
-    AttrRef, BoundBool, BoundScalar, CatalogSnapshot, RelId, RelKind, TypeEnv, bind_query, lower,
-    rewrite,
+    AttrRef, BoundAgg, BoundBool, BoundScalar, CatalogSnapshot, RelId, RelKind, TypeEnv,
+    bind_query, lower, rewrite,
 };
 use crate::physical::{self, IndexStat, Order, PhysCatalog, PhysKind, PhysOp, RelStat};
 use crate::storage::btree::{self, tuple_count};
@@ -35,7 +38,7 @@ use crate::storage::pager::Pager;
 use crate::storage::vfs::{self, Storage};
 use crate::value::{Heading, Ident, RelationValue, Tuple, TypeRef, Value};
 
-use super::expr::{eval_bool, eval_scalar};
+use super::expr::{eval_bool, eval_extend_item, eval_group_aggregate, eval_scalar};
 
 /// A plan opened on one transaction. `next` borrows the pager for the cursor's life.
 pub(crate) struct QueryCursor<'a, S: Storage> {
@@ -172,6 +175,20 @@ enum Node {
         op: SetKind,
         state: Box<SetState>,
     },
+    Extend {
+        input: Box<Node>,
+        heading: Heading,
+        items: Vec<BoundScalar>,
+    },
+    Aggregate {
+        input: Box<Node>,
+        input_heading: Heading,
+        group: Vec<u16>,
+        aggs: Vec<BoundAgg>,
+        agg_types: Vec<TypeRef>,
+        stream: bool,
+        state: Box<AggState>,
+    },
     Empty,
 }
 
@@ -239,6 +256,17 @@ enum SetState {
         pos: usize,
     },
     Done,
+}
+
+struct AggState {
+    ready: bool,
+    groups: Vec<Vec<Tuple>>,
+    pos: usize,
+    buf: Vec<Tuple>,
+    key: Option<Vec<Value>>,
+    pending: Option<Tuple>,
+    saw: bool,
+    done: bool,
 }
 
 enum SortState {
@@ -535,6 +563,9 @@ fn inputs(kind: &PhysKind) -> Vec<&PhysOp> {
         | PhysKind::Project { input, .. }
         | PhysKind::HashDistinct { input }
         | PhysKind::Sort { input, .. }
+        | PhysKind::Extend { input, .. }
+        | PhysKind::HashAggregate { input, .. }
+        | PhysKind::StreamAggregate { input, .. }
         | PhysKind::IndexNestedLoop { outer: input, .. }
         | PhysKind::IndexSemi { outer: input, .. }
         | PhysKind::IndexAnti { outer: input, .. } => vec![input],
@@ -586,10 +617,11 @@ fn supported(kind: &PhysKind) -> Result<()> {
         | PhysKind::HashUnion { .. }
         | PhysKind::HashMinus { .. }
         | PhysKind::HashIntersect { .. }
+        | PhysKind::Extend { .. }
+        | PhysKind::HashAggregate { .. }
+        | PhysKind::StreamAggregate { .. }
         | PhysKind::Literal { .. }
         | PhysKind::Empty => return Ok(()),
-        PhysKind::Extend { .. } => "extend",
-        PhysKind::HashAggregate { .. } | PhysKind::StreamAggregate { .. } => "aggregate",
         PhysKind::Materialize { .. } | PhysKind::WithRead { .. } => "with",
         PhysKind::Group { .. }
         | PhysKind::Ungroup { .. }
@@ -769,6 +801,17 @@ fn build(op: &PhysOp) -> Result<Node> {
             lookup: *lookup,
             anti: true,
         },
+        PhysKind::Extend { input, items } => Node::Extend {
+            heading: input.heading.clone(),
+            items: items.clone(),
+            input: Box::new(build(input)?),
+        },
+        PhysKind::HashAggregate { input, group, aggs } => {
+            aggregate_node(&op.heading, input, group, aggs, false)?
+        }
+        PhysKind::StreamAggregate { input, group, aggs } => {
+            aggregate_node(&op.heading, input, group, aggs, true)?
+        }
         PhysKind::HashUnion { left, right } => hash_set(left, right, SetKind::Union)?,
         PhysKind::HashMinus { left, right } => hash_set(left, right, SetKind::Minus)?,
         PhysKind::HashIntersect { left, right } => hash_set(left, right, SetKind::Intersect)?,
@@ -902,6 +945,32 @@ fn step<S: Storage>(pager: &mut Pager<S>, ctx: &mut Ctx, node: &mut Node) -> Res
             },
             *anti,
         ),
+        Node::Extend {
+            input,
+            heading,
+            items,
+        } => extend_next(pager, ctx, input, heading, items),
+        Node::Aggregate {
+            input,
+            input_heading,
+            group,
+            aggs,
+            agg_types,
+            stream,
+            state,
+        } => {
+            let spec = AggSpec {
+                input_heading,
+                group,
+                aggs,
+                agg_types,
+            };
+            if *stream {
+                stream_agg_next(pager, ctx, input, spec, state)
+            } else {
+                hash_agg_next(pager, ctx, input, spec, state)
+            }
+        }
         Node::HashSet {
             left,
             right,
@@ -1484,6 +1553,198 @@ fn remember(ctx: &mut Ctx, bytes: usize) -> Result<()> {
     }
     ctx.hash_used = used;
     Ok(())
+}
+
+#[derive(Clone, Copy)]
+struct AggSpec<'a> {
+    input_heading: &'a Heading,
+    group: &'a [u16],
+    aggs: &'a [BoundAgg],
+    agg_types: &'a [TypeRef],
+}
+
+fn aggregate_node(
+    heading: &Heading,
+    input: &PhysOp,
+    group: &[u16],
+    aggs: &[BoundAgg],
+    stream: bool,
+) -> Result<Node> {
+    let agg_types: Vec<TypeRef> = heading
+        .attrs()
+        .iter()
+        .skip(group.len())
+        .map(|attr| attr.ty.clone())
+        .collect();
+    if agg_types.len() != aggs.len() {
+        return Err(internal("aggregate"));
+    }
+    Ok(Node::Aggregate {
+        input_heading: input.heading.clone(),
+        group: group.to_vec(),
+        aggs: aggs.to_vec(),
+        agg_types,
+        stream,
+        input: Box::new(build(input)?),
+        state: Box::new(AggState {
+            ready: false,
+            groups: Vec::new(),
+            pos: 0,
+            buf: Vec::new(),
+            key: None,
+            pending: None,
+            saw: false,
+            done: false,
+        }),
+    })
+}
+
+fn extend_next<S: Storage>(
+    pager: &mut Pager<S>,
+    ctx: &mut Ctx,
+    input: &mut Node,
+    heading: &Heading,
+    items: &[BoundScalar],
+) -> Result<Option<Tuple>> {
+    let Some(tuple) = step(pager, ctx, input)? else {
+        return Ok(None);
+    };
+    let mut values = tuple.values().to_vec();
+    for item in items {
+        values.push(eval_extend_item(
+            &mut ctx.types,
+            &ctx.params,
+            heading,
+            &tuple,
+            item,
+        )?);
+    }
+    Ok(Some(Tuple::new(values)))
+}
+
+fn stream_agg_next<S: Storage>(
+    pager: &mut Pager<S>,
+    ctx: &mut Ctx,
+    input: &mut Node,
+    spec: AggSpec<'_>,
+    state: &mut AggState,
+) -> Result<Option<Tuple>> {
+    loop {
+        if state.pending.is_some() {
+            charge(ctx)?;
+            return Ok(state.pending.take());
+        }
+        if state.done {
+            return Ok(None);
+        }
+        match step(pager, ctx, input)? {
+            Some(tuple) => push_stream_tuple(ctx, spec, state, tuple)?,
+            None => finish_stream(ctx, spec, state)?,
+        }
+    }
+}
+
+fn push_stream_tuple(
+    ctx: &mut Ctx,
+    spec: AggSpec<'_>,
+    state: &mut AggState,
+    tuple: Tuple,
+) -> Result<()> {
+    let key = key_values(&tuple, spec.group)?;
+    let same = state.key.as_ref() == Some(&key);
+    if state.buf.is_empty() || same {
+        remember(ctx, encode_tuple(&tuple)?.len())?;
+        if state.buf.is_empty() {
+            state.key = Some(key);
+        }
+        state.saw = true;
+        state.buf.push(tuple);
+        return Ok(());
+    }
+    let finished = finish_group(ctx, spec, &state.buf)?;
+    remember(ctx, encode_tuple(&tuple)?.len())?;
+    state.buf.clear();
+    state.buf.push(tuple);
+    state.key = Some(key);
+    state.saw = true;
+    state.pending = Some(finished);
+    Ok(())
+}
+
+fn finish_stream(ctx: &mut Ctx, spec: AggSpec<'_>, state: &mut AggState) -> Result<()> {
+    if !state.buf.is_empty() {
+        let finished = finish_group(ctx, spec, &state.buf)?;
+        state.buf.clear();
+        state.done = true;
+        state.pending = Some(finished);
+    } else if spec.group.is_empty() && !state.saw {
+        let finished = finish_group(ctx, spec, &[])?;
+        state.done = true;
+        state.pending = Some(finished);
+    } else {
+        state.done = true;
+    }
+    Ok(())
+}
+
+fn hash_agg_next<S: Storage>(
+    pager: &mut Pager<S>,
+    ctx: &mut Ctx,
+    input: &mut Node,
+    spec: AggSpec<'_>,
+    state: &mut AggState,
+) -> Result<Option<Tuple>> {
+    loop {
+        if state.pending.is_some() {
+            charge(ctx)?;
+            state.pos += 1;
+            return Ok(state.pending.take());
+        }
+        if !state.ready {
+            let mut map: HashMap<Vec<u8>, Vec<Tuple>> = HashMap::new();
+            while let Some(tuple) = step(pager, ctx, input)? {
+                let key = key_bytes(&tuple, spec.group)?;
+                let payload = encode_tuple(&tuple)?.len();
+                let bytes = if map.contains_key(&key) {
+                    payload
+                } else {
+                    key.len().saturating_add(payload)
+                };
+                remember(ctx, bytes)?;
+                map.entry(key).or_default().push(tuple);
+            }
+            state.groups = if map.is_empty() && spec.group.is_empty() {
+                vec![Vec::new()]
+            } else {
+                map.into_values().collect()
+            };
+            state.ready = true;
+            state.pos = 0;
+        }
+        if state.pos >= state.groups.len() {
+            return Ok(None);
+        }
+        let finished = finish_group(ctx, spec, &state.groups[state.pos])?;
+        state.pending = Some(finished);
+    }
+}
+
+fn finish_group(ctx: &mut Ctx, spec: AggSpec<'_>, members: &[Tuple]) -> Result<Tuple> {
+    let mut values = match members.first() {
+        Some(first) => key_values(first, spec.group)?,
+        None => Vec::new(),
+    };
+    for (agg, ty) in spec.aggs.iter().zip(spec.agg_types) {
+        values.push(eval_group_aggregate(
+            &mut ctx.types,
+            &ctx.params,
+            spec.input_heading,
+            agg,
+            ty,
+            members,
+        )?);
+    }
+    Ok(Tuple::new(values))
 }
 
 fn sort_next<S: Storage>(

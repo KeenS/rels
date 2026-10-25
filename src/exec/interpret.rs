@@ -10,7 +10,8 @@
 //! [`Bound`]: crate::logical::Bound
 //! [`ErrorKind::Internal`]: crate::error::ErrorKind::Internal
 //!
-//! The executor evaluates scalars through [`eval_bool_at`] and [`eval_scalar_at`].
+//! The executor evaluates scalars through [`eval_bool_at`], [`eval_scalar_at`],
+//! and [`eval_scalar_row`]. Aggregates go through [`eval_aggregate`].
 //! Relation-level arms stay test-only until a later pass calls them.
 #![cfg_attr(not(test), allow(dead_code))]
 
@@ -210,6 +211,38 @@ pub(crate) fn eval_scalar_at(
     with_types(types, params, |ev| {
         let row = Row::closed();
         Ok(ev.eval_scalar(&row, expr, 0)?.value)
+    })
+}
+
+/// Evaluate `expr` against one tuple. Extend items and aggregate arguments use this.
+pub(crate) fn eval_scalar_row(
+    types: &mut TypeEnv,
+    params: &[Value],
+    heading: &Heading,
+    tuple: &Tuple,
+    expr: &BoundScalar,
+) -> Result<Value> {
+    with_types(types, params, |ev| {
+        let row = Row {
+            heading: Some(heading),
+            tuple: Some(tuple),
+            binders: &[],
+        };
+        Ok(ev.eval_scalar(&row, expr, 0)?.value)
+    })
+}
+
+/// One aggregate over `members`. An empty slice is the grand-aggregate rule.
+pub(crate) fn eval_aggregate(
+    types: &mut TypeEnv,
+    params: &[Value],
+    heading: &Heading,
+    agg: &BoundAgg,
+    ty: &TypeRef,
+    members: &[Tuple],
+) -> Result<Value> {
+    with_types(types, params, |ev| {
+        ev.aggregate(heading, agg, ty, members, 0)
     })
 }
 
