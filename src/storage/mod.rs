@@ -3,6 +3,7 @@
 //! The database handle is the first non-test caller. Until that pass, only tests reach this module.
 #![cfg_attr(not(test), allow(dead_code))]
 
+pub(crate) mod btree;
 pub(crate) mod checksum;
 pub(crate) mod codec;
 pub(crate) mod freelist;
