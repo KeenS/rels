@@ -6,6 +6,7 @@ pub(crate) mod catalog;
 pub mod error;
 pub(crate) mod exec;
 pub mod limits;
+pub(crate) mod logical;
 pub(crate) mod storage;
 mod txn;
 pub mod value;
