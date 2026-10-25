@@ -1,7 +1,8 @@
 //! Bound algebra. Bind names to ordinals and infer the keys those ordinals preserve.
 //!
 //! [`Bound`] keeps sugar writes (`Insert`, `Delete`, `Update`, `Assign`, `Writes`).
-//! [`Op`] is the form after lowering. Query arms match. `WITH` is [`BoundKind::Let`]:
+//! [`Op`] is the form after lowering. [`rewrite`] simplifies it. Query arms match.
+//! `WITH` is [`BoundKind::Let`]:
 //! the design operator list has no `Let`, and a value must still be evaluated when
 //! the body never names it. `Let` is not in the key table, so its keys are unknown.
 
@@ -11,10 +12,14 @@ mod bind;
 mod codec;
 mod keys;
 mod lower;
+mod rewrite;
 mod types;
 
 pub(crate) use bind::{bind_constraint, bind_query, bind_writes};
 pub(crate) use lower::lower;
+// The physical planner is the first non-test caller.
+#[cfg_attr(not(test), allow(unused_imports))]
+pub(crate) use rewrite::rewrite;
 pub(crate) use types::TypeEnv;
 
 use crate::ast::{AggFunc, BinOp, CmpOp, RelCmpOp, UnaryOp};

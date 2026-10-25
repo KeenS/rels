@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::value::Heading;
 
-use super::{Bound, BoundKind};
+use super::{BoundKind, Op, OpKind};
 
 /// Candidate keys of `kind`. `Get` is filled by the caller from the catalog.
 pub(crate) fn infer_keys(kind: &BoundKind) -> Option<Vec<Vec<u16>>> {
@@ -28,21 +28,67 @@ pub(crate) fn infer_keys(kind: &BoundKind) -> Option<Vec<Vec<u16>>> {
         | BoundKind::Assign { .. }
         | BoundKind::Writes { .. } => None,
         BoundKind::Dee => Some(vec![vec![]]),
-        BoundKind::Project { input, keep } => project_keys(input, keep),
+        BoundKind::Project { input, keep } => project_keys(&input.keys, keep),
         BoundKind::Restrict { input, .. }
         | BoundKind::Rename { input }
         | BoundKind::Extend { input, .. }
         | BoundKind::Minus(input, _)
         | BoundKind::Matching { left: input, .. }
         | BoundKind::NotMatching { left: input, .. } => input.keys.clone(),
-        BoundKind::Join { left, right, on } => join_keys(left, right, on),
-        BoundKind::Intersect(left, right) => intersect_keys(left, right),
+        BoundKind::Join { left, right, on } => {
+            join_keys(&left.keys, &left.heading, &right.keys, &right.heading, on)
+        }
+        BoundKind::Intersect(left, right) => {
+            intersect_keys(&left.keys, &left.heading, &right.keys, &right.heading)
+        }
         BoundKind::Summarize { group, .. } => Some(group_key(group.len())),
         BoundKind::Group { input, cols } => {
             let grouped = input.heading.len().saturating_sub(cols.len());
             Some(group_key(grouped))
         }
-        BoundKind::Wrap { input, cols } => wrap_keys(input, cols),
+        BoundKind::Wrap { input, cols } => wrap_keys(&input.keys, &input.heading, cols),
+    }
+}
+
+/// Keys of a lowered plan. `Get` stays `None` here; the caller keeps the declared keys.
+pub(crate) fn infer_op(op: &Op) -> Option<Vec<Vec<u16>>> {
+    match &op.kind {
+        OpKind::Get { .. }
+        | OpKind::Literal { .. }
+        | OpKind::Dum
+        | OpKind::Let { .. }
+        | OpKind::WithRef { .. }
+        | OpKind::Times { .. }
+        | OpKind::Union(_, _)
+        | OpKind::Ungroup { .. }
+        | OpKind::Unwrap { .. }
+        | OpKind::DeltaInsert { .. }
+        | OpKind::DeltaUnion { .. }
+        | OpKind::DeltaMinus { .. }
+        | OpKind::DeltaDelete { .. }
+        | OpKind::DeltaUpdate { .. }
+        | OpKind::Replace { .. }
+        | OpKind::MultiWrite { .. } => None,
+        OpKind::Dee => Some(vec![vec![]]),
+        OpKind::Project { input, keep } => project_keys(&input.keys, keep),
+        OpKind::Restrict { input, .. }
+        | OpKind::Rename { input }
+        | OpKind::Extend { input, .. }
+        | OpKind::Minus(input, _)
+        | OpKind::Matching { left: input, .. }
+        | OpKind::NotMatching { left: input, .. } => input.keys.clone(),
+        OpKind::Join { left, right, on } => {
+            join_keys(&left.keys, &left.heading, &right.keys, &right.heading, on)
+        }
+        OpKind::Intersect(left, right) => {
+            intersect_keys(&left.keys, &left.heading, &right.keys, &right.heading)
+        }
+        OpKind::Summarize { group, .. } => Some(group_key(group.len())),
+        OpKind::Group { input, cols } => {
+            let grouped = input.heading.len().saturating_sub(cols.len());
+            Some(group_key(grouped))
+        }
+        OpKind::Wrap { input, cols } => wrap_keys(&input.keys, &input.heading, cols),
     }
 }
 
@@ -51,8 +97,8 @@ pub(crate) fn declared(keys: &[Vec<u16>]) -> Vec<Vec<u16>> {
     canon(keys.iter().cloned())
 }
 
-fn project_keys(input: &Bound, keep: &[u16]) -> Option<Vec<Vec<u16>>> {
-    let keys = input.keys.as_ref()?;
+fn project_keys(keys: &Option<Vec<Vec<u16>>>, keep: &[u16]) -> Option<Vec<Vec<u16>>> {
+    let keys = keys.as_ref()?;
     let mut out = Vec::new();
     for key in keys {
         let mut mapped = Vec::with_capacity(key.len());
@@ -78,11 +124,14 @@ fn project_keys(input: &Bound, keep: &[u16]) -> Option<Vec<Vec<u16>>> {
     }
 }
 
-fn wrap_keys(input: &Bound, cols: &[u16]) -> Option<Vec<Vec<u16>>> {
-    let keys = input.keys.as_ref()?;
+fn wrap_keys(
+    keys: &Option<Vec<Vec<u16>>>,
+    heading: &Heading,
+    cols: &[u16],
+) -> Option<Vec<Vec<u16>>> {
+    let keys = keys.as_ref()?;
     let packed: BTreeSet<u16> = cols.iter().copied().collect();
-    let survivors: Vec<u16> = input
-        .heading
+    let survivors: Vec<u16> = heading
         .attrs()
         .iter()
         .map(|attr| attr.ordinal)
@@ -116,15 +165,19 @@ fn wrap_keys(input: &Bound, cols: &[u16]) -> Option<Vec<Vec<u16>>> {
     }
 }
 
-fn join_keys(left: &Bound, right: &Bound, on: &[(u16, u16)]) -> Option<Vec<Vec<u16>>> {
+fn join_keys(
+    left_keys: &Option<Vec<Vec<u16>>>,
+    left_heading: &Heading,
+    right_keys: &Option<Vec<Vec<u16>>>,
+    right_heading: &Heading,
+    on: &[(u16, u16)],
+) -> Option<Vec<Vec<u16>>> {
     let left_shared: BTreeSet<u16> = on.iter().map(|(ord, _)| *ord).collect();
     let right_shared: BTreeSet<u16> = on.iter().map(|(_, ord)| *ord).collect();
-    let take_left = right
-        .keys
+    let take_left = right_keys
         .as_ref()
         .is_some_and(|keys| contains_key(&right_shared, keys));
-    let take_right = left
-        .keys
+    let take_right = left_keys
         .as_ref()
         .is_some_and(|keys| contains_key(&left_shared, keys));
     if !take_left && !take_right {
@@ -132,23 +185,28 @@ fn join_keys(left: &Bound, right: &Bound, on: &[(u16, u16)]) -> Option<Vec<Vec<u
     }
     let mut out = Vec::new();
     if take_left {
-        out.extend(left.keys.clone()?);
+        out.extend(left_keys.clone()?);
     }
     if take_right {
-        let mapped = map_right_keys(right.keys.as_ref()?, &right.heading, on, left.heading.len())?;
+        let mapped = map_right_keys(right_keys.as_ref()?, right_heading, on, left_heading.len())?;
         out.extend(mapped);
     }
     Some(canon(out))
 }
 
-fn intersect_keys(left: &Bound, right: &Bound) -> Option<Vec<Vec<u16>>> {
-    match (&left.keys, &right.keys) {
+fn intersect_keys(
+    left_keys: &Option<Vec<Vec<u16>>>,
+    left_heading: &Heading,
+    right_keys: &Option<Vec<Vec<u16>>>,
+    right_heading: &Heading,
+) -> Option<Vec<Vec<u16>>> {
+    match (left_keys, right_keys) {
         (None, None) => None,
         (Some(keys), None) => non_empty(keys.clone()),
-        (None, Some(keys)) => non_empty(align_keys(keys, &right.heading, &left.heading)?),
+        (None, Some(keys)) => non_empty(align_keys(keys, right_heading, left_heading)?),
         (Some(left_keys), Some(right_keys)) => {
             let mut out = left_keys.clone();
-            out.extend(align_keys(right_keys, &right.heading, &left.heading)?);
+            out.extend(align_keys(right_keys, right_heading, left_heading)?);
             Some(canon(out))
         }
     }

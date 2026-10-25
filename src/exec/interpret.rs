@@ -160,6 +160,17 @@ pub fn interpret_writes(env: &mut Env, writes: &[Write]) -> Result<RelationValue
     Ok(result)
 }
 
+/// Evaluate an already bound plan. The rewriter compares this with the original tree.
+pub fn interpret_op(env: &mut Env, op: &Op) -> Result<RelationValue> {
+    let (_rels, by_id) = catalog(env)?;
+    let mut ev = Eval {
+        env,
+        rels: &by_id,
+        withs: Vec::new(),
+    };
+    ev.eval_op(op, 0)
+}
+
 fn catalog(env: &Env) -> Result<(BTreeMap<Ident, StoredRel>, HashMap<RelId, RelationValue>)> {
     let mut names: Vec<&Ident> = env.rels.keys().collect();
     names.sort();
@@ -3628,6 +3639,185 @@ mod tests {
         assert_eq!(replaced.heading().attrs()[0].name, ident("sno"));
         assert_eq!(tuple.values()[0], Value::Int(7));
         assert_eq!(tuple.values()[1], Value::Int(99));
+    }
+
+    fn bound_plan(env: &mut Env, expr: &RelExpr) -> Result<Op> {
+        let (rels, _) = catalog(env)?;
+        let params = param_types(env)?;
+        let mut snap = CatalogSnapshot {
+            rels,
+            types: env.types.clone(),
+            params,
+        };
+        let bound = bind_query(&mut snap, expr)?;
+        env.types = snap.types;
+        lower(&bound)
+    }
+
+    fn same_outcome(left: Result<RelationValue>, right: Result<RelationValue>) {
+        match (left, right) {
+            (Ok(left), Ok(right)) => assert_eq!(left, right),
+            (Err(left), Err(right)) => assert_eq!(left.kind, right.kind),
+            (left, right) => panic!("rewrite changed the outcome: {left:?} vs {right:?}"),
+        }
+    }
+
+    fn agrees(env: &mut Env, built: crate::builder::RelBuilder) {
+        let expr = built.finish().expect("query");
+        let direct = interpret(env, &expr);
+        let plan = bound_plan(env, &expr).expect("plan");
+        let lowered = interpret_op(env, &plan);
+        same_outcome(direct, lowered);
+        let rewritten = crate::logical::rewrite(&plan).expect("rewrite");
+        let via = interpret_op(env, &rewritten);
+        let direct = interpret(env, &expr);
+        same_outcome(direct, via);
+    }
+
+    fn scalar_has_div(expr: &BoundScalar) -> bool {
+        match expr {
+            BoundScalar::Binary(BinOp::Div, _, _) => true,
+            BoundScalar::Binary(_, left, right) => scalar_has_div(left) || scalar_has_div(right),
+            BoundScalar::Unary(_, arg) | BoundScalar::The(arg) | BoundScalar::Cast { arg, .. } => {
+                scalar_has_div(arg)
+            }
+            BoundScalar::If(cond, then_arm, else_arm) => {
+                bool_has_div(cond) || scalar_has_div(then_arm) || scalar_has_div(else_arm)
+            }
+            _ => false,
+        }
+    }
+
+    fn bool_has_div(pred: &BoundBool) -> bool {
+        match pred {
+            BoundBool::Not(inner) => bool_has_div(inner),
+            BoundBool::And(left, right) | BoundBool::Or(left, right) => {
+                bool_has_div(left) || bool_has_div(right)
+            }
+            BoundBool::Cmp(left, _, right) => scalar_has_div(left) || scalar_has_div(right),
+            _ => false,
+        }
+    }
+
+    fn plan_has_div(op: &Op) -> bool {
+        match &op.kind {
+            OpKind::Extend { input, items } => {
+                plan_has_div(input) || items.iter().any(scalar_has_div)
+            }
+            OpKind::Project { input, .. }
+            | OpKind::Restrict { input, .. }
+            | OpKind::Rename { input }
+            | OpKind::Summarize { input, .. }
+            | OpKind::Group { input, .. }
+            | OpKind::Ungroup { input, .. }
+            | OpKind::Wrap { input, .. }
+            | OpKind::Unwrap { input, .. } => plan_has_div(input),
+            OpKind::Join { left, right, .. }
+            | OpKind::Times { left, right }
+            | OpKind::Union(left, right)
+            | OpKind::Minus(left, right)
+            | OpKind::Intersect(left, right)
+            | OpKind::Matching { left, right, .. }
+            | OpKind::NotMatching { left, right, .. }
+            | OpKind::Let {
+                value: left,
+                body: right,
+            } => plan_has_div(left) || plan_has_div(right),
+            _ => false,
+        }
+    }
+
+    #[test]
+    fn rewritten_plan_matches_the_interpreter() {
+        let mut env = Env::new();
+        env.insert_rel(
+            "R",
+            rel_ints(&["a", "b"], &[vec![1, 10], vec![2, 20], vec![2, 30]]),
+        )
+        .expect("R");
+        env.insert_rel("T", rel_ints(&["a"], &[vec![1], vec![2]]))
+            .expect("T");
+        env.insert_rel("S", rel_ints(&["a", "c"], &[vec![2, 7], vec![4, 8]]))
+            .expect("S");
+        env.insert_rel("E", rel_ints(&["a", "b"], &[])).expect("E");
+
+        let boom = rel("T")
+            .extend("x", div(lit_int(1), lit_int(0)))
+            .join(dum())
+            .finish()
+            .expect("boom");
+        assert!(matches!(
+            interpret(&mut env, &boom).expect_err("before").kind,
+            ErrorKind::Arithmetic
+        ));
+        let plan = bound_plan(&mut env, &boom).expect("plan");
+        let rewritten = crate::logical::rewrite(&plan).expect("rewrite");
+        assert!(matches!(rewritten.kind, OpKind::Join { .. }));
+        assert!(plan_has_div(&rewritten));
+        assert!(matches!(
+            interpret_op(&mut env, &rewritten).expect_err("after").kind,
+            ErrorKind::Arithmetic
+        ));
+
+        agrees(&mut env, rel("R").union(rel("R")));
+        agrees(&mut env, rel("R").minus(rel("R")));
+        agrees(&mut env, rel("R").join(dee()));
+        agrees(&mut env, rel("R").join(dum()));
+        agrees(&mut env, rel("R").union(rel("R").minus(rel("R"))));
+        agrees(&mut env, rel("R").extend("z", lit_int(1)).project(["a"]));
+        agrees(&mut env, rel("R").join(rel("S")).project(["a"]));
+        agrees(&mut env, rel("R").join(rel("S")).project(["b"]));
+        agrees(
+            &mut env,
+            rel("R").restrict(attr("a").expect("a").eq(lit_int(2))),
+        );
+        agrees(&mut env, rel("R").rename("a", "z").rename("z", "a"));
+        agrees(&mut env, rel("R").rename("b", "c").project(["a", "c"]));
+        agrees(
+            &mut env,
+            rel("R").restrict(BoolExpr::And(
+                Box::new(BoolExpr::Lit(false)),
+                Box::new(BoolExpr::Cmp(
+                    div(lit_int(1), lit_int(0)),
+                    CmpOp::Eq,
+                    lit_int(1),
+                )),
+            )),
+        );
+        agrees(
+            &mut env,
+            rel("R")
+                .project(["a", "b"])
+                .restrict(attr("a").expect("a").eq(lit_int(2))),
+        );
+        agrees(
+            &mut env,
+            rel("R").minus(rel("R").restrict(attr("a").expect("a").eq(lit_int(1)))),
+        );
+        agrees(
+            &mut env,
+            rel("T")
+                .extend("x", div(lit_int(1), lit_int(0)))
+                .project(["a"]),
+        );
+        agrees(
+            &mut env,
+            rel("E")
+                .extend("x", div(lit_int(1), lit_int(0)))
+                .project(["a"]),
+        );
+        agrees(&mut env, rel("R").intersect(rel("R")));
+        agrees(&mut env, rel("R").times(dee()));
+        agrees(&mut env, rel("R").times(dum()));
+        agrees(&mut env, rel("R").matching(rel("S")));
+        agrees(&mut env, rel("R").not_matching(rel("S")));
+        agrees(
+            &mut env,
+            rel("R").join(rel("S")).restrict(BoolExpr::And(
+                Box::new(attr("b").expect("b").eq(lit_int(20))),
+                Box::new(attr("c").expect("c").eq(lit_int(7))),
+            )),
+        );
     }
 
     struct Rng(u64);
