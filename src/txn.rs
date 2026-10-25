@@ -7,22 +7,25 @@ use std::cell::Cell;
 use std::fs::{File, OpenOptions as FsOptions, TryLockError};
 use std::marker::PhantomData;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::thread;
 use std::time::{Duration, Instant};
 
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 
-use crate::ast::Program;
+use crate::ast::{Program, RelExpr};
 use crate::catalog::{self, bootstrap};
 use crate::error::{Error, ErrorKind, LimitKind, Result};
+use crate::exec::{self, QueryCursor};
 use crate::limits::{
-    ALLOWED_PAGE_SIZES, DEFAULT_BUFFER_POOL, DEFAULT_CHECKPOINT_FRAMES, DEFAULT_PAGE_SIZE,
-    MAX_MEMORY_CAP,
+    ALLOWED_PAGE_SIZES, DEFAULT_BUFFER_POOL, DEFAULT_CHECKPOINT_FRAMES, DEFAULT_FUEL,
+    DEFAULT_PAGE_SIZE, MAX_MEMORY_CAP,
 };
 use crate::storage::pager::{Pager, PagerOptions};
 use crate::storage::vfs::{FileStorage, Storage};
 use crate::storage::wal::SyncMode;
-use crate::value::{RelationValue, Tuple, Value};
+use crate::value::{Heading, RelationValue, Tuple, Value};
 
 /// Linux `O_NOFOLLOW` (`0400000`). The final path component must not be a symlink.
 const O_NOFOLLOW: i32 = 0x20000;
@@ -44,6 +47,8 @@ pub struct OpenOptions {
     pub busy_timeout: Duration,
     /// Resident pages. The byte budget is this count times [`Self::page_size`].
     pub buffer_pages: usize,
+    /// Tuples produced or read by one statement. `open` rejects a value outside `1..=2^40`.
+    pub fuel: u64,
     /// WAL frames, including the commit frame, before an automatic checkpoint.
     pub checkpoint_frames: u32,
     /// Follow a symlink in the final path component.
@@ -61,6 +66,7 @@ impl Default for OpenOptions {
             sync: SyncMode::Full,
             busy_timeout: Duration::ZERO,
             buffer_pages: DEFAULT_BUFFER_POOL / DEFAULT_PAGE_SIZE as usize,
+            fuel: DEFAULT_FUEL,
             checkpoint_frames: DEFAULT_CHECKPOINT_FRAMES,
             allow_symlink: false,
             allow_insecure_permissions: false,
@@ -80,6 +86,9 @@ pub struct Database {
     lock: File,
     read_only: bool,
     poisoned: bool,
+    fuel: u64,
+    /// Polled between tuples. A later pass exposes this as `CancelToken`.
+    cancel: Arc<AtomicBool>,
     _not_sync: PhantomData<Cell<()>>,
 }
 
@@ -140,6 +149,8 @@ impl Database {
             lock,
             read_only: opts.read_only,
             poisoned: false,
+            fuel: opts.fuel,
+            cancel: Arc::new(AtomicBool::new(false)),
             _not_sync: PhantomData,
         })
     }
@@ -253,6 +264,62 @@ impl<'db> Txn<'db> {
             Outcome::Ack { rows_written: 0 };
             program.statements.len()
         ])
+    }
+
+    /// Parse one relation expression and stream it.
+    pub fn query(&mut self, src: &str) -> Result<Cursor<'_>> {
+        let expr = crate::parse::parse_expr(src)?;
+        self.open_query(&expr, &[])
+    }
+
+    /// Stream a relation expression.
+    pub fn query_ast(&mut self, expr: &RelExpr) -> Result<Cursor<'_>> {
+        self.query_params(expr, &[])
+    }
+
+    /// [`Self::query_ast`] with a parameter vector. `params[0]` is `$1`.
+    pub(crate) fn query_params(&mut self, expr: &RelExpr, params: &[Value]) -> Result<Cursor<'_>> {
+        self.open_query(expr, params)
+    }
+
+    fn open_query(&mut self, expr: &RelExpr, params: &[Value]) -> Result<Cursor<'_>> {
+        let inner = exec::open_query(
+            &mut self.db.pager,
+            expr,
+            params,
+            self.db.fuel,
+            Arc::clone(&self.db.cancel),
+        )?;
+        Ok(Cursor { inner })
+    }
+}
+
+/// A stream of tuples borrowed from the transaction that opened it.
+pub struct Cursor<'a> {
+    inner: QueryCursor<'a, DbFiles>,
+}
+
+impl<'a> Cursor<'a> {
+    /// Heading of the relation this cursor yields.
+    pub fn heading(&self) -> &Heading {
+        self.inner.heading()
+    }
+
+    /// The next tuple, or `None` when the cursor is exhausted.
+    ///
+    /// A stored tuple or a literal row spends one unit of fuel. Zero fuel is
+    /// [`ErrorKind::Limits`] with [`LimitKind::Fuel`]. A set cancel flag is
+    /// [`ErrorKind::Aborted`].
+    ///
+    /// Named `next` by the query API. [`Iterator::next`] cannot return [`Result`].
+    #[allow(clippy::should_implement_trait)]
+    pub fn next(&mut self) -> Result<Option<Tuple>> {
+        self.inner.next()
+    }
+
+    /// Drain the cursor into a set. Fuel still applies.
+    pub fn collect(self) -> Result<RelationValue> {
+        self.inner.collect()
     }
 }
 
@@ -440,6 +507,12 @@ fn checked(opts: &OpenOptions) -> Result<()> {
     }
     if opts.checkpoint_frames == 0 || opts.checkpoint_frames > 1_000_000 {
         return Err(memory("checkpoint frame cap is out of range"));
+    }
+    if opts.fuel == 0 || opts.fuel > (1_u64 << 40) {
+        return Err(Error::new(
+            ErrorKind::Limits(LimitKind::Fuel),
+            "fuel is outside 1..=2^40",
+        ));
     }
     Ok(())
 }
@@ -918,6 +991,24 @@ mod tests {
             },
         ));
         assert!(matches!(err.kind, ErrorKind::Limits(LimitKind::Memory)));
+        let err = must_err(Database::open(
+            &path,
+            OpenOptions {
+                create: true,
+                fuel: 0,
+                ..OpenOptions::default()
+            },
+        ));
+        assert!(matches!(err.kind, ErrorKind::Limits(LimitKind::Fuel)));
+        let err = must_err(Database::open(
+            &path,
+            OpenOptions {
+                create: true,
+                fuel: (1_u64 << 40) + 1,
+                ..OpenOptions::default()
+            },
+        ));
+        assert!(matches!(err.kind, ErrorKind::Limits(LimitKind::Fuel)));
         assert!(!path.exists());
         let err = must_err(Database::open(&path, OpenOptions::default()));
         assert!(matches!(
@@ -981,11 +1072,12 @@ mod tests {
     }
 
     use crate::ast::{Program, Statement, TypeDef};
+    use crate::catalog::load_type_env;
     use crate::error::{ConstraintKind, ErrorKind};
     use crate::exec::interpret::{self, Env};
     use crate::logical::{decode_op, decode_pred};
     use crate::parse::parse_expr;
-    use crate::value::{Ident, TypeRef};
+    use crate::value::{Heading, Ident, RelationValue, TypeRef};
 
     fn script(src: &str) -> Program {
         Program::parse(src).expect(src)
@@ -1451,5 +1543,251 @@ mod tests {
                 .iter()
                 .all(|row| cell_text(row, 0) != "Tree")
         );
+    }
+
+    fn heading(pairs: Vec<(&str, TypeRef)>) -> Heading {
+        Heading::try_new(
+            pairs
+                .into_iter()
+                .map(|(name, ty)| (Ident::new(name).expect(name), ty))
+                .collect(),
+        )
+        .expect("heading")
+    }
+
+    fn int_ty() -> TypeRef {
+        TypeRef::named(Ident::builtin("Int"))
+    }
+
+    fn text_ty() -> TypeRef {
+        TypeRef::named(Ident::builtin("Text"))
+    }
+
+    fn agree(txn: &mut Txn<'_>, env: &mut Env, src: &str) -> RelationValue {
+        let expr = parse_expr(src).expect(src);
+        let expected = interpret::interpret(env, &expr).expect(src);
+        let got = txn.query_ast(&expr).expect(src).collect().expect(src);
+        assert_eq!(got, expected, "{src}");
+        got
+    }
+
+    #[test]
+    fn scans_restricts_and_projects_match_the_interpreter() {
+        let (_tmp, mut db) = fresh();
+        exec(
+            &mut db,
+            "RELATION S { id Int, city Text } { KEY { id } };
+             INDEX S_city ON S { city };
+             RELATION T { a Int, b Int } { KEY { a, b } };
+             VIEW v AS S { city };",
+        );
+        let s_rows = vec![
+            Tuple::new(vec![Value::Int(1), Value::Text("a".into())]),
+            Tuple::new(vec![Value::Int(2), Value::Text("a".into())]),
+            Tuple::new(vec![Value::Int(3), Value::Text("c".into())]),
+        ];
+        let t_rows = vec![
+            Tuple::new(vec![Value::Int(1), Value::Int(10)]),
+            Tuple::new(vec![Value::Int(1), Value::Int(20)]),
+            Tuple::new(vec![Value::Int(2), Value::Int(0)]),
+        ];
+        let types = load_type_env(&mut db.pager).expect("types");
+        let mut env = Env::with_types(types);
+        env.insert_rel(
+            "S",
+            RelationValue::try_new(
+                heading(vec![("id", int_ty()), ("city", text_ty())]),
+                s_rows.clone(),
+            )
+            .expect("S"),
+        )
+        .expect("S");
+        env.insert_rel(
+            "T",
+            RelationValue::try_new(
+                heading(vec![("a", int_ty()), ("b", int_ty())]),
+                t_rows.clone(),
+            )
+            .expect("T"),
+        )
+        .expect("T");
+        let mut txn = db.begin().expect("begin");
+        for row in &s_rows {
+            txn.insert("S", row).expect("S");
+        }
+        for row in &t_rows {
+            txn.insert("T", row).expect("T");
+        }
+        agree(&mut txn, &mut env, "S");
+        agree(&mut txn, &mut env, "S WHERE id = 2");
+        agree(&mut txn, &mut env, "S WHERE id > 1");
+        agree(&mut txn, &mut env, "S WHERE id <> 2");
+        agree(&mut txn, &mut env, "S WHERE city = \"a\"");
+        agree(&mut txn, &mut env, "S WHERE city >= \"c\"");
+        agree(&mut txn, &mut env, "S { city }");
+        agree(&mut txn, &mut env, "T WHERE a = 1");
+        agree(&mut txn, &mut env, "T WHERE a > 1");
+        agree(&mut txn, &mut env, "TABLE_DEE");
+        agree(&mut txn, &mut env, "S WHERE id = 99");
+        let mut streamed = 0;
+        let mut cur = txn.query("S { city }").expect("project");
+        assert_eq!(
+            cur.heading()
+                .attrs()
+                .iter()
+                .map(|attr| attr.name.as_str())
+                .collect::<Vec<_>>(),
+            ["city"]
+        );
+        while cur.next().expect("next").is_some() {
+            streamed += 1;
+        }
+        assert_eq!(streamed, 2);
+        let view = txn.query("v").expect("view").collect().expect("view");
+        let projected = txn
+            .query("S { city }")
+            .expect("project")
+            .collect()
+            .expect("project");
+        assert_eq!(view, projected);
+        let err = must_err(txn.query("S JOIN S"));
+        assert_eq!(err.kind, ErrorKind::Unsupported("join"));
+        let err = must_err(txn.query("S EXTEND { n := 1 }"));
+        assert_eq!(err.kind, ErrorKind::Unsupported("extend"));
+        let err = must_err(txn.query("S UNION S"));
+        assert_eq!(err.kind, ErrorKind::Unsupported("set"));
+        txn.rollback().expect("end");
+    }
+
+    #[test]
+    fn case_on_a_sum_skips_the_unselected_arm() {
+        let (_tmp, mut db) = fresh();
+        exec(
+            &mut db,
+            "RELATION R { id Int, flag Option<Int> } { KEY { id } };",
+        );
+        let type_id = u32::try_from(cell_int(named(&scalar_rows(&mut db), "Option<Int>"), 1))
+            .expect("type id");
+        let some = |value| Value::Sum {
+            type_id,
+            variant_ord: 1,
+            fields: Box::new([Value::Int(value)]),
+        };
+        let none = Value::Sum {
+            type_id,
+            variant_ord: 0,
+            fields: Box::new([]),
+        };
+        let rows = vec![
+            Tuple::new(vec![Value::Int(1), some(4)]),
+            Tuple::new(vec![Value::Int(2), some(1)]),
+            Tuple::new(vec![Value::Int(3), none.clone()]),
+        ];
+        let flag = TypeRef::app(Ident::new("Option").expect("Option"), vec![int_ty()]);
+        let types = load_type_env(&mut db.pager).expect("types");
+        let mut env = Env::with_types(types);
+        env.insert_rel(
+            "R",
+            RelationValue::try_new(
+                heading(vec![("id", int_ty()), ("flag", flag)]),
+                rows.clone(),
+            )
+            .expect("R"),
+        )
+        .expect("R");
+        let mut txn = db.begin().expect("begin");
+        for row in &rows {
+            txn.insert("R", row).expect("insert");
+        }
+        agree(&mut txn, &mut env, "R WHERE flag IS Option<Int>::Some");
+        agree(
+            &mut txn,
+            &mut env,
+            "R WHERE CASE flag WHEN Option<Int>::Some { value } THEN value > 0 WHEN Option<Int>::None THEN FALSE END",
+        );
+        let safe = "R WHERE id < 3 AND CASE flag WHEN Option<Int>::Some { value } THEN TRUE WHEN Option<Int>::None THEN 1 / 0 > 0 END";
+        agree(&mut txn, &mut env, safe);
+        let fault = "R WHERE CASE flag WHEN Option<Int>::Some { value } THEN 1 / 0 > 0 WHEN Option<Int>::None THEN FALSE END";
+        assert!(matches!(
+            must_err(txn.query(fault).expect("open").collect()).kind,
+            ErrorKind::Arithmetic
+        ));
+        assert!(matches!(
+            interpret::interpret(&mut env, &parse_expr(fault).expect("parse"))
+                .unwrap_err()
+                .kind,
+            ErrorKind::Arithmetic
+        ));
+        env.set_params(vec![Value::Int(3)]);
+        let expr = parse_expr("R WHERE id = $1").expect("param");
+        let expected = interpret::interpret(&mut env, &expr).expect("oracle");
+        let got = txn
+            .query_params(&expr, &[Value::Int(3)])
+            .expect("params")
+            .collect()
+            .expect("params");
+        assert_eq!(got, expected);
+        txn.rollback().expect("end");
+    }
+
+    #[test]
+    fn fuel_stops_a_scan_and_cancel_aborts_the_next_tuple() {
+        let tmp = TempDir::new();
+        let mut db = Database::open(
+            tmp.0.join("foo.rels"),
+            OpenOptions {
+                create: true,
+                fuel: 2,
+                ..OpenOptions::default()
+            },
+        )
+        .expect("create");
+        exec(&mut db, "RELATION S { id Int } { KEY { id } };");
+        let flag = std::sync::Arc::clone(&db.cancel);
+        let mut txn = db.begin().expect("begin");
+        for id in 1..=3 {
+            txn.insert("S", &Tuple::new(vec![Value::Int(id)]))
+                .expect("insert");
+        }
+        let mut cur = txn.query("S").expect("scan");
+        assert!(cur.next().expect("first").is_some());
+        assert!(cur.next().expect("second").is_some());
+        assert!(matches!(
+            must_err(cur.next()).kind,
+            ErrorKind::Limits(LimitKind::Fuel)
+        ));
+        drop(cur);
+        flag.store(false, Ordering::Relaxed);
+        let mut cur = txn.query("S").expect("again");
+        assert!(cur.next().expect("row").is_some());
+        flag.store(true, Ordering::Relaxed);
+        assert_eq!(must_err(cur.next()).kind, ErrorKind::Aborted);
+        txn.rollback().expect("end");
+    }
+
+    #[test]
+    fn a_selector_constraint_runs_while_evaluating_a_literal() {
+        let (_tmp, mut db) = fresh();
+        exec(&mut db, "TYPE Qty POSSREP { INT } CONSTRAINT value > 0;");
+        let mut txn = db.begin().expect("begin");
+        let got = txn
+            .query("RELATION { q Qty } { TUPLE { q Qty(1) } }")
+            .expect("ok")
+            .collect()
+            .expect("rows");
+        assert_eq!(got.len(), 1);
+        let err = must_err(
+            txn.query("RELATION { q Qty } { TUPLE { q Qty(-1) } }")
+                .expect("open")
+                .collect(),
+        );
+        assert_eq!(
+            err.kind,
+            ErrorKind::Constraint {
+                name: "Qty".into(),
+                kind: ConstraintKind::Type,
+            }
+        );
+        txn.rollback().expect("end");
     }
 }

@@ -10,7 +10,8 @@
 //! [`Bound`]: crate::logical::Bound
 //! [`ErrorKind::Internal`]: crate::error::ErrorKind::Internal
 //!
-//! The executor is the first non-test caller. Until that pass, only tests reach this module.
+//! The executor evaluates scalars through [`eval_bool_at`] and [`eval_scalar_at`].
+//! Relation-level arms stay test-only until a later pass calls them.
 #![cfg_attr(not(test), allow(dead_code))]
 
 use std::cmp::Ordering;
@@ -178,6 +179,62 @@ pub fn interpret_op(env: &mut Env, op: &Op) -> Result<RelationValue> {
         withs: Vec::new(),
     };
     ev.eval_op(op, 0)
+}
+
+/// Evaluate `pred` against one tuple. An unselected `CASE` arm is not evaluated.
+/// `params[0]` is `$1`. Relation comparisons read this empty oracle catalog and
+/// are not the executor's subquery path.
+pub(crate) fn eval_bool_at(
+    types: &mut TypeEnv,
+    params: &[Value],
+    heading: &Heading,
+    tuple: &Tuple,
+    pred: &BoundBool,
+) -> Result<bool> {
+    with_types(types, params, |ev| {
+        let row = Row {
+            heading: Some(heading),
+            tuple: Some(tuple),
+            binders: &[],
+        };
+        ev.eval_bool(&row, pred, 0)
+    })
+}
+
+/// Evaluate `expr` with no current tuple. Literals, parameters, and constructors use this.
+pub(crate) fn eval_scalar_at(
+    types: &mut TypeEnv,
+    params: &[Value],
+    expr: &BoundScalar,
+) -> Result<Value> {
+    with_types(types, params, |ev| {
+        let row = Row::closed();
+        Ok(ev.eval_scalar(&row, expr, 0)?.value)
+    })
+}
+
+fn with_types<T>(
+    types: &mut TypeEnv,
+    params: &[Value],
+    body: impl FnOnce(&mut Eval<'_>) -> Result<T>,
+) -> Result<T> {
+    let mut env = Env {
+        rels: HashMap::new(),
+        types: TypeEnv::new(),
+        params: params.to_vec(),
+    };
+    std::mem::swap(&mut env.types, types);
+    let rels = HashMap::new();
+    let outcome = {
+        let mut ev = Eval {
+            env: &mut env,
+            rels: &rels,
+            withs: Vec::new(),
+        };
+        body(&mut ev)
+    };
+    std::mem::swap(&mut env.types, types);
+    outcome
 }
 
 fn catalog(env: &Env) -> Result<(BTreeMap<Ident, StoredRel>, HashMap<RelId, RelationValue>)> {

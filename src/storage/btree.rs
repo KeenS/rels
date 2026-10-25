@@ -1375,6 +1375,11 @@ fn kind_of<S: Storage>(pager: &mut Pager<S>, id: u32) -> Result<u8> {
         .ok_or_else(|| corrupt(id, "page is empty"))
 }
 
+/// `tuple_count` stored on the root page.
+pub(crate) fn tuple_count<S: Storage>(pager: &mut Pager<S>, root: u32) -> Result<u64> {
+    root_count(pager, root)
+}
+
 fn root_count<S: Storage>(pager: &mut Pager<S>, id: u32) -> Result<u64> {
     let page = page_bytes(pager, id)?;
     let header = read_header(id, &page)?;

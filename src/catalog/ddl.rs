@@ -661,7 +661,7 @@ fn relation_referenced<S: Storage>(pager: &mut Pager<S>, rel: RelId) -> Result<b
     Ok(false)
 }
 
-fn load_snapshot<S: Storage>(pager: &mut Pager<S>) -> Result<CatalogSnapshot> {
+pub(crate) fn load_snapshot<S: Storage>(pager: &mut Pager<S>) -> Result<CatalogSnapshot> {
     let mut snap = CatalogSnapshot {
         rels: std::collections::BTreeMap::new(),
         types: load_type_env(pager)?,

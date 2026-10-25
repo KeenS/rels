@@ -66,6 +66,66 @@ pub(crate) enum Layout {
     },
 }
 
+/// Whether `value` is a member of `layout`. This does not re-check decimal magnitude.
+pub(crate) fn fits(layout: &Layout, value: &Value) -> bool {
+    match (layout, value) {
+        (Layout::Bool, Value::Bool(_))
+        | (Layout::Int, Value::Int(_))
+        | (Layout::Text, Value::Text(_))
+        | (Layout::Bytes, Value::Bytes(_)) => true,
+        (
+            Layout::Dec { precision, scale },
+            Value::Dec {
+                precision: found_precision,
+                scale: found_scale,
+                ..
+            },
+        ) => precision == found_precision && scale == found_scale,
+        (Layout::Tuple(columns), Value::Tuple(tuple)) => {
+            columns.len() == tuple.len()
+                && columns
+                    .iter()
+                    .zip(tuple.values())
+                    .all(|(column, value)| fits(column, value))
+        }
+        (Layout::Relation { heading, columns }, Value::Relation(relation)) => {
+            relation.heading() == heading
+                && relation.iter().all(|tuple| {
+                    tuple.len() == columns.len()
+                        && columns
+                            .iter()
+                            .zip(tuple.values())
+                            .all(|(column, value)| fits(column, value))
+                })
+        }
+        (
+            Layout::Nominal { type_id, rep },
+            Value::Nominal {
+                type_id: found,
+                rep: inner,
+            },
+        ) => type_id == found && fits(rep, inner),
+        (
+            Layout::Sum { type_id, variants },
+            Value::Sum {
+                type_id: found,
+                variant_ord,
+                fields,
+            },
+        ) => {
+            type_id == found
+                && variants.get(*variant_ord as usize).is_some_and(|columns| {
+                    columns.len() == fields.len()
+                        && columns
+                            .iter()
+                            .zip(fields.iter())
+                            .all(|(column, value)| fits(column, value))
+                })
+        }
+        _ => false,
+    }
+}
+
 /// Leaf payload. No leading tag. Fails above 64 KiB or nesting 5.
 pub(crate) fn encode_tuple(tuple: &Tuple) -> Result<Vec<u8>> {
     let mut buf = Buf::new();

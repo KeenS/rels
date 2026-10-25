@@ -1,5 +1,9 @@
-//! In-memory algebra. The oracle later passes are checked against.
+//! Execution. The oracle in [`interpret`] is the scalar walk. [`ops`] streams a physical plan.
 //!
-//! Not a durable engine and not a second public API.
+//! Not a second public API. [`crate::txn::Txn`] owns the cursor.
 
+mod expr;
 pub(crate) mod interpret;
+mod ops;
+
+pub(crate) use ops::{QueryCursor, open_query};

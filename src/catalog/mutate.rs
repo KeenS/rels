@@ -10,7 +10,7 @@ use std::collections::BTreeSet;
 use crate::error::{ConstraintKind, Error, ErrorKind, LimitKind, Result};
 use crate::limits::{MAX_CATALOG_OBJECTS, MAX_KEY_ATTRIBUTES};
 use crate::storage::btree::{self, scan_prefix};
-use crate::storage::codec::{Layout, decode_tuple, encode_tuple, encode_tuple_key};
+use crate::storage::codec::{Layout, decode_tuple, encode_tuple, encode_tuple_key, fits};
 use crate::storage::pager::Pager;
 use crate::storage::vfs::Storage;
 use crate::value::{Heading, Ident, Tuple, Value};
@@ -255,7 +255,8 @@ pub(crate) fn probe_index<S: Storage>(
         ));
     }
     for (name, value) in attr_names.iter().zip(prefix) {
-        expect_type(&attr_named(&rel, name)?.type_name, value)?;
+        let attr = attr_named(&rel, name)?;
+        expect_type(&attr.type_name, &attr.layout, value)?;
     }
     let encoded = encode_tuple_key(prefix)?;
     let columns = layouts(&rel);
@@ -444,7 +445,7 @@ fn check_tuple(rel: &Relation, tuple: &Tuple) -> Result<()> {
         )));
     }
     for (attr, value) in rel.attrs.iter().zip(tuple.values()) {
-        expect_type(&attr.type_name, value)?;
+        expect_type(&attr.type_name, &attr.layout, value)?;
     }
     Ok(())
 }
@@ -460,20 +461,14 @@ fn check_key(rel: &Relation, key: &[Value]) -> Result<()> {
         )));
     }
     for (name, value) in clustered.attrs.iter().zip(key) {
-        expect_type(&attr_named(rel, name)?.type_name, value)?;
+        let attr = attr_named(rel, name)?;
+        expect_type(&attr.type_name, &attr.layout, value)?;
     }
     Ok(())
 }
 
-fn expect_type(ty: &str, value: &Value) -> Result<()> {
-    let ok = matches!(
-        (ty, value),
-        ("Bool", Value::Bool(_))
-            | ("Int", Value::Int(_))
-            | ("Text", Value::Text(_))
-            | ("Bytes", Value::Bytes(_))
-    );
-    if ok {
+fn expect_type(ty: &str, layout: &Layout, value: &Value) -> Result<()> {
+    if fits(layout, value) {
         Ok(())
     } else {
         Err(Error::type_error(format!(
