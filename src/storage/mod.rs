@@ -4,6 +4,7 @@
 #![cfg_attr(not(test), allow(dead_code))]
 
 pub(crate) mod checksum;
+pub(crate) mod codec;
 pub(crate) mod freelist;
 pub(crate) mod page;
 pub(crate) mod pager;
