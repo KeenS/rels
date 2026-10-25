@@ -15,7 +15,10 @@ mod lower;
 mod rewrite;
 mod types;
 
-pub(crate) use bind::{bind_constraint, bind_database_constraint, bind_query, bind_writes};
+pub(crate) use bind::{
+    bind_constraint, bind_database_constraint, bind_query, bind_query_infer, bind_writes,
+    bind_writes_infer,
+};
 pub(crate) use codec::{decode_op, decode_pred, encode_op, encode_pred};
 pub(crate) use lower::lower;
 // The physical planner is the first non-test caller.

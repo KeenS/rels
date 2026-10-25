@@ -195,8 +195,29 @@ pub(crate) fn scan_prefix<S: Storage>(
         .collect())
 }
 
+/// A non-root page below 40% full, other than the single-cell waiver.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Fanout {
+    /// Page that is under full.
+    pub page_id: u32,
+    /// `leaf is underfull` or `internal page is underfull`.
+    pub detail: &'static str,
+}
+
 /// Order, separators, fill, overflow chains, and `tuple_count`.
+///
+/// An underfull non-root page is still [`Error::Corruption`]. [`audit`] reports
+/// that case without failing the walk.
 pub(crate) fn check<S: Storage>(pager: &mut Pager<S>, root: u32) -> Result<()> {
+    let low = audit(pager, root)?;
+    if let Some(fault) = low.first() {
+        return Err(corrupt(fault.page_id, fault.detail));
+    }
+    Ok(())
+}
+
+/// The same walk as [`check`], with underfull pages returned instead of rejected.
+pub(crate) fn audit<S: Storage>(pager: &mut Pager<S>, root: u32) -> Result<Vec<Fanout>> {
     let page_size = page_size(pager)?;
     let mut freelist = HashSet::new();
     let mut head = pager.header()?.freelist_head;
@@ -214,6 +235,7 @@ pub(crate) fn check<S: Storage>(pager: &mut Pager<S>, root: u32) -> Result<()> {
         head = trunk.next;
     }
     let mut seen = HashSet::new();
+    let mut low = Vec::new();
     let count = walk(
         pager,
         root,
@@ -225,6 +247,7 @@ pub(crate) fn check<S: Storage>(pager: &mut Pager<S>, root: u32) -> Result<()> {
             page_size,
             seen: &mut seen,
             freelist: &freelist,
+            low: &mut low,
         },
     )?;
     if root_count(pager, root)? != count {
@@ -250,7 +273,36 @@ pub(crate) fn check<S: Storage>(pager: &mut Pager<S>, root: u32) -> Result<()> {
     if linked_count != count {
         return Err(corrupt(root, "leaf chain does not cover the tree"));
     }
-    Ok(())
+    Ok(low)
+}
+
+/// Leave two records on the first non-root leaf that has at least two.
+///
+/// Deletes repair underfull pages, so a check for low fanout cannot use `remove`.
+#[cfg(test)]
+pub(crate) fn plant_sparse_leaf<S: Storage>(pager: &mut Pager<S>, root: u32) -> Result<()> {
+    if kind_of(pager, root)? == KIND_LEAF {
+        return Err(internal("tree has no child page"));
+    }
+    let mut id = leftmost(pager, root)?;
+    while id != 0 {
+        let mut leaf = load_leaf(pager, id)?;
+        if leaf.records.len() >= 2 {
+            let dropped = leaf.records.len() - 2;
+            for rec in leaf.records.drain(2..) {
+                if rec.old_overflow != 0 {
+                    free_chain(pager, rec.old_overflow)?;
+                }
+            }
+            write_leaf(pager, &mut leaf)?;
+            let count = root_count(pager, root)?
+                .checked_sub(u64::try_from(dropped).unwrap_or(u64::MAX))
+                .ok_or_else(|| internal("tuple count"))?;
+            return stamp(pager, root, count);
+        }
+        id = leaf.next;
+    }
+    Err(internal("no leaf to thin"))
 }
 
 fn propagate<S: Storage>(
@@ -1068,6 +1120,7 @@ struct Audit<'a> {
     page_size: u32,
     seen: &'a mut HashSet<u32>,
     freelist: &'a HashSet<u32>,
+    low: &'a mut Vec<Fanout>,
 }
 
 fn walk<S: Storage>(
@@ -1096,7 +1149,10 @@ fn walk<S: Storage>(
                 && underfull(audit.page_size, leaf_occupied(&sizes))
                 && leaf.records.len() != 1
             {
-                return Err(corrupt(id, "leaf is underfull"));
+                audit.low.push(Fanout {
+                    page_id: id,
+                    detail: "leaf is underfull",
+                });
             }
             let mut previous: Option<&[u8]> = None;
             for rec in &leaf.records {
@@ -1127,7 +1183,10 @@ fn walk<S: Storage>(
                 return Err(corrupt(id, "root flag does not match the catalog root"));
             }
             if !is_root && underfull_internal(pager, &node)? && node.seps.len() != 1 {
-                return Err(corrupt(id, "internal page is underfull"));
+                audit.low.push(Fanout {
+                    page_id: id,
+                    detail: "internal page is underfull",
+                });
             }
             let mut count = 0u64;
             for index in 0..node.children.len() {

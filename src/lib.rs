@@ -7,6 +7,7 @@ pub mod error;
 pub(crate) mod exec;
 pub mod limits;
 pub(crate) mod logical;
+mod observe;
 pub(crate) mod parse;
 pub(crate) mod physical;
 pub(crate) mod storage;
@@ -14,8 +15,9 @@ mod txn;
 pub mod value;
 
 pub use error::{ConstraintKind, Error, ErrorKind, LimitKind, Result};
+pub use observe::{Event, Observer};
 pub use storage::wal::SyncMode;
-pub use txn::{Cursor, Database, OpenOptions, Outcome, Txn};
+pub use txn::{CancelToken, Cursor, Database, OpenOptions, Outcome, Prepared, Txn};
 pub use value::{Attribute, Heading, Ident, RelationValue, Tuple, TypeRef, Value};
 
 /// Crate version. The CLI prints this until the real commands exist.

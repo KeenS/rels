@@ -50,6 +50,41 @@ pub(crate) enum Halt {
     NoCommitTruncate,
 }
 
+/// What `open` did with a WAL. A clean file leaves [`OpenRecovery::happened`] false.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct OpenRecovery {
+    /// A non-empty WAL was replayed or discarded.
+    pub happened: bool,
+    /// Page frames in the committed prefix.
+    pub frames_redone: u64,
+    /// Frames after the commit, or every frame when the log has no commit.
+    pub frames_dropped: u64,
+}
+
+/// Numbers for one successful `commit_frames` call.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct CommitReport {
+    /// Transaction id written into the commit frame, or the current id when nothing was dirty.
+    pub txn_id: u64,
+    /// Bytes appended to the WAL for this transaction.
+    pub wal_bytes: u64,
+    /// Page frames logged.
+    pub dirty_pages: u32,
+    /// Microseconds inside the WAL sync.
+    pub sync_micros: u64,
+}
+
+/// Numbers for one successful checkpoint.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct CheckpointReport {
+    /// Page frames copied into the main file.
+    pub frames: u64,
+    /// Bytes of those page images.
+    pub bytes: u64,
+    /// Microseconds spent in the checkpoint.
+    pub micros: u64,
+}
+
 /// Knobs for the pool. `open` of a database checks the same floors later.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct PagerOptions {
@@ -149,6 +184,9 @@ pub(crate) struct Pager<S> {
     unsynced_since: Option<Instant>,
     /// Pre-handshake page 0, kept until this incarnation's first commit is durable.
     handshake_restore: Option<Vec<u8>>,
+    recovery: OpenRecovery,
+    commit_report: Option<CommitReport>,
+    checkpoint_report: Option<CheckpointReport>,
 }
 
 impl<S: Storage> Pager<S> {
@@ -194,6 +232,21 @@ impl<S: Storage> Pager<S> {
         self.storage
     }
 
+    /// Recovery performed by `open`. Create leaves this empty.
+    pub(crate) fn recovery(&self) -> OpenRecovery {
+        self.recovery
+    }
+
+    /// The commit report from the last successful [`Self::commit_frames`], if the caller has not taken it.
+    pub(crate) fn take_commit_report(&mut self) -> Option<CommitReport> {
+        self.commit_report.take()
+    }
+
+    /// The checkpoint report from the last successful [`Self::checkpoint`], if the caller has not taken it.
+    pub(crate) fn take_checkpoint_report(&mut self) -> Option<CheckpointReport> {
+        self.checkpoint_report.take()
+    }
+
     /// The visible page 0 header.
     pub(crate) fn header(&mut self) -> Result<Page0> {
         let image = self.fetch(0)?;
@@ -230,6 +283,12 @@ impl<S: Storage> Pager<S> {
     ///
     /// Commit does not call this. It logs pages that are already dirty.
     pub(crate) fn write_page(&mut self, id: u32, bytes: Vec<u8>) -> Result<()> {
+        if self.read_only {
+            return Err(Error::new(
+                ErrorKind::Unsupported("read-only"),
+                "database is read-only",
+            ));
+        }
         if bytes.len() != self.page_size as usize {
             return Err(internal("page width"));
         }
@@ -326,6 +385,13 @@ impl<S: Storage> Pager<S> {
         self.guard()?;
         self.flush_unsynced_wal()?;
         if self.txn_undo.is_empty() && self.spill_index.is_empty() {
+            let txn_id = self.header()?.next_txn_id;
+            self.commit_report = Some(CommitReport {
+                txn_id,
+                wal_bytes: 0,
+                dirty_pages: 0,
+                sync_micros: 0,
+            });
             return Ok(());
         }
         let txn_id = self.header()?.next_txn_id;
@@ -340,9 +406,18 @@ impl<S: Storage> Pager<S> {
             Ok(logged) => logged,
             Err(err) => return self.fail_uncommitted(wal_before, crc_before, err),
         };
+        let sync_started = Instant::now();
         if let Err(err) = self.sync_commit_frames() {
             return self.fail_uncommitted(wal_before, crc_before, err);
         }
+        let wal_bytes = self.wal_end.saturating_sub(wal_before);
+        let dirty_pages = u32::try_from(logged.len()).unwrap_or(u32::MAX);
+        self.commit_report = Some(CommitReport {
+            txn_id,
+            wal_bytes,
+            dirty_pages,
+            sync_micros: elapsed_micros(sync_started),
+        });
         self.acknowledge(page_count, logged);
         if self.frames_since_checkpoint >= self.checkpoint_frames
             && let Err(err) = self.checkpoint()
@@ -355,11 +430,15 @@ impl<S: Storage> Pager<S> {
 
     /// Copy committed frames into the main file, then truncate the WAL to length 0.
     pub(crate) fn checkpoint(&mut self) -> Result<()> {
+        let started = Instant::now();
         self.guard()?;
         self.flush_unsynced_wal()?;
         if self.wal_index.is_empty() {
+            self.note_checkpoint(0, 0, started);
             return Ok(());
         }
+        let frames = u64::try_from(self.wal_index.len()).unwrap_or(u64::MAX);
+        let bytes = frames.saturating_mul(u64::from(self.page_size));
         self.storage.sync(wal_path())?;
         self.unsynced_commits = 0;
         self.unsynced_since = None;
@@ -382,6 +461,7 @@ impl<S: Storage> Pager<S> {
         self.incarnation_salt = None;
         self.frames_since_checkpoint = 0;
         self.install_clean_page0(image);
+        self.note_checkpoint(frames, bytes, started);
         Ok(())
     }
 
@@ -686,26 +766,43 @@ impl<S: Storage> Pager<S> {
             if commit_at.is_some() {
                 return Err(corrupt(None, "WAL salt does not match page 0"));
             }
-            return self.drop_wal_trust_main(page0, header.page_count);
+            return self.drop_wal_trust_main(page0, header.page_count, scan.frames.len());
         }
         let Some(commit_at) = commit_at else {
-            return self.drop_wal_trust_main(page0, header.page_count);
+            return self.drop_wal_trust_main(page0, header.page_count, scan.frames.len());
         };
+        let redone = scan
+            .frames
+            .iter()
+            .take(commit_at.saturating_add(1))
+            .filter(|frame| frame.flags & wal::FLAG_PAGE != 0)
+            .count();
+        let dropped = scan
+            .frames
+            .len()
+            .saturating_sub(commit_at.saturating_add(1));
         self.replay(&scan, commit_at)?;
         self.halt_at(Halt::ReplayMainSync)?;
         self.truncate_wal_raw(0)?;
         self.storage.sync_dir()?;
         let bytes = self.read_db_page0()?;
         let header = Page0::decode(&bytes)?;
+        self.note_recovery(redone, dropped);
         self.finish_open(bytes, header.page_count)
     }
 
-    fn drop_wal_trust_main(&mut self, page0: Vec<u8>, page_count: u32) -> Result<()> {
+    fn drop_wal_trust_main(
+        &mut self,
+        page0: Vec<u8>,
+        page_count: u32,
+        dropped: usize,
+    ) -> Result<()> {
         if self.wal_exists()? {
             self.storage.truncate(wal_path(), 0)?;
         }
         self.halt_at(Halt::NoCommitTruncate)?;
         self.storage.sync_dir()?;
+        self.note_recovery(0, dropped);
         self.finish_open(page0, page_count)
     }
 
@@ -814,6 +911,9 @@ impl<S: Storage> Pager<S> {
         self.spill_index.clear();
         self.spill.clear();
         self.next_generation = 1;
+        if self.read_only {
+            return Ok(());
+        }
         let len = u64::from(self.committed_page_count) * u64::from(self.page_size);
         if self.storage.len(db_path())? != len {
             self.storage.truncate(db_path(), len)?;
@@ -1414,7 +1514,26 @@ impl<S: Storage> Pager<S> {
             unsynced_commits: 0,
             unsynced_since: None,
             handshake_restore: None,
+            recovery: OpenRecovery::default(),
+            commit_report: None,
+            checkpoint_report: None,
         }
+    }
+
+    fn note_recovery(&mut self, redone: usize, dropped: usize) {
+        self.recovery = OpenRecovery {
+            happened: true,
+            frames_redone: u64::try_from(redone).unwrap_or(u64::MAX),
+            frames_dropped: u64::try_from(dropped).unwrap_or(u64::MAX),
+        };
+    }
+
+    fn note_checkpoint(&mut self, frames: u64, bytes: u64, started: Instant) {
+        self.checkpoint_report = Some(CheckpointReport {
+            frames,
+            bytes,
+            micros: elapsed_micros(started),
+        });
     }
 
     /// Treat the visible header as the baseline. This is not a durable commit.
@@ -1478,6 +1597,10 @@ fn repair_source(scan: &Scan) -> Result<Vec<u8>> {
         }
     }
     found.ok_or_else(|| corrupt(Some(0), "WAL has no page 0 frame for this salt"))
+}
+
+fn elapsed_micros(started: Instant) -> u64 {
+    u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX)
 }
 
 fn is_aborted(err: &Error) -> bool {

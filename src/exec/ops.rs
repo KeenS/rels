@@ -39,7 +39,8 @@ use crate::error::{ConstraintKind, Error, ErrorKind, LimitKind, Result};
 use crate::limits::{MAX_TUPLE_BYTES, MAX_VALUE_NESTING};
 use crate::logical::{
     AttrRef, Bound, BoundAgg, BoundBool, BoundKind, BoundScalar, CatalogSnapshot, RelId, RelKind,
-    TypeEnv, bind_query, bind_writes, decode_pred, lower, rewrite,
+    TypeEnv, bind_query, bind_query_infer, bind_writes, bind_writes_infer, decode_pred, lower,
+    rewrite,
 };
 use crate::physical::{self, IndexStat, Order, PhysCatalog, PhysKind, PhysOp, RelStat};
 use crate::storage::btree::{self, tuple_count};
@@ -60,6 +61,7 @@ pub(crate) struct QueryCursor<'a, S: Storage> {
 
 struct Ctx {
     fuel: u64,
+    fuel_budget: u64,
     cancel: Arc<AtomicBool>,
     params: Vec<Value>,
     types: TypeEnv,
@@ -404,6 +406,22 @@ impl<'a, S: Storage> QueryCursor<'a, S> {
         }
         RelationValue::try_new(heading, rows)
     }
+
+    /// Fuel spent by [`Self::next`] so far.
+    pub(crate) fn fuel_spent(&self) -> u64 {
+        self.ctx.fuel_budget.saturating_sub(self.ctx.fuel)
+    }
+
+    /// [`Self::collect`] plus the fuel it spent.
+    pub(crate) fn collect_spent(mut self) -> Result<(RelationValue, u64)> {
+        let heading = self.heading.clone();
+        let mut rows = Vec::new();
+        while let Some(tuple) = self.next()? {
+            rows.push(tuple);
+        }
+        let spent = self.fuel_spent();
+        Ok((RelationValue::try_new(heading, rows)?, spent))
+    }
 }
 
 /// Fuel, cancel, and the sort spill budget for one cursor.
@@ -419,13 +437,14 @@ pub(crate) struct QueryLimits {
 ///
 /// Every input is drained before any tuple is modified, so each arm sees the
 /// pre-statement tree. `Ok` is the number of tuples inserted, deleted, and
-/// updated. A root swap counts every old tuple and every new tuple. A false
-/// inclusion restores nothing by itself; the caller restores `stmt_undo`.
+/// updated, and the fuel that scan spent. A root swap counts every old tuple
+/// and every new tuple. A false inclusion restores nothing by itself; the
+/// caller restores `stmt_undo`.
 pub(crate) fn execute_write<S: Storage>(
     pager: &mut Pager<S>,
     writes: &[AstWrite],
     limits: QueryLimits,
-) -> Result<u64> {
+) -> Result<(u64, u64)> {
     let mut snap = load_snapshot(pager)?;
     snap.params.clear();
     let bound = bind_writes(&mut snap, writes)?;
@@ -433,6 +452,7 @@ pub(crate) fn execute_write<S: Storage>(
     let rels = exec_rels(pager, &snap)?;
     let mut ctx = Ctx {
         fuel: limits.fuel,
+        fuel_budget: limits.fuel,
         cancel: limits.cancel,
         params: Vec::new(),
         types: snap.types.clone(),
@@ -444,7 +464,123 @@ pub(crate) fn execute_write<S: Storage>(
         hash_used: 0,
         withs: Vec::new(),
     };
-    run_write(pager, &mut ctx, &snap, &planned)
+    let rows = run_write(pager, &mut ctx, &snap, &planned)?;
+    Ok((rows, ctx.fuel_budget.saturating_sub(ctx.fuel)))
+}
+
+/// A bound, rewritten, planned statement. Parameter types are in position order.
+pub(crate) struct Compiled {
+    /// `$1` is index 0.
+    pub(crate) params: Vec<TypeRef>,
+    /// Types observed while binding, including instantiations that bind created.
+    pub(crate) types: TypeEnv,
+    /// Physical plan. It stores ids and ordinals, not pool pointers.
+    pub(crate) op: PhysOp,
+}
+
+/// Plan a query. Parameter types come from `CAST` and from comparisons.
+pub(crate) fn plan_query<S: Storage>(pager: &mut Pager<S>, expr: &RelExpr) -> Result<Compiled> {
+    let mut snap = load_snapshot(pager)?;
+    snap.params.clear();
+    let (bound, params) = bind_query_infer(&mut snap, expr)?;
+    let op = physical::plan(&rewrite(&lower(&bound)?)?, &phys_catalog(pager, &snap)?)?;
+    check_supported(&op)?;
+    Ok(Compiled {
+        params,
+        types: snap.types,
+        op,
+    })
+}
+
+/// Plan a write. The caller still makes the statement savepoint.
+pub(crate) fn plan_write<S: Storage>(
+    pager: &mut Pager<S>,
+    writes: &[AstWrite],
+) -> Result<Compiled> {
+    let mut snap = load_snapshot(pager)?;
+    snap.params.clear();
+    let (bound, params) = bind_writes_infer(&mut snap, writes)?;
+    let op = physical::plan(&rewrite(&lower(&bound)?)?, &phys_catalog(pager, &snap)?)?;
+    Ok(Compiled {
+        params,
+        types: snap.types,
+        op,
+    })
+}
+
+/// Run a plan that was built earlier. Roots are read again.
+pub(crate) fn open_planned<'a, S: Storage>(
+    pager: &'a mut Pager<S>,
+    op: &PhysOp,
+    types: TypeEnv,
+    params: &[Value],
+    limits: QueryLimits,
+) -> Result<QueryCursor<'a, S>> {
+    check_supported(op)?;
+    let snap = load_snapshot(pager)?;
+    let heading = op.heading.clone();
+    let rels = exec_rels(pager, &snap)?;
+    let root = build(op)?;
+    Ok(QueryCursor {
+        pager,
+        heading,
+        ctx: limits_ctx(limits, params, types, rels),
+        root,
+    })
+}
+
+/// Run a prepared write. Inclusion is checked after the install.
+pub(crate) fn execute_planned_write<S: Storage>(
+    pager: &mut Pager<S>,
+    op: &PhysOp,
+    types: TypeEnv,
+    params: &[Value],
+    limits: QueryLimits,
+) -> Result<(u64, u64)> {
+    let snap = load_snapshot(pager)?;
+    let rels = exec_rels(pager, &snap)?;
+    let mut ctx = limits_ctx(limits, params, types, rels);
+    let rows = run_write(pager, &mut ctx, &snap, op)?;
+    Ok((rows, ctx.fuel_budget.saturating_sub(ctx.fuel)))
+}
+
+fn limits_ctx(
+    limits: QueryLimits,
+    params: &[Value],
+    types: TypeEnv,
+    rels: HashMap<RelId, ExecRel>,
+) -> Ctx {
+    Ctx {
+        fuel: limits.fuel,
+        fuel_budget: limits.fuel,
+        cancel: limits.cancel,
+        params: params.to_vec(),
+        types,
+        rels,
+        sort_memory: limits.sort_memory,
+        db_path: limits.db_path,
+        runs: Vec::new(),
+        hash_memory: limits.hash_memory,
+        hash_used: 0,
+        withs: Vec::new(),
+    }
+}
+
+/// Values must match the types stored at prepare. `$1` is `params[0]`.
+pub(crate) fn check_params(types: &TypeEnv, expected: &[TypeRef], params: &[Value]) -> Result<()> {
+    if params.len() != expected.len() {
+        return Err(Error::type_error("parameter count does not match"));
+    }
+    for (index, (value, ty)) in params.iter().zip(expected).enumerate() {
+        let actual = param_type(types, value)?;
+        if &actual != ty {
+            let number = index.saturating_add(1);
+            return Err(Error::type_error(format!(
+                "parameter ${number} has the wrong type"
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// Bind, rewrite, and plan `expr`. The cursor borrows `pager`.
@@ -500,6 +636,7 @@ fn open_query_in<'a, S: Storage>(
         heading,
         ctx: Ctx {
             fuel: limits.fuel,
+            fuel_budget: limits.fuel,
             cancel: limits.cancel,
             params: params.to_vec(),
             types: snap.types,
@@ -2935,6 +3072,112 @@ fn add_rows(written: u64, extra: u64) -> Result<u64> {
     written
         .checked_add(extra)
         .ok_or_else(|| internal("tuple count"))
+}
+
+/// `CHECK DATABASE`. Structural faults, sequential inclusion, and low fanout.
+///
+/// A general boolean constraint is not evaluated. An underfull non-root page is
+/// a row, not [`ErrorKind::Corruption`], except the single-cell waiver. A page
+/// that cannot be read is still an error.
+pub(crate) fn check_database<S: Storage>(pager: &mut Pager<S>) -> Result<RelationValue> {
+    let heading = Heading::try_new(vec![
+        (
+            Ident::builtin("kind"),
+            TypeRef::named(Ident::builtin("Text")),
+        ),
+        (
+            Ident::builtin("detail"),
+            TypeRef::named(Ident::builtin("Text")),
+        ),
+    ])?;
+    let mut rows = Vec::new();
+    for (name, root) in stored_roots(pager)? {
+        match btree::audit(pager, root) {
+            Ok(low) => {
+                for fault in low {
+                    rows.push(check_row(
+                        "low fanout",
+                        &format!("{name} page {}: {}", fault.page_id, fault.detail),
+                    ));
+                }
+            }
+            Err(err) if matches!(err.kind, ErrorKind::Corruption { .. }) => {
+                rows.push(check_row("structural", &format!("{name}: {}", err.message)));
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    let snap = load_snapshot(pager)?;
+    for row in catalog_rows(pager, "sys.Constraints")? {
+        let name = text_at(&row, 0)?;
+        let Some(Value::Bytes(bytes)) = row.values().get(2) else {
+            rows.push(check_row("structural", "catalog constraint"));
+            continue;
+        };
+        let pred = match decode_pred(bytes) {
+            Ok(pred) => pred,
+            Err(err) if matches!(err.kind, ErrorKind::Corruption { .. }) => {
+                rows.push(check_row("structural", &format!("{name}: {}", err.message)));
+                continue;
+            }
+            Err(err) => return Err(err),
+        };
+        let pair = match inclusion_pair(&snap, &pred) {
+            Ok(pair) => pair,
+            Err(err) if matches!(err.kind, ErrorKind::Corruption { .. }) => {
+                rows.push(check_row("structural", &format!("{name}: {}", err.message)));
+                continue;
+            }
+            Err(err) => return Err(err),
+        };
+        let Some((_, superset)) = pair else {
+            continue;
+        };
+        match leading_index(pager, &superset.name, &superset.attr_names) {
+            Ok(Some(_)) => {}
+            Ok(None) => rows.push(check_row("sequential inclusion", &name)),
+            Err(err) if matches!(err.kind, ErrorKind::Corruption { .. }) => {
+                rows.push(check_row("structural", &format!("{name}: {}", err.message)));
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    RelationValue::try_new(heading, rows)
+}
+
+fn check_row(kind: &str, detail: &str) -> Tuple {
+    Tuple::new(vec![
+        Value::Text(kind.to_owned()),
+        Value::Text(detail.to_owned()),
+    ])
+}
+
+fn stored_roots<S: Storage>(pager: &mut Pager<S>) -> Result<Vec<(String, u32)>> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for row in catalog_rows(pager, "sys.Relations")? {
+        if text_at(&row, 2)? == "view" {
+            continue;
+        }
+        let name = text_at(&row, 0)?;
+        let root = u32_at(&row, 3)?;
+        if root == 0 || !seen.insert(root) {
+            continue;
+        }
+        out.push((name, root));
+    }
+    for row in catalog_rows(pager, "sys.Indexes")? {
+        if bool_at(&row, 5)? {
+            continue;
+        }
+        let name = text_at(&row, 0)?;
+        let root = u32_at(&row, 3)?;
+        if root == 0 || !seen.insert(root) {
+            continue;
+        }
+        out.push((name, root));
+    }
+    Ok(out)
 }
 
 const MAX_OFFENDERS: usize = 16;

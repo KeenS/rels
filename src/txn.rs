@@ -4,24 +4,28 @@
 //! leaves that page 0 image untouched, and unlinks the zero-length WAL.
 
 use std::cell::Cell;
+use std::collections::VecDeque;
+use std::fmt;
 use std::fs::{File, OpenOptions as FsOptions, TryLockError};
 use std::marker::PhantomData;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 
-use crate::ast::{Program, RelExpr};
+use crate::ast::{Program, RelExpr, Statement};
 use crate::catalog::{self, bootstrap};
 use crate::error::{Error, ErrorKind, LimitKind, Result};
 use crate::exec::{self, QueryCursor};
 use crate::limits::{
     ALLOWED_PAGE_SIZES, DEFAULT_BUFFER_POOL, DEFAULT_CHECKPOINT_FRAMES, DEFAULT_FUEL,
-    DEFAULT_HASH_MEMORY, DEFAULT_PAGE_SIZE, DEFAULT_SORT_MEMORY, MAX_MEMORY_CAP, MAX_SCRIPT_BYTES,
+    DEFAULT_HASH_MEMORY, DEFAULT_OVERLAY_SPILL, DEFAULT_PAGE_SIZE, DEFAULT_SORT_MEMORY,
+    MAX_MEMORY_CAP, MAX_SCRIPT_BYTES,
 };
+use crate::observe::{Event, Observer};
 use crate::storage::pager::{Pager, PagerOptions};
 use crate::storage::vfs::{FileStorage, Storage};
 use crate::storage::wal::SyncMode;
@@ -33,7 +37,6 @@ const FILE_MODE: u32 = 0o600;
 const LOCK_PAUSE: Duration = Duration::from_millis(50);
 
 /// How to open a database file.
-#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OpenOptions {
     /// Create the file. It must not already exist.
     pub create: bool,
@@ -56,12 +59,42 @@ pub struct OpenOptions {
     /// pass this returns [`ErrorKind::Limits`] with [`LimitKind::Memory`].
     /// `open` rejects zero and a value above 1 GiB.
     pub hash_memory: usize,
+    /// Resident dirty bytes before a page is appended to the spill file.
+    /// `open` rejects zero and a value above 1 GiB.
+    pub overlay_spill: usize,
     /// WAL frames, including the commit frame, before an automatic checkpoint.
     pub checkpoint_frames: u32,
     /// Follow a symlink in the final path component.
     pub allow_symlink: bool,
     /// Open a file that is group or world writable.
     pub allow_insecure_permissions: bool,
+    /// Receives commit, checkpoint, statement, and open events. The default is none.
+    pub observer: Option<Box<dyn Observer + Send>>,
+}
+
+impl fmt::Debug for OpenOptions {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("OpenOptions")
+            .field("create", &self.create)
+            .field("read_only", &self.read_only)
+            .field("page_size", &self.page_size)
+            .field("sync", &self.sync)
+            .field("busy_timeout", &self.busy_timeout)
+            .field("buffer_pages", &self.buffer_pages)
+            .field("fuel", &self.fuel)
+            .field("sort_memory", &self.sort_memory)
+            .field("hash_memory", &self.hash_memory)
+            .field("overlay_spill", &self.overlay_spill)
+            .field("checkpoint_frames", &self.checkpoint_frames)
+            .field("allow_symlink", &self.allow_symlink)
+            .field(
+                "allow_insecure_permissions",
+                &self.allow_insecure_permissions,
+            )
+            .field("observer", &self.observer.is_some())
+            .finish()
+    }
 }
 
 impl Default for OpenOptions {
@@ -76,9 +109,11 @@ impl Default for OpenOptions {
             fuel: DEFAULT_FUEL,
             sort_memory: DEFAULT_SORT_MEMORY,
             hash_memory: DEFAULT_HASH_MEMORY,
+            overlay_spill: DEFAULT_OVERLAY_SPILL,
             checkpoint_frames: DEFAULT_CHECKPOINT_FRAMES,
             allow_symlink: false,
             allow_insecure_permissions: false,
+            observer: None,
         }
     }
 }
@@ -96,12 +131,17 @@ pub struct Database {
     read_only: bool,
     poisoned: bool,
     fuel: u64,
-    /// Polled between tuples. A later pass exposes this as `CancelToken`.
+    /// Polled between tuples. [`Database::cancel_handle`] shares it.
     cancel: Arc<AtomicBool>,
     /// Database file. Sort runs are `{file}-tmp-{pid}-{seq}` beside it.
     path: PathBuf,
     sort_memory: usize,
     hash_memory: usize,
+    observer: Option<Box<dyn Observer + Send>>,
+    /// At most 16 plans, keyed by the canonical statement and its parameter types.
+    plans: VecDeque<(String, Prepared)>,
+    /// `schema_version` the cache was built against. A mismatch drops every entry.
+    plans_schema: u64,
     _not_sync: PhantomData<Cell<()>>,
 }
 
@@ -123,9 +163,45 @@ pub enum Outcome {
     Relation(RelationValue),
 }
 
+/// A plan [`Txn::prepare`] can run again until the schema changes.
+///
+/// The plan stores relation ids and attribute ordinals, not buffer-pool pointers,
+/// so this value is `Send + Sync`.
+#[derive(Clone)]
+pub struct Prepared {
+    /// `schema_version` observed at prepare. [`Txn::execute`] rejects any other value.
+    pub schema_version: u64,
+    params: Vec<crate::value::TypeRef>,
+    types: crate::logical::TypeEnv,
+    body: PreparedBody,
+}
+
+#[derive(Clone)]
+enum PreparedBody {
+    Query(crate::physical::PhysOp),
+    Write(crate::physical::PhysOp),
+    Catalog(Statement),
+    Check,
+}
+
+/// The only `Sync` handle into a running query. [`Database`] stays `!Sync`.
+#[derive(Clone, Debug)]
+pub struct CancelToken {
+    flag: Arc<AtomicBool>,
+}
+
+impl CancelToken {
+    /// Ask the query thread to stop. The next tuple returns [`ErrorKind::Aborted`].
+    pub fn cancel(&self) {
+        self.flag.store(true, Ordering::Relaxed);
+    }
+}
+
+const PLAN_CACHE: usize = 16;
+
 impl Database {
     /// Open `path`, which is the database file (`foo.rels`). The WAL is `foo.rels-wal`.
-    pub fn open(path: impl AsRef<Path>, opts: OpenOptions) -> Result<Self> {
+    pub fn open(path: impl AsRef<Path>, mut opts: OpenOptions) -> Result<Self> {
         checked(&opts)?;
         let path = locate(path.as_ref(), &opts)?;
         let (parent, db_name, wal_name) = split_path(&path)?;
@@ -136,9 +212,11 @@ impl Database {
             wal_name,
             db_created: opts.create,
         };
+        let mut observer = opts.observer.take();
         let mut pager = match open_pager(storage, &opts) {
             Ok(pager) => pager,
             Err(err) => {
+                note_open_error(&mut observer, &err);
                 if opts.create {
                     drop(lock);
                     remove_created(&path);
@@ -149,6 +227,7 @@ impl Database {
         if opts.create
             && let Err(err) = bootstrap(&mut pager)
         {
+            note_open_error(&mut observer, &err);
             drop(pager);
             drop(lock);
             remove_created(&path);
@@ -156,6 +235,15 @@ impl Database {
         }
         if !opts.read_only {
             delete_orphans(&parent, db_name.as_os_str())?;
+        }
+        let recovery = pager.recovery();
+        if recovery.happened
+            && let Some(obs) = observer.as_mut()
+        {
+            obs.on_event(&Event::Recovered {
+                frames_redone: recovery.frames_redone,
+                frames_dropped: recovery.frames_dropped,
+            });
         }
         Ok(Self {
             pager,
@@ -167,16 +255,24 @@ impl Database {
             path,
             sort_memory: opts.sort_memory,
             hash_memory: opts.hash_memory,
+            observer,
+            plans: VecDeque::new(),
+            plans_schema: 0,
             _not_sync: PhantomData,
         })
     }
 
     /// Run `body` and commit when it returns `Ok`. `Err` and a panic roll back.
     pub fn transaction<T>(&mut self, body: impl FnOnce(&mut Txn<'_>) -> Result<T>) -> Result<T> {
+        let read_only = self.read_only;
         let mut txn = self.begin()?;
         match body(&mut txn) {
             Ok(value) => {
-                txn.commit()?;
+                if read_only {
+                    txn.rollback()?;
+                } else {
+                    txn.commit()?;
+                }
                 Ok(value)
             }
             Err(err) => {
@@ -199,12 +295,12 @@ impl Database {
         self.transaction(|txn| txn.execute_ast(&program))
     }
 
-    /// Start the one open transaction. A read-only database refuses this.
+    /// Start the one open transaction.
+    ///
+    /// A read-only database can query and run `CHECK DATABASE`. It rejects
+    /// commit, checkpoint, backup, sync, DDL, and DML.
     pub fn begin(&mut self) -> Result<Txn<'_>> {
         self.guard()?;
-        if self.read_only {
-            return Err(read_only());
-        }
         Ok(Txn {
             db: self,
             finished: false,
@@ -217,7 +313,38 @@ impl Database {
         if self.read_only {
             return Err(read_only());
         }
-        self.pager.checkpoint()
+        self.pager.checkpoint()?;
+        self.drain_reports();
+        Ok(())
+    }
+
+    /// Checkpoint, then copy the main file to `dest` with mode `0o600`.
+    ///
+    /// The WAL is not copied: checkpoint truncated it to length 0. Restoring
+    /// the copy is opening that file. A read-only database rejects this.
+    pub fn backup(&mut self, dest: &Path) -> Result<()> {
+        self.guard()?;
+        if self.read_only {
+            return Err(read_only());
+        }
+        self.pager.checkpoint()?;
+        self.drain_reports();
+        let mut input = File::open(&self.path)?;
+        let mut output = FsOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(FILE_MODE)
+            .open(dest)?;
+        std::io::copy(&mut input, &mut output)?;
+        output.sync_all()?;
+        Ok(())
+    }
+
+    /// A `Clone + Send + Sync` handle. [`CancelToken::cancel`] makes the next tuple [`ErrorKind::Aborted`].
+    pub fn cancel_handle(&self) -> CancelToken {
+        CancelToken {
+            flag: Arc::clone(&self.cancel),
+        }
     }
 
     /// `fdatasync` the WAL through the last acknowledged commit.
@@ -240,12 +367,44 @@ impl Database {
 
     fn commit_open(&mut self) -> Result<()> {
         self.guard()?;
-        self.pager.commit_frames()
+        self.pager.commit_frames()?;
+        self.drain_reports();
+        Ok(())
     }
 
     fn rollback_open(&mut self) -> Result<()> {
         self.guard()?;
-        self.pager.txn_abort()
+        let txn_id = match self.pager.header() {
+            Ok(header) => header.next_txn_id,
+            Err(_) => 0,
+        };
+        self.pager.txn_abort()?;
+        self.emit(Event::TxnRollback { txn_id });
+        Ok(())
+    }
+
+    fn drain_reports(&mut self) {
+        if let Some(report) = self.pager.take_commit_report() {
+            self.emit(Event::TxnCommit {
+                txn_id: report.txn_id,
+                wal_bytes: report.wal_bytes,
+                dirty_pages: report.dirty_pages,
+                sync_micros: report.sync_micros,
+            });
+        }
+        if let Some(report) = self.pager.take_checkpoint_report() {
+            self.emit(Event::Checkpoint {
+                frames: report.frames,
+                bytes: report.bytes,
+                micros: report.micros,
+            });
+        }
+    }
+
+    fn emit(&mut self, event: Event) {
+        if let Some(observer) = self.observer.as_mut() {
+            observer.on_event(&event);
+        }
     }
 
     fn guard(&self) -> Result<()> {
@@ -281,8 +440,13 @@ impl Drop for Database {
 
 impl<'db> Txn<'db> {
     /// Commit and end the transaction. An empty dirty set writes no WAL record.
+    ///
+    /// A read-only transaction rejects this.
     pub fn commit(mut self) -> Result<()> {
         self.finished = true;
+        if self.db.read_only {
+            return Err(read_only());
+        }
         self.db.commit_open()
     }
 
@@ -309,8 +473,8 @@ impl<'db> Txn<'db> {
     /// A query is collected into [`Outcome::Relation`]. A single-target write
     /// and a multiple assignment report how many tuples they inserted, deleted,
     /// and updated. Inclusion dependencies are checked after each write is
-    /// installed. `CHECK` and `EXPLAIN` are rejected. A general boolean
-    /// `CONSTRAINT` is not evaluated.
+    /// installed. `CHECK DATABASE` returns a relation of faults. `EXPLAIN` is
+    /// rejected. A general boolean `CONSTRAINT` is not evaluated.
     pub fn execute_ast(&mut self, program: &Program) -> Result<Vec<Outcome>> {
         let mut outcomes = Vec::with_capacity(program.statements.len());
         for statement in &program.statements {
@@ -327,20 +491,200 @@ impl<'db> Txn<'db> {
         Ok(outcomes)
     }
 
-    fn execute_one(&mut self, statement: &crate::ast::Statement) -> Result<Outcome> {
+    fn execute_one(&mut self, statement: &Statement) -> Result<Outcome> {
+        let started = Instant::now();
+        let result = self.dispatch(statement);
+        self.finish_statement(started, result)
+    }
+
+    fn dispatch(&mut self, statement: &Statement) -> Result<(Outcome, u64)> {
+        if self.db.read_only && !readable(statement) {
+            return Err(read_only());
+        }
         match statement {
-            crate::ast::Statement::Writes(arms) => {
+            Statement::Writes(arms) => {
                 let limits = self.limits();
-                let rows = exec::execute_write(&mut self.db.pager, arms, limits)?;
-                Ok(Outcome::Ack { rows_written: rows })
+                let (rows, fuel) = exec::execute_write(&mut self.db.pager, arms, limits)?;
+                Ok((Outcome::Ack { rows_written: rows }, fuel))
             }
-            crate::ast::Statement::Expr(expr) => {
-                let relation = self.query_ast(expr)?.collect()?;
-                Ok(Outcome::Relation(relation))
+            Statement::Expr(expr) => {
+                let (relation, fuel) = self.query_ast(expr)?.inner.collect_spent()?;
+                Ok((Outcome::Relation(relation), fuel))
             }
+            Statement::CheckDatabase => {
+                let relation = exec::check_database(&mut self.db.pager)?;
+                Ok((Outcome::Relation(relation), 0))
+            }
+            Statement::Explain(_) => Err(Error::new(
+                ErrorKind::Unsupported("explain"),
+                "explain is not implemented",
+            )),
             other => {
                 catalog::execute_statement(&mut self.db.pager, other)?;
-                Ok(Outcome::Ack { rows_written: 0 })
+                Ok((Outcome::Ack { rows_written: 0 }, 0))
+            }
+        }
+    }
+
+    fn finish_statement(
+        &mut self,
+        started: Instant,
+        result: Result<(Outcome, u64)>,
+    ) -> Result<Outcome> {
+        let (fuel, rows) = match &result {
+            Ok((outcome, fuel)) => (*fuel, outcome_rows(outcome)),
+            Err(_) => (0, 0),
+        };
+        self.db.emit(Event::Statement {
+            fuel,
+            rows_out: rows,
+            micros: elapsed_micros(started),
+        });
+        result.map(|(outcome, _)| outcome)
+    }
+
+    /// Bind `stmt` to a physical plan. `$1` is parameter 0.
+    ///
+    /// A parameter with no `CAST` and no comparison against a known type is a
+    /// type error. The fix is `CAST($1 AS Int)`. Named parameters take positions
+    /// in first-appearance order, after the highest `$n`.
+    pub fn prepare(&mut self, stmt: &Statement) -> Result<Prepared> {
+        self.prepare_statement(stmt)
+    }
+
+    /// [`Self::prepare`] for one relation expression.
+    pub fn prepare_query(&mut self, expr: &RelExpr) -> Result<Prepared> {
+        self.prepare_statement(&Statement::Expr(expr.clone()))
+    }
+
+    /// Run a plan from [`Self::prepare`]. `params[0]` is `$1`.
+    ///
+    /// [`ErrorKind::SchemaChanged`] means the caller prepares again.
+    pub fn execute(&mut self, prepared: &Prepared, params: &[Value]) -> Result<Outcome> {
+        let started = Instant::now();
+        let result = self.execute_prepared(prepared, params);
+        self.finish_statement(started, result)
+    }
+
+    fn prepare_statement(&mut self, stmt: &Statement) -> Result<Prepared> {
+        if matches!(stmt, Statement::Explain(_)) {
+            return Err(Error::new(
+                ErrorKind::Unsupported("explain"),
+                "explain is not implemented",
+            ));
+        }
+        let version = self.db.pager.header()?.schema_version;
+        self.expire_plans(version);
+        let prepared = self.compile(stmt, version)?;
+        let key = plan_key(stmt, &prepared.params);
+        if let Some((_, cached)) = self
+            .db
+            .plans
+            .iter()
+            .find(|(cached_key, _)| cached_key == &key)
+        {
+            return Ok(cached.clone());
+        }
+        self.db.plans.push_back((key, prepared.clone()));
+        while self.db.plans.len() > PLAN_CACHE {
+            self.db.plans.pop_front();
+        }
+        Ok(prepared)
+    }
+
+    fn expire_plans(&mut self, version: u64) {
+        if self.db.plans_schema != version {
+            self.db.plans.clear();
+            self.db.plans_schema = version;
+        }
+    }
+
+    fn compile(&mut self, stmt: &Statement, version: u64) -> Result<Prepared> {
+        match stmt {
+            Statement::Expr(expr) => {
+                let compiled = exec::plan_query(&mut self.db.pager, expr)?;
+                Ok(Prepared {
+                    schema_version: version,
+                    params: compiled.params,
+                    types: compiled.types,
+                    body: PreparedBody::Query(compiled.op),
+                })
+            }
+            Statement::Writes(arms) => {
+                let compiled = exec::plan_write(&mut self.db.pager, arms)?;
+                Ok(Prepared {
+                    schema_version: version,
+                    params: compiled.params,
+                    types: compiled.types,
+                    body: PreparedBody::Write(compiled.op),
+                })
+            }
+            Statement::CheckDatabase => Ok(Prepared {
+                schema_version: version,
+                params: Vec::new(),
+                types: crate::logical::TypeEnv::new(),
+                body: PreparedBody::Check,
+            }),
+            Statement::Explain(_) => Err(Error::new(
+                ErrorKind::Unsupported("explain"),
+                "explain is not implemented",
+            )),
+            other => Ok(Prepared {
+                schema_version: version,
+                params: Vec::new(),
+                types: crate::logical::TypeEnv::new(),
+                body: PreparedBody::Catalog(other.clone()),
+            }),
+        }
+    }
+
+    fn execute_prepared(
+        &mut self,
+        prepared: &Prepared,
+        params: &[Value],
+    ) -> Result<(Outcome, u64)> {
+        let version = self.db.pager.header()?.schema_version;
+        self.expire_plans(version);
+        if version != prepared.schema_version {
+            return Err(Error::new(ErrorKind::SchemaChanged, "schema changed"));
+        }
+        exec::check_params(&prepared.types, &prepared.params, params)?;
+        if self.db.read_only
+            && !matches!(prepared.body, PreparedBody::Query(_) | PreparedBody::Check)
+        {
+            return Err(read_only());
+        }
+        match &prepared.body {
+            PreparedBody::Query(op) => {
+                let limits = self.limits();
+                let cursor = exec::open_planned(
+                    &mut self.db.pager,
+                    op,
+                    prepared.types.clone(),
+                    params,
+                    limits,
+                )?;
+                let (relation, fuel) = cursor.collect_spent()?;
+                Ok((Outcome::Relation(relation), fuel))
+            }
+            PreparedBody::Write(op) => {
+                let limits = self.limits();
+                let (rows, fuel) = exec::execute_planned_write(
+                    &mut self.db.pager,
+                    op,
+                    prepared.types.clone(),
+                    params,
+                    limits,
+                )?;
+                Ok((Outcome::Ack { rows_written: rows }, fuel))
+            }
+            PreparedBody::Check => {
+                let relation = exec::check_database(&mut self.db.pager)?;
+                Ok((Outcome::Relation(relation), 0))
+            }
+            PreparedBody::Catalog(statement) => {
+                catalog::execute_statement(&mut self.db.pager, statement)?;
+                Ok((Outcome::Ack { rows_written: 0 }, 0))
             }
         }
     }
@@ -575,6 +919,7 @@ fn open_pager(storage: DbFiles, opts: &OpenOptions) -> Result<Pager<DbFiles>> {
         pool_budget,
         sync: opts.sync,
         checkpoint_frames: opts.checkpoint_frames,
+        overlay_spill: opts.overlay_spill,
         ..PagerOptions::default()
     };
     if opts.create {
@@ -618,6 +963,9 @@ fn checked(opts: &OpenOptions) -> Result<()> {
     }
     if opts.hash_memory == 0 || opts.hash_memory > MAX_MEMORY_CAP {
         return Err(memory("hash memory cap is out of range"));
+    }
+    if opts.overlay_spill == 0 || opts.overlay_spill > MAX_MEMORY_CAP {
+        return Err(memory("overlay spill cap is out of range"));
     }
     if opts.fuel == 0 || opts.fuel > (1_u64 << 40) {
         return Err(Error::new(
@@ -755,6 +1103,44 @@ fn read_only() -> Error {
     Error::new(ErrorKind::Unsupported("read-only"), "database is read-only")
 }
 
+fn note_open_error(observer: &mut Option<Box<dyn Observer + Send>>, err: &Error) {
+    if let ErrorKind::Corruption { page_id } = err.kind
+        && let Some(obs) = observer.as_mut()
+    {
+        obs.on_event(&Event::Corruption { page_id });
+    }
+}
+
+fn readable(statement: &Statement) -> bool {
+    matches!(
+        statement,
+        Statement::Expr(_) | Statement::CheckDatabase | Statement::Explain(_)
+    )
+}
+
+fn outcome_rows(outcome: &Outcome) -> u64 {
+    match outcome {
+        Outcome::Ack { rows_written } => *rows_written,
+        Outcome::Relation(relation) => u64::try_from(relation.len()).unwrap_or(u64::MAX),
+    }
+}
+
+fn plan_key(statement: &Statement, params: &[crate::value::TypeRef]) -> String {
+    let mut key = crate::ast::print::statement_to_string(statement);
+    key.push('\0');
+    for (index, ty) in params.iter().enumerate() {
+        if index > 0 {
+            key.push(',');
+        }
+        key.push_str(&crate::catalog::spell_type(ty));
+    }
+    key
+}
+
+fn elapsed_micros(started: Instant) -> u64 {
+    u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX)
+}
+
 fn memory(message: impl Into<String>) -> Error {
     Error::new(ErrorKind::Limits(LimitKind::Memory), message)
 }
@@ -771,14 +1157,15 @@ fn internal(what: &'static str) -> Error {
 mod tests {
     use super::*;
     use crate::catalog::IndexSpec;
+    use crate::observe::{Event, Observer};
     use crate::storage::btree;
     use crate::storage::codec::{Layout, decode_tuple};
     use crate::storage::page::Page0;
     use crate::value::{Tuple, Value};
     use std::io::ErrorKind as IoKind;
-    use std::os::unix::fs::symlink;
+    use std::os::unix::fs::{PermissionsExt, symlink};
     use std::sync::atomic::{AtomicU64, Ordering};
-    use std::sync::mpsc;
+    use std::sync::{Arc, Mutex, mpsc};
 
     static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -991,7 +1378,18 @@ mod tests {
             ErrorKind::Unsupported("read-only")
         ));
         assert!(matches!(
-            must_err(db.begin()).kind,
+            db.backup(&tmp.0.join("copy.rels"))
+                .expect_err("backup")
+                .kind,
+            ErrorKind::Unsupported("read-only")
+        ));
+        let mut txn = db.begin().expect("read-only begin");
+        match &txn.execute_script("CHECK DATABASE;").expect("check")[..] {
+            [Outcome::Relation(rel)] => assert!(rel.is_empty()),
+            other => panic!("check, got {other:?}"),
+        }
+        assert!(matches!(
+            txn.commit().expect_err("commit").kind,
             ErrorKind::Unsupported("read-only")
         ));
         db.close().expect("close");
@@ -1157,6 +1555,24 @@ mod tests {
             },
         ));
         assert_eq!(err.message, "hash memory cap is out of range");
+        let err = must_err(Database::open(
+            &path,
+            OpenOptions {
+                create: true,
+                overlay_spill: 0,
+                ..OpenOptions::default()
+            },
+        ));
+        assert_eq!(err.message, "overlay spill cap is out of range");
+        let err = must_err(Database::open(
+            &path,
+            OpenOptions {
+                create: true,
+                overlay_spill: MAX_MEMORY_CAP + 1,
+                ..OpenOptions::default()
+            },
+        ));
+        assert_eq!(err.message, "overlay spill cap is out of range");
         assert!(!path.exists());
         let err = must_err(Database::open(&path, OpenOptions::default()));
         assert!(matches!(
@@ -1610,10 +2026,10 @@ mod tests {
         assert_eq!(must_err(txn.scan("T")).kind, ErrorKind::Type);
         txn.rollback().expect("rollback");
 
-        assert_eq!(
-            exec_err(&mut db, "CHECK DATABASE;").kind,
-            ErrorKind::Unsupported("check")
-        );
+        match &exec(&mut db, "CHECK DATABASE;")[..] {
+            [Outcome::Relation(rel)] => assert!(rel.is_empty(), "{rel:?}"),
+            other => panic!("check, got {other:?}"),
+        }
         assert_eq!(
             exec_err(&mut db, "EXPLAIN CHECK DATABASE;").kind,
             ErrorKind::Unsupported("explain")
@@ -2921,10 +3337,10 @@ mod tests {
         let err = run_err(&mut txn, "DELETE S, DELETE S;");
         assert_eq!(err.kind, ErrorKind::Type);
         assert_eq!(txn.scan("S").expect("S"), before);
-        assert_eq!(
-            run_err(&mut txn, "CHECK DATABASE;").kind,
-            ErrorKind::Unsupported("check")
-        );
+        match &run(&mut txn, "CHECK DATABASE;")[..] {
+            [Outcome::Relation(rel)] => assert!(rel.is_empty(), "{rel:?}"),
+            other => panic!("check, got {other:?}"),
+        }
         assert_eq!(
             run_err(&mut txn, "EXPLAIN S;").kind,
             ErrorKind::Unsupported("explain")
@@ -3348,5 +3764,333 @@ mod tests {
         drop(db);
         let mut db = Database::open(&path, OpenOptions::default()).expect("reopen");
         assert_seed(&mut db);
+    }
+
+    struct Tape(Arc<Mutex<Vec<Event>>>);
+
+    impl Observer for Tape {
+        fn on_event(&mut self, event: &Event) {
+            self.0.lock().expect("tape").push(event.clone());
+        }
+    }
+
+    fn parse_one(src: &str) -> crate::ast::Statement {
+        let program = crate::ast::Program::parse(src).expect("parse");
+        program.statements.into_iter().next().expect("statement")
+    }
+
+    fn rel_root(db: &mut Database, name: &str) -> u32 {
+        let root = db.pager.header().expect("header").roots.relations;
+        let rows = rows_of(
+            db,
+            root,
+            &[Layout::Text, Layout::Int, Layout::Text, Layout::Int],
+        );
+        let row = named(&rows, name);
+        u32::try_from(cell_int(row, 3)).expect("root")
+    }
+
+    #[test]
+    fn prepared_and_the_cancel_token_are_sync() {
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<Prepared>();
+        assert_send_sync::<CancelToken>();
+    }
+
+    #[test]
+    fn prepare_types_parameters_and_rejects_a_stale_plan() {
+        let (_tmp, mut db) = fresh();
+        exec(
+            &mut db,
+            "RELATION S { id Int, city Text } { KEY { id } };
+             INSERT S RELATION { TUPLE { id 1, city \"a\" }, TUPLE { id 2, city \"b\" } };",
+        );
+        let mut txn = db.begin().expect("begin");
+        let query = parse_one("S WHERE id = $1;");
+        let crate::ast::Statement::Expr(expr) = &query else {
+            panic!("query");
+        };
+        let prepared = txn.prepare_query(expr).expect("prepare");
+        let again = txn.prepare(&query).expect("cached");
+        assert_eq!(prepared.schema_version, again.schema_version);
+        match txn.execute(&prepared, &[Value::Int(1)]).expect("execute") {
+            Outcome::Relation(rel) => assert_eq!(rel.len(), 1),
+            other => panic!("relation, got {other:?}"),
+        }
+        let err = must_err(txn.execute(&prepared, &[Value::Text("a".to_owned())]));
+        assert_eq!(err.kind, ErrorKind::Type);
+        let err = must_err(txn.execute(&prepared, &[]));
+        assert_eq!(err.kind, ErrorKind::Type);
+        assert!(err.message.contains("parameter count"));
+
+        let cast = parse_one("S WHERE city = CAST($1 AS Text);");
+        let cast = txn.prepare(&cast).expect("cast");
+        match txn
+            .execute(&cast, &[Value::Text("b".to_owned())])
+            .expect("cast execute")
+        {
+            Outcome::Relation(rel) => assert_eq!(rel.len(), 1),
+            other => panic!("relation, got {other:?}"),
+        }
+
+        let named = parse_one("S WHERE id = $1 AND city = :city;");
+        let named = txn.prepare(&named).expect("named");
+        match txn
+            .execute(&named, &[Value::Int(1), Value::Text("a".to_owned())])
+            .expect("named execute")
+        {
+            Outcome::Relation(rel) => assert_eq!(rel.len(), 1),
+            other => panic!("relation, got {other:?}"),
+        }
+
+        let ambiguous = parse_one("S WHERE id = $1 + 1;");
+        let err = must_err(txn.prepare(&ambiguous));
+        assert_eq!(err.kind, ErrorKind::Type);
+        assert!(err.message.contains("ambiguous"), "{}", err.message);
+
+        let insert =
+            parse_one("INSERT S RELATION { id Int, city Text } { TUPLE { id $1, city \"c\" } };");
+        let insert = txn.prepare(&insert).expect("insert");
+        assert_eq!(
+            txn.execute(&insert, &[Value::Int(3)]).expect("write"),
+            Outcome::Ack { rows_written: 1 }
+        );
+
+        let held = txn.prepare_query(expr).expect("held");
+        txn.execute_script("RELATION Extra { id Int } { KEY { id } };")
+            .expect("ddl");
+        let err = must_err(txn.execute(&held, &[Value::Int(1)]));
+        assert_eq!(err.kind, ErrorKind::SchemaChanged);
+        let fresh_plan = txn.prepare_query(expr).expect("again");
+        txn.execute(&fresh_plan, &[Value::Int(2)])
+            .expect("reprepared");
+
+        let first = txn.prepare_query(expr).expect("first");
+        for n in 0..17 {
+            let src = format!("S WHERE id = $1 AND id >= {n};");
+            txn.prepare(&parse_one(&src)).expect("fill");
+        }
+        txn.execute(&first, &[Value::Int(1)])
+            .expect("evicted plan still runs");
+        txn.rollback().expect("end");
+    }
+
+    #[test]
+    fn a_second_thread_cancels_the_next_tuple() {
+        let (_tmp, mut db) = fresh();
+        exec(
+            &mut db,
+            "RELATION S { id Int } { KEY { id } };
+             INSERT S RELATION { TUPLE { id 1 }, TUPLE { id 2 } };",
+        );
+        let token = db.cancel_handle();
+        let mut txn = db.begin().expect("begin");
+        let mut cur = txn.query("S").expect("query");
+        assert!(cur.next().expect("row").is_some());
+        let flag = token.clone();
+        thread::spawn(move || flag.cancel())
+            .join()
+            .expect("cancel thread");
+        let err = must_err(cur.next());
+        assert_eq!(err.kind, ErrorKind::Aborted);
+        drop(cur);
+        txn.rollback().expect("end");
+    }
+
+    #[test]
+    fn check_reports_sequential_inclusion_and_low_fanout() {
+        let (_tmp, mut db) = fresh();
+        exec(
+            &mut db,
+            "RELATION S { id Int } { KEY { id } };
+             RELATION T { id Int } { KEY { id } };
+             CONSTRAINT fk (S { id }) SUBSET_OF (T { id });
+             CONSTRAINT never FALSE;
+             RELATION P { id Int, city Text } { KEY { id } };
+             RELATION R { id Int, city Text } { KEY { id } };
+             CONSTRAINT cities (P { city }) SUBSET_OF (R { city });",
+        );
+        match &exec(&mut db, "CHECK DATABASE;")[..] {
+            [Outcome::Relation(rel)] => {
+                let rows: Vec<_> = rel
+                    .iter()
+                    .map(|tuple| {
+                        let values = tuple.values();
+                        (
+                            match &values[0] {
+                                Value::Text(text) => text.clone(),
+                                other => panic!("kind {other:?}"),
+                            },
+                            match &values[1] {
+                                Value::Text(text) => text.clone(),
+                                other => panic!("detail {other:?}"),
+                            },
+                        )
+                    })
+                    .collect();
+                assert!(
+                    rows.iter()
+                        .any(|(kind, detail)| kind == "sequential inclusion" && detail == "cities")
+                );
+                assert!(
+                    !rows
+                        .iter()
+                        .any(|(kind, detail)| kind == "sequential inclusion" && detail == "fk")
+                );
+                assert!(!rows.iter().any(|(kind, _)| kind == "low fanout"));
+                assert!(!rows.iter().any(|(_, detail)| detail.contains("never")));
+            }
+            other => panic!("check, got {other:?}"),
+        }
+
+        exec(
+            &mut db,
+            "RELATION Wide { id Int, city Text } { KEY { id } };",
+        );
+        let mut txn = db.begin().expect("begin");
+        for id in 0..400 {
+            txn.insert(
+                "Wide",
+                &Tuple::new(vec![Value::Int(id), Value::Text("x".to_owned())]),
+            )
+            .expect("insert");
+        }
+        let root = rel_root(txn.db, "Wide");
+        btree::plant_sparse_leaf(&mut txn.db.pager, root).expect("thin");
+        match &txn.execute_script("CHECK DATABASE;").expect("check")[..] {
+            [Outcome::Relation(rel)] => {
+                assert!(rel.iter().any(|tuple| {
+                    matches!(tuple.values().first(), Some(Value::Text(kind)) if kind == "low fanout")
+                }));
+            }
+            other => panic!("check, got {other:?}"),
+        }
+        txn.rollback().expect("end");
+    }
+
+    #[test]
+    fn backup_copies_the_main_file_after_checkpoint() {
+        let tmp = TempDir::new();
+        let path = tmp.0.join("foo.rels");
+        let mut db = Database::open(&path, creating()).expect("create");
+        exec(
+            &mut db,
+            "RELATION S { id Int } { KEY { id } };
+             INSERT S RELATION { TUPLE { id 1 } };",
+        );
+        let dest = tmp.0.join("copy.rels");
+        db.backup(&dest).expect("backup");
+        let mode = std::fs::metadata(&dest).expect("meta").permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        assert!(!tmp.0.join("copy.rels-wal").exists());
+        drop(db);
+        let mut copy = Database::open(&dest, OpenOptions::default()).expect("restore");
+        match &exec(&mut copy, "S;")[..] {
+            [Outcome::Relation(rel)] => assert_eq!(rel.len(), 1),
+            other => panic!("restored, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn observer_sees_commit_rollback_checkpoint_and_recovery() {
+        let tmp = TempDir::new();
+        let path = tmp.0.join("foo.rels");
+        let tape = Arc::new(Mutex::new(Vec::new()));
+        let mut db = Database::open(
+            &path,
+            OpenOptions {
+                create: true,
+                observer: Some(Box::new(Tape(Arc::clone(&tape)))),
+                ..OpenOptions::default()
+            },
+        )
+        .expect("create");
+        assert!(tape.lock().expect("tape").is_empty());
+        db.execute_script(
+            "RELATION S { id Int } { KEY { id } };
+             INSERT S RELATION { TUPLE { id 1 } };",
+        )
+        .expect("script");
+        {
+            let events = tape.lock().expect("tape");
+            assert!(
+                events
+                    .iter()
+                    .any(|event| matches!(event, Event::Statement { .. }))
+            );
+            assert!(
+                events
+                    .iter()
+                    .any(|event| matches!(event, Event::TxnCommit { .. }))
+            );
+            assert!(
+                !events
+                    .iter()
+                    .any(|event| matches!(event, Event::Recovered { .. }))
+            );
+        }
+        {
+            let mut txn = db.begin().expect("begin");
+            txn.execute_script("INSERT S RELATION { TUPLE { id 9 } };")
+                .expect("insert");
+            txn.rollback().expect("rollback");
+        }
+        assert!(
+            tape.lock()
+                .expect("tape")
+                .iter()
+                .any(|event| matches!(event, Event::TxnRollback { .. }))
+        );
+        db.checkpoint().expect("checkpoint");
+        assert!(
+            tape.lock()
+                .expect("tape")
+                .iter()
+                .any(|event| matches!(event, Event::Checkpoint { .. }))
+        );
+        db.execute_script("INSERT S RELATION { TUPLE { id 2 } };")
+            .expect("wal");
+        drop(db);
+
+        tape.lock().expect("tape").clear();
+        let db = Database::open(
+            &path,
+            OpenOptions {
+                observer: Some(Box::new(Tape(Arc::clone(&tape)))),
+                ..OpenOptions::default()
+            },
+        )
+        .expect("recover");
+        match tape.lock().expect("tape").as_slice() {
+            [Event::Recovered { frames_redone, .. }] => assert!(*frames_redone > 0),
+            other => panic!("recovery, got {other:?}"),
+        }
+        drop(db);
+
+        db_close_and_flip(&path);
+        tape.lock().expect("tape").clear();
+        let err = must_err(Database::open(
+            &path,
+            OpenOptions {
+                observer: Some(Box::new(Tape(Arc::clone(&tape)))),
+                ..OpenOptions::default()
+            },
+        ));
+        assert!(matches!(
+            err.kind,
+            ErrorKind::Corruption { page_id: Some(0) }
+        ));
+        match tape.lock().expect("tape").as_slice() {
+            [Event::Corruption { page_id: Some(0) }] => {}
+            other => panic!("corruption event, got {other:?}"),
+        }
+    }
+
+    fn db_close_and_flip(path: &Path) {
+        let db = Database::open(path, OpenOptions::default()).expect("open");
+        db.close().expect("close");
+        let mut bytes = std::fs::read(path).expect("bytes");
+        bytes[80] ^= 0xff;
+        std::fs::write(path, bytes).expect("flip");
     }
 }

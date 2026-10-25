@@ -38,11 +38,43 @@ pub(crate) fn bind_query(snap: &mut CatalogSnapshot, expr: &RelExpr) -> Result<B
 
 /// Bind one write statement. Several arms are simultaneous. Sugar is kept.
 pub(crate) fn bind_writes(snap: &mut CatalogSnapshot, writes: &[Write]) -> Result<Bound> {
+    bind_writes_with(snap, writes, None)
+}
+
+/// [`bind_writes`] that fills parameter slots from `CAST` and from a known other side.
+pub(crate) fn bind_writes_infer(
+    snap: &mut CatalogSnapshot,
+    writes: &[Write],
+) -> Result<(Bound, Vec<TypeRef>)> {
+    let mut slots = Vec::new();
+    let bound = bind_writes_with(snap, writes, Some(&mut slots))?;
+    Ok((bound, concrete_slots(slots)?))
+}
+
+fn bind_writes_with(
+    snap: &mut CatalogSnapshot,
+    writes: &[Write],
+    slots: Option<&mut Vec<Option<TypeRef>>>,
+) -> Result<Bound> {
     if writes.is_empty() {
         return Err(type_err("a statement needs a target"));
     }
     let mut named = BTreeMap::new();
-    let mut ctx = open(snap, &mut named, initial_named(max_param_writes(writes)?)?);
+    let next_named = initial_named(max_param_writes(writes)?)?;
+    let mut ctx = Ctx {
+        rels: &snap.rels,
+        types: &mut snap.types,
+        params: &snap.params,
+        named: &mut named,
+        next_named,
+        withs: Vec::new(),
+        views: Vec::new(),
+        local: false,
+        heading: None,
+        binders: Vec::new(),
+        outers: Vec::new(),
+        inferred: slots,
+    };
     let mut seen = BTreeSet::new();
     let mut arms = Vec::with_capacity(writes.len());
     for write in writes {
@@ -59,6 +91,33 @@ pub(crate) fn bind_writes(snap: &mut CatalogSnapshot, writes: &[Write]) -> Resul
         return Ok(arm);
     }
     Ok(finished(Heading::empty(), BoundKind::Writes { arms }))
+}
+
+/// [`bind_query`] that fills parameter slots from `CAST` and from a known other side.
+pub(crate) fn bind_query_infer(
+    snap: &mut CatalogSnapshot,
+    expr: &RelExpr,
+) -> Result<(Bound, Vec<TypeRef>)> {
+    let mut named = BTreeMap::new();
+    let mut slots = Vec::new();
+    let next_named = initial_named(max_param_rel(expr)?)?;
+    let mut ctx = Ctx {
+        rels: &snap.rels,
+        types: &mut snap.types,
+        params: &snap.params,
+        named: &mut named,
+        next_named,
+        withs: Vec::new(),
+        views: Vec::new(),
+        local: false,
+        heading: None,
+        binders: Vec::new(),
+        outers: Vec::new(),
+        inferred: Some(&mut slots),
+    };
+    let bound = ctx.bind_rel(expr, 0)?;
+    drop(ctx);
+    Ok((bound, concrete_slots(slots)?))
 }
 
 /// Bind a possrep or sum constraint. `value` is the only binder. Relations are rejected.
@@ -82,6 +141,7 @@ pub(crate) fn bind_constraint(
         heading: None,
         binders: vec![(Ident::builtin("value"), value_ty.clone())],
         outers: Vec::new(),
+        inferred: None,
     };
     ctx.bind_bool(expr, 0)
 }
@@ -106,6 +166,7 @@ pub(crate) fn bind_database_constraint(
         heading: None,
         binders: Vec::new(),
         outers: Vec::new(),
+        inferred: None,
     };
     ctx.bind_bool(expr, 0)
 }
@@ -123,6 +184,8 @@ struct Ctx<'a> {
     heading: Option<Heading>,
     binders: Vec<(Ident, TypeRef)>,
     outers: Vec<Outer>,
+    /// Filled by prepare. Absent when the caller already supplied parameter types.
+    inferred: Option<&'a mut Vec<Option<TypeRef>>>,
 }
 
 struct Outer {
@@ -475,10 +538,15 @@ impl<'a> Ctx<'a> {
             if provided.contains_key(name) {
                 return Err(type_err(format!("duplicate attribute `{name}`")));
             }
-            let (scalar, ty) = self.bind_scalar(expr, depth)?;
             let Some(attr) = heading.get(name) else {
                 return Err(type_err(format!("unknown attribute `{name}`")));
             };
+            if self.inferred.is_some()
+                && let Some(index) = self.bare_slot(expr)?
+            {
+                self.learn(index, &attr.ty)?;
+            }
+            let (scalar, ty) = self.bind_scalar(expr, depth)?;
             if ty != attr.ty {
                 return Err(type_err(format!("attribute `{name}` has the wrong type")));
             }
@@ -703,6 +771,11 @@ impl<'a> Ctx<'a> {
                         let Some(attr) = stored.heading.get(attr_name) else {
                             return Err(type_err(format!("unknown attribute `{attr_name}`")));
                         };
+                        if ctx.inferred.is_some()
+                            && let Some(index) = ctx.bare_slot(expr)?
+                        {
+                            ctx.learn(index, &attr.ty)?;
+                        }
                         let (scalar, ty) = ctx.bind_scalar(expr, depth)?;
                         if ty != attr.ty {
                             return Err(type_err(format!(
@@ -779,6 +852,11 @@ impl<'a> Ctx<'a> {
             }
             ScalarExpr::Selector { ty, arg } => {
                 let decl = self.types.possrep(ty)?;
+                if self.inferred.is_some()
+                    && let Some(index) = self.bare_slot(arg)?
+                {
+                    self.learn(index, &decl.rep)?;
+                }
                 let (arg, arg_ty) = self.bind_scalar(arg, depth)?;
                 if arg_ty != decl.rep {
                     return Err(type_err(format!(
@@ -805,6 +883,11 @@ impl<'a> Ctx<'a> {
                 Ok((BoundScalar::The(Box::new(arg)), decl.rep))
             }
             ScalarExpr::Cast { expr, ty } => {
+                if self.inferred.is_some()
+                    && let Some(index) = self.bare_slot(expr)?
+                {
+                    self.learn(index, ty)?;
+                }
                 let (arg, source) = self.bind_scalar(expr, depth)?;
                 if !castable(self.types, &source, ty) {
                     return Err(type_err("cast is not exact"));
@@ -879,14 +962,7 @@ impl<'a> Ctx<'a> {
                 Box::new(self.bind_bool(left, depth)?),
                 Box::new(self.bind_bool(right, depth)?),
             )),
-            BoolExpr::Cmp(left, op, right) => {
-                let (left_s, left_ty) = self.bind_scalar(left, depth)?;
-                let (right_s, right_ty) = self.bind_scalar(right, depth)?;
-                if left_ty != right_ty {
-                    return Err(type_err("comparison operands have different types"));
-                }
-                Ok(BoundBool::Cmp(left_s, *op, right_s))
-            }
+            BoolExpr::Cmp(left, op, right) => self.bind_cmp(left, *op, right, depth),
             BoolExpr::RelCmp(_, _, _) | BoolExpr::Exists(_) if self.local => {
                 Err(type_err("a type constraint cannot reference a relation"))
             }
@@ -955,6 +1031,11 @@ impl<'a> Ctx<'a> {
             let Some((_, expected)) = spec.fields.iter().find(|(item, _)| item == field) else {
                 return Err(type_err(format!("unknown field `{field}`")));
             };
+            if self.inferred.is_some()
+                && let Some(index) = self.bare_slot(expr)?
+            {
+                self.learn(index, expected)?;
+            }
             let (scalar, got) = self.bind_scalar(expr, depth)?;
             if &got != expected {
                 return Err(type_err(format!("field `{field}` has the wrong type")));
@@ -1331,11 +1412,107 @@ impl<'a> Ctx<'a> {
         Err(type_err(format!("unknown attribute `{name}`")))
     }
 
+    fn bind_cmp(
+        &mut self,
+        left: &ScalarExpr,
+        op: crate::ast::CmpOp,
+        right: &ScalarExpr,
+        depth: u32,
+    ) -> Result<BoundBool> {
+        if self.inferred.is_some() {
+            let left_bare = is_bare_param(left);
+            let right_bare = is_bare_param(right);
+            if left_bare && !right_bare {
+                let left_index = self.bare_slot(left)?;
+                let (right_s, right_ty) = self.bind_scalar(right, depth)?;
+                if let Some(index) = left_index {
+                    self.learn(index, &right_ty)?;
+                }
+                let (left_s, left_ty) = self.bind_scalar(left, depth)?;
+                return cmp_pair(left_s, left_ty, op, right_s, right_ty);
+            }
+            if right_bare && !left_bare {
+                let (left_s, left_ty) = self.bind_scalar(left, depth)?;
+                let right_index = self.bare_slot(right)?;
+                if let Some(index) = right_index {
+                    self.learn(index, &left_ty)?;
+                }
+                let (right_s, right_ty) = self.bind_scalar(right, depth)?;
+                return cmp_pair(left_s, left_ty, op, right_s, right_ty);
+            }
+            if left_bare && right_bare {
+                let left_index = self.bare_slot(left)?;
+                let right_index = self.bare_slot(right)?;
+                if let (Some(left_index), Some(right_index)) = (left_index, right_index) {
+                    if self.known(left_index) && !self.known(right_index) {
+                        let ty = self.param_ty(left_index)?;
+                        self.learn(right_index, &ty)?;
+                    } else if self.known(right_index) && !self.known(left_index) {
+                        let ty = self.param_ty(right_index)?;
+                        self.learn(left_index, &ty)?;
+                    }
+                }
+            }
+        }
+        let (left_s, left_ty) = self.bind_scalar(left, depth)?;
+        let (right_s, right_ty) = self.bind_scalar(right, depth)?;
+        cmp_pair(left_s, left_ty, op, right_s, right_ty)
+    }
+
+    fn bare_slot(&mut self, expr: &ScalarExpr) -> Result<Option<u32>> {
+        match expr {
+            ScalarExpr::ParamPos(index) => Ok(Some(*index)),
+            ScalarExpr::ParamNamed(name) => Ok(Some(self.named_slot(name)?)),
+            _ => Ok(None),
+        }
+    }
+
+    fn known(&self, index: u32) -> bool {
+        self.params.get(index as usize).is_some()
+            || self
+                .inferred
+                .as_ref()
+                .is_some_and(|slots| slots.get(index as usize).is_some_and(Option::is_some))
+    }
+
+    fn learn(&mut self, index: u32, ty: &TypeRef) -> Result<()> {
+        let Some(slots) = self.inferred.as_mut() else {
+            return Ok(());
+        };
+        let slot = usize::try_from(index).map_err(|_| type_err("parameter index overflow"))?;
+        if slots.len() <= slot {
+            slots.resize(slot + 1, None);
+        }
+        match &slots[slot] {
+            None => slots[slot] = Some(ty.clone()),
+            Some(prev) if prev == ty => {}
+            Some(_) => {
+                return Err(type_err(format!(
+                    "parameter ${} has conflicting types",
+                    index.saturating_add(1)
+                )));
+            }
+        }
+        Ok(())
+    }
+
     fn param_ty(&self, index: u32) -> Result<TypeRef> {
-        self.params
-            .get(index as usize)
-            .cloned()
-            .ok_or_else(|| type_err(format!("parameter ${} is not bound", index + 1)))
+        if let Some(ty) = self.params.get(index as usize) {
+            return Ok(ty.clone());
+        }
+        if let Some(slots) = &self.inferred {
+            if let Some(Some(ty)) = slots.get(index as usize) {
+                return Ok(ty.clone());
+            }
+            return Err(type_err(format!(
+                "parameter ${} is ambiguous",
+                index.saturating_add(1)
+            )));
+        }
+        Err(type_err(format!(
+            "parameter ${} is not bound",
+            index.saturating_add(1)
+        )))
     }
 
     fn named_slot(&mut self, name: &Ident) -> Result<u32> {
@@ -1408,7 +1585,41 @@ fn open<'a>(
         heading: None,
         binders: Vec::new(),
         outers: Vec::new(),
+        inferred: None,
     }
+}
+
+fn concrete_slots(slots: Vec<Option<TypeRef>>) -> Result<Vec<TypeRef>> {
+    let mut out = Vec::with_capacity(slots.len());
+    for (index, slot) in slots.into_iter().enumerate() {
+        match slot {
+            Some(ty) => out.push(ty),
+            None => {
+                return Err(type_err(format!(
+                    "parameter ${} is ambiguous",
+                    index.saturating_add(1)
+                )));
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn is_bare_param(expr: &ScalarExpr) -> bool {
+    matches!(expr, ScalarExpr::ParamPos(_) | ScalarExpr::ParamNamed(_))
+}
+
+fn cmp_pair(
+    left_s: BoundScalar,
+    left_ty: TypeRef,
+    op: crate::ast::CmpOp,
+    right_s: BoundScalar,
+    right_ty: TypeRef,
+) -> Result<BoundBool> {
+    if left_ty != right_ty {
+        return Err(type_err("comparison operands have different types"));
+    }
+    Ok(BoundBool::Cmp(left_s, op, right_s))
 }
 
 fn initial_named(max_pos: Option<u32>) -> Result<u32> {
