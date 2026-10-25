@@ -70,18 +70,48 @@ impl TypeEnv {
 
     /// Register a possrep or a sum. A generic template cannot carry a constraint.
     pub(crate) fn define(&mut self, def: &TypeDef) -> Result<()> {
+        self.define_at_id(def, None)
+    }
+
+    /// Register `def` under an id already stored in the catalog.
+    pub(crate) fn define_at(&mut self, def: &TypeDef, type_id: u32) -> Result<()> {
+        self.define_at_id(def, Some(type_id))
+    }
+
+    /// Next id `define` will allocate. Catalog bootstrap leaves this at 100.
+    pub(crate) fn next_type_id(&self) -> u32 {
+        self.next_type_id
+    }
+
+    /// Continue allocation from the page-0 counter.
+    pub(crate) fn set_next_type_id(&mut self, id: u32) {
+        self.next_type_id = id;
+    }
+
+    /// Allocate one id. Decimal intern rows use this; they are not decls.
+    pub(crate) fn alloc_type_id(&mut self) -> Result<u32> {
+        self.alloc_id()
+    }
+
+    /// Put a stored instantiation back. `define_at` already covers a monomorphic sum.
+    pub(crate) fn restore_instantiation(&mut self, key: TypeRef, inst: Instantiation) {
+        self.ids.insert(inst.type_id, key.clone());
+        self.inst.insert(key, inst);
+    }
+
+    fn define_at_id(&mut self, def: &TypeDef, fixed: Option<u32>) -> Result<()> {
         match def {
             TypeDef::Possrep {
                 name,
                 rep,
                 constraint,
-            } => self.define_possrep(name, rep, constraint.clone()),
+            } => self.define_possrep(name, rep, constraint.clone(), fixed),
             TypeDef::Union {
                 name,
                 params,
                 variants,
                 constraint,
-            } => self.define_sum(name, params, variants, constraint.clone()),
+            } => self.define_sum(name, params, variants, constraint.clone(), fixed),
         }
     }
 
@@ -210,6 +240,7 @@ impl TypeEnv {
         name: &Ident,
         rep: &TypeRef,
         constraint: Option<BoolExpr>,
+        fixed: Option<u32>,
     ) -> Result<()> {
         self.reserve_name(name)?;
         if !is_rep(rep) {
@@ -217,7 +248,7 @@ impl TypeEnv {
                 "a possrep representation is BOOL, INT, TEXT, BYTES, or DEC",
             ));
         }
-        let type_id = self.alloc_id()?;
+        let type_id = self.take_id(fixed)?;
         let key = TypeRef::named(name.clone());
         self.ids.insert(type_id, key);
         self.decls.insert(
@@ -237,6 +268,7 @@ impl TypeEnv {
         params: &[Ident],
         variants: &[VariantDef],
         constraint: Option<BoolExpr>,
+        fixed: Option<u32>,
     ) -> Result<()> {
         self.reserve_name(name)?;
         if params.len() > MAX_TYPE_PARAMS {
@@ -273,7 +305,7 @@ impl TypeEnv {
                 self.check_field_type(name, params, ty)?;
             }
         }
-        let type_id = self.alloc_id()?;
+        let type_id = self.take_id(fixed)?;
         let decl = SumDecl {
             type_id,
             params: params.to_vec(),
@@ -340,6 +372,13 @@ impl TypeEnv {
                 }
             }
         }
+    }
+
+    fn take_id(&mut self, fixed: Option<u32>) -> Result<u32> {
+        if let Some(id) = fixed {
+            return Ok(id);
+        }
+        self.alloc_id()
     }
 
     fn alloc_id(&mut self) -> Result<u32> {

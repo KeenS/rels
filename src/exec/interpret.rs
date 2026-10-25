@@ -97,6 +97,15 @@ impl Env {
     pub fn define(&mut self, def: &TypeDef) -> Result<()> {
         self.types.define(def)
     }
+
+    /// An empty relation map with a catalog-loaded type environment.
+    pub(crate) fn with_types(types: TypeEnv) -> Self {
+        Self {
+            rels: HashMap::new(),
+            types,
+            params: Vec::new(),
+        }
+    }
 }
 
 /// Evaluate `expr`. Instantiations created while binding stay in `env`.

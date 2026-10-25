@@ -13,9 +13,10 @@ use crate::storage::btree::{self, scan_prefix};
 use crate::storage::codec::{Layout, decode_tuple, encode_tuple, encode_tuple_key};
 use crate::storage::pager::Pager;
 use crate::storage::vfs::Storage;
-use crate::value::{Heading, Ident, Tuple, TypeRef, Value};
+use crate::value::{Heading, Ident, Tuple, Value};
 
-use super::bootstrap::{catalog_replace_row, catalog_rows, catalog_write, value_layout};
+use super::bootstrap::{catalog_replace_row, catalog_rows, catalog_write};
+use super::layout::layout_of;
 
 const KIND_BASE: &str = "base";
 const KEY_NAME: &str = "key_0";
@@ -86,7 +87,7 @@ pub(crate) fn create_base<S: Storage>(
     indexes: &[IndexSpec<'_>],
 ) -> Result<()> {
     let name = Ident::new(name)?.as_str().to_owned();
-    let shape = checked_shape(&name, attrs, key, indexes)?;
+    let shape = checked_shape(pager, &name, attrs, key, indexes)?;
     reject_existing(pager, &name, &shape.indexes)?;
     let index_count = u32::try_from(shape.indexes.len() + 1).map_err(|_| internal("catalog id"))?;
     let (rel_id, index_ids) = reserve_ids(pager, index_count)?;
@@ -492,7 +493,8 @@ fn require_base(rel: &Relation) -> Result<()> {
     }
 }
 
-fn checked_shape(
+fn checked_shape<S: Storage>(
+    pager: &mut Pager<S>,
     name: &str,
     attrs: &[(&str, &str)],
     key: &[&str],
@@ -505,13 +507,14 @@ fn checked_shape(
     let mut declared = Vec::with_capacity(attrs.len());
     for (attr, ty) in attrs {
         let attr = Ident::new(*attr)?;
-        let ty_name = Ident::new(*ty)?;
-        user_layout(ty_name.as_str())?;
+        layout_of(pager, ty)?;
+        let parsed = crate::parse::parse_type_only(ty)
+            .map_err(|_| Error::type_error(format!("unknown type `{ty}`")))?;
         declared.push(AttrDecl {
             name: attr.as_str().to_owned(),
-            type_name: ty_name.as_str().to_owned(),
+            type_name: (*ty).to_owned(),
         });
-        pairs.push((attr, TypeRef::named(ty_name)));
+        pairs.push((attr, parsed));
     }
     let heading = Heading::try_new(pairs)?;
     let key_attrs = require_known(&heading, key, true)?;
@@ -566,13 +569,6 @@ fn require_known(heading: &Heading, names: &[&str], key: bool) -> Result<Vec<Str
         out.push(ident.as_str().to_owned());
     }
     Ok(out)
-}
-
-fn user_layout(ty: &str) -> Result<Layout> {
-    match ty {
-        "Bool" | "Int" | "Text" | "Bytes" => value_layout(ty),
-        _ => Err(Error::type_error(format!("unknown type `{ty}`"))),
-    }
 }
 
 fn reject_existing<S: Storage>(
@@ -665,6 +661,18 @@ fn load_relation<S: Storage>(pager: &mut Pager<S>, name: &str) -> Result<Relatio
     let row = found.ok_or_else(|| Error::type_error(format!("unknown relation `{name}`")))?;
     let rel_id = int_field(&row, 1)?;
     let kind = text_field(&row, 2)?;
+    if kind == "view" {
+        let root = u32::try_from(int_field(&row, 3)?).map_err(|_| corrupt("catalog root"))?;
+        return Ok(Relation {
+            name: name.to_owned(),
+            rel_id,
+            kind,
+            root,
+            attrs: Vec::new(),
+            keys: Vec::new(),
+            indexes: Vec::new(),
+        });
+    }
     let root = root_field(&row, 3)?;
 
     let mut attr_parts = Vec::new();
@@ -679,7 +687,7 @@ fn load_relation<S: Storage>(pager: &mut Pager<S>, name: &str) -> Result<Relatio
             ordinal,
             Attr {
                 name: text_field(&row, 1)?,
-                layout: value_layout(&type_name).map_err(|_| corrupt("catalog type"))?,
+                layout: layout_of(pager, &type_name).map_err(|_| corrupt("catalog type"))?,
                 type_name,
             },
         ));

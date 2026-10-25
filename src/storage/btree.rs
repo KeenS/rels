@@ -41,6 +41,36 @@ pub(crate) fn create<S: Storage>(pager: &mut Pager<S>) -> Result<u32> {
     Ok(id)
 }
 
+/// Free every page of a tree, including overflow. The root page is freed too.
+pub(crate) fn destroy<S: Storage>(pager: &mut Pager<S>, root: u32) -> Result<()> {
+    destroy_at(pager, root, 0)
+}
+
+fn destroy_at<S: Storage>(pager: &mut Pager<S>, id: u32, depth: u32) -> Result<()> {
+    if depth > MAX_BTREE_DEPTH {
+        return Err(corrupt(id, "tree is deeper than 64"));
+    }
+    match kind_of(pager, id)? {
+        KIND_LEAF => {
+            let leaf = load_leaf(pager, id)?;
+            for rec in &leaf.records {
+                if rec.old_overflow != 0 {
+                    free_chain(pager, rec.old_overflow)?;
+                }
+            }
+            pager.free(id)
+        }
+        KIND_INTERNAL => {
+            let node = load_internal(pager, id)?;
+            for child in node.children {
+                destroy_at(pager, child, depth + 1)?;
+            }
+            pager.free(id)
+        }
+        _ => Err(corrupt(id, "page is not a tree node")),
+    }
+}
+
 /// Insert `key` or return [`ErrorKind::Constraint`] of kind `Key`. The root may move.
 pub(crate) fn insert_unique<S: Storage>(
     pager: &mut Pager<S>,

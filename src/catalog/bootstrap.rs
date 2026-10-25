@@ -600,6 +600,22 @@ pub(crate) fn catalog_replace_row<S: Storage>(
     store_roots(pager, &trees)
 }
 
+/// Delete one system-relation row, then store any system root that moved.
+///
+/// `values` is the full tuple. The key columns identify the row.
+pub(crate) fn catalog_delete_row<S: Storage>(
+    pager: &mut Pager<S>,
+    name: &str,
+    values: Vec<Value>,
+) -> Result<()> {
+    let mut trees = load_trees(pager)?;
+    let index = slot_named(name)?;
+    let key = key_bytes(&trees[index].spec, &values)?;
+    trees[index].root = remove(pager, trees[index].root, &key)?;
+    repair(pager, &mut trees)?;
+    store_roots(pager, &trees)
+}
+
 fn load_trees<S: Storage>(pager: &mut Pager<S>) -> Result<Vec<Tree>> {
     let roots = root_list(&pager.header()?.roots);
     let mut trees = Vec::with_capacity(SPECS.len());

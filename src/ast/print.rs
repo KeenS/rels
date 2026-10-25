@@ -899,7 +899,7 @@ fn push_ident(out: &mut String, ident: &Ident) {
     }
 }
 
-fn is_keyword(name: &str) -> bool {
+pub(crate) fn is_keyword(name: &str) -> bool {
     matches!(
         name.to_ascii_uppercase().as_str(),
         "ALL"

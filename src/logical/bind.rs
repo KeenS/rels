@@ -86,6 +86,30 @@ pub(crate) fn bind_constraint(
     ctx.bind_bool(expr, 0)
 }
 
+/// Bind a database constraint. Relation comparisons are legal here.
+pub(crate) fn bind_database_constraint(
+    snap: &mut CatalogSnapshot,
+    expr: &BoolExpr,
+) -> Result<BoundBool> {
+    let rels = snap.rels.clone();
+    let params = Vec::new();
+    let mut named = BTreeMap::new();
+    let mut ctx = Ctx {
+        rels: &rels,
+        types: &mut snap.types,
+        params: &params,
+        named: &mut named,
+        next_named: initial_named(max_param_bool(expr)?)?,
+        withs: Vec::new(),
+        views: Vec::new(),
+        local: false,
+        heading: None,
+        binders: Vec::new(),
+        outers: Vec::new(),
+    };
+    ctx.bind_bool(expr, 0)
+}
+
 struct Ctx<'a> {
     rels: &'a BTreeMap<Ident, StoredRel>,
     types: &'a mut TypeEnv,

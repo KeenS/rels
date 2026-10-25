@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 
+use crate::ast::Program;
 use crate::catalog::{self, bootstrap};
 use crate::error::{Error, ErrorKind, LimitKind, Result};
 use crate::limits::{
@@ -21,7 +22,7 @@ use crate::limits::{
 use crate::storage::pager::{Pager, PagerOptions};
 use crate::storage::vfs::{FileStorage, Storage};
 use crate::storage::wal::SyncMode;
-use crate::value::{Tuple, Value};
+use crate::value::{RelationValue, Tuple, Value};
 
 /// Linux `O_NOFOLLOW` (`0400000`). The final path component must not be a symlink.
 const O_NOFOLLOW: i32 = 0x20000;
@@ -86,6 +87,18 @@ pub struct Database {
 pub struct Txn<'db> {
     db: &'db mut Database,
     finished: bool,
+}
+
+/// Result of one statement executed by [`Txn::execute_ast`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Outcome {
+    /// The statement was accepted. DDL reports zero rows.
+    Ack {
+        /// Tuples written by a data statement. DDL uses zero.
+        rows_written: u64,
+    },
+    /// A query result. DDL does not produce this.
+    Relation(RelationValue),
 }
 
 impl Database {
@@ -226,6 +239,20 @@ impl<'db> Txn<'db> {
     pub fn rollback(mut self) -> Result<()> {
         self.finished = true;
         self.db.rollback_open()
+    }
+
+    /// Run a parsed program inside this transaction.
+    ///
+    /// Each statement bumps `schema_version` once and becomes [`Outcome::Ack`]
+    /// with `rows_written` zero. A failure leaves earlier statements of this
+    /// program applied and returns no outcome vector. Queries, writes, `CHECK`,
+    /// and `EXPLAIN` are rejected until a later pass.
+    pub fn execute_ast(&mut self, program: &Program) -> Result<Vec<Outcome>> {
+        catalog::execute_program(&mut self.db.pager, program)?;
+        Ok(vec![
+            Outcome::Ack { rows_written: 0 };
+            program.statements.len()
+        ])
     }
 }
 
@@ -951,5 +978,478 @@ mod tests {
         let mut txn = db.begin().expect("begin");
         assert_eq!(txn.scan("S").expect("kept").len(), 1);
         txn.rollback().expect("end");
+    }
+
+    use crate::ast::{Program, Statement, TypeDef};
+    use crate::error::{ConstraintKind, ErrorKind};
+    use crate::exec::interpret::{self, Env};
+    use crate::logical::{decode_op, decode_pred};
+    use crate::parse::parse_expr;
+    use crate::value::{Ident, TypeRef};
+
+    fn script(src: &str) -> Program {
+        Program::parse(src).expect(src)
+    }
+
+    fn exec(db: &mut Database, src: &str) -> Vec<Outcome> {
+        let program = script(src);
+        db.transaction(|txn| txn.execute_ast(&program)).expect(src)
+    }
+
+    fn exec_err(db: &mut Database, src: &str) -> Error {
+        let program = script(src);
+        must_err(db.transaction(|txn| txn.execute_ast(&program)))
+    }
+
+    fn rows_of(db: &mut Database, root: u32, columns: &[Layout]) -> Vec<Tuple> {
+        btree::scan(&mut db.pager, root)
+            .expect("scan")
+            .into_iter()
+            .map(|(_, payload)| decode_tuple(&payload, columns).expect("tuple"))
+            .collect()
+    }
+
+    fn cell_text(tuple: &Tuple, index: usize) -> String {
+        match tuple.values().get(index) {
+            Some(Value::Text(text)) => text.clone(),
+            other => panic!("text {index}, got {other:?}"),
+        }
+    }
+
+    fn cell_int(tuple: &Tuple, index: usize) -> i64 {
+        match tuple.values().get(index) {
+            Some(Value::Int(value)) => *value,
+            other => panic!("int {index}, got {other:?}"),
+        }
+    }
+
+    fn named<'a>(rows: &'a [Tuple], name: &str) -> &'a Tuple {
+        rows.iter()
+            .find(|row| cell_text(row, 0) == name)
+            .unwrap_or_else(|| panic!("missing {name}"))
+    }
+
+    fn scalar_rows(db: &mut Database) -> Vec<Tuple> {
+        let root = db.pager.header().expect("header").roots.scalar_types;
+        rows_of(
+            db,
+            root,
+            &[
+                Layout::Text,
+                Layout::Int,
+                Layout::Text,
+                Layout::Int,
+                Layout::Text,
+                Layout::Int,
+                Layout::Int,
+            ],
+        )
+    }
+
+    fn fresh() -> (TempDir, Database) {
+        let tmp = TempDir::new();
+        let db = Database::open(tmp.0.join("foo.rels"), creating()).expect("create");
+        (tmp, db)
+    }
+
+    #[test]
+    fn ddl_types_roundtrip_and_reject_bad_sums() {
+        let (tmp, mut db) = fresh();
+        let path = tmp.0.join("foo.rels");
+        assert_eq!(db.pager.header().expect("header").schema_version, 0);
+        let out = exec(&mut db, "TYPE Qty POSSREP { INT } CONSTRAINT value > 0;");
+        assert_eq!(out, vec![Outcome::Ack { rows_written: 0 }]);
+        assert_eq!(db.pager.header().expect("header").schema_version, 1);
+        exec(&mut db, "TYPE Name POSSREP { TEXT };");
+        assert_eq!(db.pager.header().expect("header").schema_version, 2);
+
+        assert_eq!(
+            exec_err(
+                &mut db,
+                "TYPE Box<T> UNION { Hold { value T } } CONSTRAINT TRUE;"
+            )
+            .kind,
+            ErrorKind::Type
+        );
+
+        exec(
+            &mut db,
+            "TYPE Tree<T> UNION { Leaf { value T }, Node { left Tree<T>, right Tree<T> } };",
+        );
+        let root = db.pager.header().expect("header").roots.variant_fields;
+        let fields = rows_of(
+            &mut db,
+            root,
+            &[
+                Layout::Text,
+                Layout::Text,
+                Layout::Int,
+                Layout::Text,
+                Layout::Text,
+                Layout::Text,
+            ],
+        );
+        let tree: Vec<_> = fields
+            .iter()
+            .filter(|row| cell_text(row, 0) == "Tree")
+            .collect();
+        assert_eq!(tree.len(), 3);
+        let value = tree
+            .iter()
+            .find(|row| cell_text(row, 3) == "value")
+            .expect("value");
+        assert_eq!(cell_text(value, 4), "T");
+        assert_eq!(cell_text(value, 5), "param");
+        let left = tree
+            .iter()
+            .find(|row| cell_text(row, 3) == "left")
+            .expect("left");
+        assert_eq!(cell_text(left, 4), "Tree<T>");
+        assert_eq!(cell_text(left, 5), "type");
+        assert!(
+            scalar_rows(&mut db)
+                .iter()
+                .all(|row| cell_text(row, 0) != "Tree<Int>")
+        );
+
+        assert_eq!(
+            exec_err(
+                &mut db,
+                "TYPE Tree2<T> UNION { Leaf { value Tree2<Int> } };"
+            )
+            .kind,
+            ErrorKind::Type
+        );
+        assert_eq!(
+            exec_err(&mut db, "TYPE Box UNION { Hold { value Missing } };").kind,
+            ErrorKind::Type
+        );
+        assert!(
+            scalar_rows(&mut db)
+                .iter()
+                .all(|row| cell_text(row, 0) != "Tree2" && cell_text(row, 0) != "Box")
+        );
+
+        drop(db);
+        let mut db = Database::open(&path, OpenOptions::default()).expect("reopen");
+        let types = crate::catalog::load_type_env(&mut db.pager).expect("types");
+        let mut env = Env::with_types(types);
+        let ok = parse_expr("RELATION { v Qty } { TUPLE { v Qty(1) } }").expect("parse");
+        assert_eq!(interpret::interpret(&mut env, &ok).expect("qty").len(), 1);
+        let bad = parse_expr("RELATION { v Qty } { TUPLE { v Qty(-1) } }").expect("parse");
+        let err = interpret::interpret(&mut env, &bad).expect_err("neg");
+        assert_eq!(
+            err.kind,
+            ErrorKind::Constraint {
+                name: "Qty".to_owned(),
+                kind: ConstraintKind::Type,
+            }
+        );
+    }
+
+    #[test]
+    fn first_option_use_writes_one_instantiation() {
+        let (_tmp, mut db) = fresh();
+        exec(&mut db, "RELATION R { v Option<Int> } { KEY { v } };");
+        let header = db.pager.header().expect("header");
+        assert_eq!(header.schema_version, 1);
+        assert_eq!(header.next_type_id, 101);
+        let scalars = scalar_rows(&mut db);
+        let row = named(&scalars, "Option<Int>");
+        assert_eq!(cell_int(row, 1), 100);
+        assert_eq!(cell_text(row, 4), "Option");
+        assert_eq!(cell_int(row, 3), 0);
+
+        let root = db.pager.header().expect("header").roots.type_args;
+        let args = rows_of(&mut db, root, &[Layout::Text, Layout::Int, Layout::Text]);
+        let arg = named(&args, "Option<Int>");
+        assert_eq!(cell_int(arg, 1), 0);
+        assert_eq!(cell_text(arg, 2), "Int");
+
+        let root = db.pager.header().expect("header").roots.variant_fields;
+        let fields = rows_of(
+            &mut db,
+            root,
+            &[
+                Layout::Text,
+                Layout::Text,
+                Layout::Int,
+                Layout::Text,
+                Layout::Text,
+                Layout::Text,
+            ],
+        );
+        let some = fields
+            .iter()
+            .find(|row| cell_text(row, 0) == "Option<Int>" && cell_text(row, 1) == "Some")
+            .expect("some");
+        assert_eq!(cell_text(some, 3), "value");
+        assert_eq!(cell_text(some, 4), "Int");
+        assert_eq!(cell_text(some, 5), "type");
+    }
+
+    #[test]
+    fn drop_type_removes_its_rows_and_its_instantiations() {
+        let (_tmp, mut db) = fresh();
+        assert_eq!(exec_err(&mut db, "DROP TYPE Option;").kind, ErrorKind::Type);
+        exec(&mut db, "TYPE Qty POSSREP { INT };");
+        exec(&mut db, "TYPE Box UNION { Hold { value Qty } };");
+        assert_eq!(exec_err(&mut db, "DROP TYPE Qty;").kind, ErrorKind::Type);
+        exec(&mut db, "DROP TYPE Box;");
+        exec(&mut db, "DROP TYPE Qty;");
+        assert!(
+            scalar_rows(&mut db)
+                .iter()
+                .all(|row| cell_text(row, 0) != "Qty" && cell_text(row, 0) != "Box")
+        );
+
+        exec(
+            &mut db,
+            "TYPE Tree<T> UNION { Leaf { value T }, Node { left Tree<T>, right Tree<T> } };",
+        );
+        exec(&mut db, "RELATION R { v Tree<Int> } { KEY { v } };");
+        assert!(
+            scalar_rows(&mut db)
+                .iter()
+                .any(|row| cell_text(row, 0) == "Tree<Int>")
+        );
+        assert_eq!(exec_err(&mut db, "DROP TYPE Tree;").kind, ErrorKind::Type);
+        exec(&mut db, "DROP RELATION R;");
+        exec(&mut db, "DROP TYPE Tree;");
+        assert!(scalar_rows(&mut db).iter().all(|row| {
+            let name = cell_text(row, 0);
+            name != "Tree" && name != "Tree<Int>"
+        }));
+        let root = db.pager.header().expect("header").roots.variants;
+        let variants = rows_of(&mut db, root, &[Layout::Text, Layout::Text, Layout::Int]);
+        assert!(
+            variants
+                .iter()
+                .all(|row| cell_text(row, 0) != "Tree" && cell_text(row, 0) != "Tree<Int>")
+        );
+    }
+
+    #[test]
+    fn relations_views_indexes_constraints_and_rename() {
+        let (_tmp, mut db) = fresh();
+        exec(
+            &mut db,
+            "RELATION S { id Int, name Text } { KEY { id }, KEY { name } };",
+        );
+        exec(&mut db, "RELATION T { id Int } { KEY { id } };");
+        exec(&mut db, "RELATION SP { pno Int } { KEY { pno } };");
+        exec(&mut db, "INDEX sp_pno ON SP { pno };");
+        exec(&mut db, "CONSTRAINT fk (S { id }) SUBSET_OF (T { id });");
+        exec(&mut db, "VIEW v AS S;");
+
+        let root = db.pager.header().expect("header").roots.relations;
+        let rels = rows_of(
+            &mut db,
+            root,
+            &[Layout::Text, Layout::Int, Layout::Text, Layout::Int],
+        );
+        let view = named(&rels, "v");
+        assert_eq!(cell_text(view, 2), "view");
+        assert_eq!(cell_int(view, 3), 0);
+
+        let root = db.pager.header().expect("header").roots.views;
+        let views = rows_of(&mut db, root, &[Layout::Text, Layout::Bytes, Layout::Text]);
+        match named(&views, "v").values().get(1) {
+            Some(Value::Bytes(bytes)) => decode_op(bytes).expect("view blob"),
+            other => panic!("view bound, got {other:?}"),
+        };
+
+        let root = db.pager.header().expect("header").roots.constraints;
+        let constraints = rows_of(
+            &mut db,
+            root,
+            &[Layout::Text, Layout::Int, Layout::Bytes, Layout::Text],
+        );
+        match named(&constraints, "fk").values().get(2) {
+            Some(Value::Bytes(bytes)) => decode_pred(bytes).expect("constraint blob"),
+            other => panic!("constraint bound, got {other:?}"),
+        };
+
+        let root = db.pager.header().expect("header").roots.indexes;
+        let indexes = rows_of(
+            &mut db,
+            root,
+            &[
+                Layout::Text,
+                Layout::Int,
+                Layout::Text,
+                Layout::Int,
+                Layout::Bool,
+                Layout::Bool,
+            ],
+        );
+        let index = named(&indexes, "sp_pno");
+        assert!(!matches!(index.values().get(4), Some(Value::Bool(true))));
+        assert!(!matches!(index.values().get(5), Some(Value::Bool(true))));
+
+        let root = db.pager.header().expect("header").roots.keys;
+        let keys = rows_of(
+            &mut db,
+            root,
+            &[Layout::Text, Layout::Text, Layout::Bool, Layout::Int],
+        );
+        let mut s_keys: Vec<_> = keys
+            .iter()
+            .filter(|row| cell_text(row, 0) == "S")
+            .map(|row| cell_text(row, 1))
+            .collect();
+        s_keys.sort();
+        assert_eq!(s_keys, vec!["key_0".to_owned(), "key_1".to_owned()]);
+        assert_eq!(
+            keys.iter().filter(|row| cell_text(row, 0) == "SP").count(),
+            1
+        );
+
+        let mut txn = db.begin().expect("begin");
+        txn.insert(
+            "S",
+            &Tuple::new(vec![Value::Int(1), Value::Text("a".to_owned())]),
+        )
+        .expect("inclusion is not enforced");
+        txn.rollback().expect("rollback");
+
+        let mut txn = db.begin().expect("begin");
+        txn.insert(
+            "S",
+            &Tuple::new(vec![Value::Int(1), Value::Text("a".to_owned())]),
+        )
+        .expect("insert");
+        let err = must_err(txn.insert(
+            "S",
+            &Tuple::new(vec![Value::Int(2), Value::Text("a".to_owned())]),
+        ));
+        assert_eq!(
+            err.kind,
+            ErrorKind::Constraint {
+                name: "S_key_1".to_owned(),
+                kind: ConstraintKind::Key,
+            }
+        );
+        txn.rollback().expect("rollback");
+
+        assert_eq!(
+            exec_err(&mut db, "DROP INDEX S_key_0;").kind,
+            ErrorKind::Type
+        );
+        assert_eq!(
+            exec_err(&mut db, "INDEX v_id ON v { id };").kind,
+            ErrorKind::Type
+        );
+        assert_eq!(exec_err(&mut db, "DROP RELATION v;").kind, ErrorKind::Type);
+        exec(&mut db, "DROP VIEW v;");
+        let root = db.pager.header().expect("header").roots.relations;
+        let rels = rows_of(
+            &mut db,
+            root,
+            &[Layout::Text, Layout::Int, Layout::Text, Layout::Int],
+        );
+        assert!(rels.iter().all(|row| cell_text(row, 0) != "v"));
+        let root = db.pager.header().expect("header").roots.views;
+        let views = rows_of(&mut db, root, &[Layout::Text, Layout::Bytes, Layout::Text]);
+        assert!(views.is_empty());
+
+        assert_eq!(exec_err(&mut db, "DROP RELATION S;").kind, ErrorKind::Type);
+        assert_eq!(
+            exec_err(&mut db, "RELATION sys.Foo { id Int } { KEY { id } };").kind,
+            ErrorKind::Type
+        );
+        assert_eq!(
+            exec_err(&mut db, "RENAME RELATION T TO sys.Foo;").kind,
+            ErrorKind::Type
+        );
+        exec(&mut db, "RENAME RELATION T TO Supplier;");
+        let mut txn = db.begin().expect("begin");
+        txn.insert("Supplier", &Tuple::new(vec![Value::Int(7)]))
+            .expect("insert");
+        assert_eq!(txn.scan("Supplier").expect("scan").len(), 1);
+        assert_eq!(must_err(txn.scan("T")).kind, ErrorKind::Type);
+        txn.rollback().expect("rollback");
+
+        assert_eq!(
+            exec_err(&mut db, "CHECK DATABASE;").kind,
+            ErrorKind::Unsupported("check")
+        );
+        assert_eq!(
+            exec_err(&mut db, "EXPLAIN CHECK DATABASE;").kind,
+            ErrorKind::Unsupported("explain")
+        );
+        assert_eq!(
+            exec_err(
+                &mut db,
+                "INSERT S RELATION { id Int, name Text } { TUPLE { id 1, name \"a\" } };"
+            )
+            .kind,
+            ErrorKind::Unsupported("write")
+        );
+        assert_eq!(
+            exec_err(&mut db, "S;").kind,
+            ErrorKind::Unsupported("query")
+        );
+
+        let mut txn = db.begin().expect("begin");
+        let empty = txn
+            .execute_ast(&Program {
+                statements: Vec::new(),
+            })
+            .expect("empty");
+        assert!(empty.is_empty());
+        let err = must_err(txn.execute_ast(&Program {
+            statements: vec![Statement::SetUserVersion(-1)],
+        }));
+        assert_eq!(err.kind, ErrorKind::Type);
+        let err = must_err(txn.execute_ast(&Program {
+            statements: vec![Statement::TypeDef(TypeDef::Possrep {
+                name: Ident::new("sys.Qty").expect("name"),
+                rep: TypeRef::named(Ident::builtin("Int")),
+                constraint: None,
+            })],
+        }));
+        assert_eq!(err.kind, ErrorKind::Type);
+        txn.rollback().expect("rollback");
+    }
+
+    #[test]
+    fn user_version_persists_across_reopen() {
+        let (tmp, mut db) = fresh();
+        let path = tmp.0.join("foo.rels");
+        exec(&mut db, "SET USER_VERSION 3;");
+        assert_eq!(db.pager.header().expect("header").user_version, 3);
+        assert_eq!(db.pager.header().expect("header").schema_version, 1);
+        drop(db);
+        let mut db = Database::open(&path, OpenOptions::default()).expect("reopen");
+        assert_eq!(db.pager.header().expect("header").user_version, 3);
+    }
+
+    #[test]
+    fn a_failed_statement_keeps_earlier_work_until_rollback() {
+        let (_tmp, mut db) = fresh();
+        let mut txn = db.begin().expect("begin");
+        txn.execute_ast(&script("RELATION Marker { id Int } { KEY { id } };"))
+            .expect("marker");
+        txn.insert("Marker", &Tuple::new(vec![Value::Int(1)]))
+            .expect("row");
+        let err =
+            must_err(txn.execute_ast(&script("TYPE Tree<T> UNION { Leaf { value Tree<Int> } };")));
+        assert_eq!(err.kind, ErrorKind::Type);
+        assert_eq!(txn.scan("Marker").expect("visible").len(), 1);
+        txn.rollback().expect("rollback");
+
+        let mut txn = db.begin().expect("begin");
+        assert_eq!(must_err(txn.scan("Marker")).kind, ErrorKind::Type);
+        txn.rollback().expect("end");
+        assert_eq!(
+            exec_err(&mut db, "TYPE Tree<T> UNION { Leaf { value Tree<Int> } };").kind,
+            ErrorKind::Type
+        );
+        assert!(
+            scalar_rows(&mut db)
+                .iter()
+                .all(|row| cell_text(row, 0) != "Tree")
+        );
     }
 }

@@ -15,7 +15,7 @@ pub mod value;
 
 pub use error::{ConstraintKind, Error, ErrorKind, LimitKind, Result};
 pub use storage::wal::SyncMode;
-pub use txn::{Database, OpenOptions, Txn};
+pub use txn::{Database, OpenOptions, Outcome, Txn};
 pub use value::{Attribute, Heading, Ident, RelationValue, Tuple, TypeRef, Value};
 
 /// Crate version. The CLI prints this until the real commands exist.

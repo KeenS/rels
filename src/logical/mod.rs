@@ -15,12 +15,13 @@ mod lower;
 mod rewrite;
 mod types;
 
-pub(crate) use bind::{bind_constraint, bind_query, bind_writes};
+pub(crate) use bind::{bind_constraint, bind_database_constraint, bind_query, bind_writes};
+pub(crate) use codec::{decode_op, decode_pred, encode_op, encode_pred};
 pub(crate) use lower::lower;
 // The physical planner is the first non-test caller.
 #[cfg_attr(not(test), allow(unused_imports))]
 pub(crate) use rewrite::rewrite;
-pub(crate) use types::TypeEnv;
+pub(crate) use types::{Decl, Instantiation, TypeEnv};
 
 use crate::ast::{AggFunc, BinOp, CmpOp, RelCmpOp, UnaryOp};
 use crate::value::{Heading, Ident, TypeRef, Value};

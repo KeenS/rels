@@ -56,6 +56,14 @@ pub(crate) fn parse_scalar(source: &str) -> Result<ScalarExpr> {
     Ok(expr)
 }
 
+/// One type, with no trailing tokens. Catalog type names parse through here.
+pub(crate) fn parse_type_only(source: &str) -> Result<TypeRef> {
+    let mut parser = Parser::new(source)?;
+    let ty = parser.parse_type_ref()?;
+    parser.expect_eof()?;
+    Ok(ty)
+}
+
 /// One boolean expression, with no trailing tokens.
 pub(crate) fn parse_bool(source: &str) -> Result<BoolExpr> {
     let mut parser = Parser::new(source)?;
