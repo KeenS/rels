@@ -8,3 +8,4 @@ pub(crate) mod freelist;
 pub(crate) mod page;
 pub(crate) mod pager;
 pub(crate) mod vfs;
+pub(crate) mod wal;

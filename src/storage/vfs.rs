@@ -123,7 +123,15 @@ pub struct SimDisk {
     files: BTreeMap<PathBuf, SimFile>,
     pending: Vec<PathBuf>,
     tear_writes: bool,
+    /// When set, only this path tears. `None` tears every path.
+    tear_only: Option<PathBuf>,
     last_write: Option<WriteSpan>,
+    /// Successful and failed `sync` calls since the counter was armed.
+    syncs_done: u32,
+    /// First sync index that fails. `None` disables the fault.
+    fail_at: Option<u32>,
+    /// How many syncs still fail once `fail_at` is reached.
+    fail_left: u32,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -154,13 +162,41 @@ impl SimDisk {
             files: BTreeMap::new(),
             pending: Vec::new(),
             tear_writes: false,
+            tear_only: None,
             last_write: None,
+            syncs_done: 0,
+            fail_at: None,
+            fail_left: 0,
         }
     }
 
     /// When set, `sync` keeps only the first 512 bytes of the last write.
     pub fn set_tear_writes(&mut self, enabled: bool) {
         self.tear_writes = enabled;
+        if !enabled {
+            self.tear_only = None;
+        }
+    }
+
+    /// Tear only `path`. Other files sync in full.
+    pub fn set_tear_only(&mut self, path: &Path) -> Result<()> {
+        self.tear_only = Some(normalize(path)?);
+        self.tear_writes = true;
+        Ok(())
+    }
+
+    /// Fail exactly one `sync`, the one at zero-based index `n`.
+    pub fn fail_after_syncs(&mut self, n: u32) {
+        self.syncs_done = 0;
+        self.fail_at = Some(n);
+        self.fail_left = 1;
+    }
+
+    /// Fail `count` syncs starting at zero-based index `n`.
+    pub fn fail_syncs_after(&mut self, n: u32, count: u32) {
+        self.syncs_done = 0;
+        self.fail_at = Some(n);
+        self.fail_left = count;
     }
 
     /// Drop volatile bytes and metadata that `sync_dir` has not published.
@@ -210,19 +246,26 @@ impl Storage for SimDisk {
 
     fn sync(&mut self, path: &Path) -> Result<()> {
         let path = normalize(path)?;
-        let Some(file) = self.files.get(&path) else {
-            return Err(missing(&path));
-        };
-        if !file.visible {
+        if !self.files.get(&path).is_some_and(|file| file.visible) {
             return Err(missing(&path));
         }
-        let image = synced_image(
-            &file.durable,
-            &file.volatile,
-            self.tear_writes,
-            self.last_write.as_ref(),
-            &path,
-        )?;
+        let index = self.syncs_done;
+        self.syncs_done = self.syncs_done.saturating_add(1);
+        if self.fail_left > 0 && self.fail_at.is_some_and(|at| index >= at) {
+            self.fail_left -= 1;
+            return Err(io(IoKind::Other, "simulated sync failure"));
+        }
+        let image = {
+            let file = self.files.get(&path).ok_or_else(|| missing(&path))?;
+            synced_image(
+                &file.durable,
+                &file.volatile,
+                self.tear_writes,
+                self.tear_only.as_deref(),
+                self.last_write.as_ref(),
+                &path,
+            )?
+        };
         let file = live_mut(&mut self.files, &path)?;
         let publish_now = file.durable_visible
             && file.truncated_to.is_none()
@@ -329,13 +372,15 @@ fn synced_image(
     previous: &[u8],
     volatile: &[u8],
     tear: bool,
+    tear_only: Option<&Path>,
     last: Option<&WriteSpan>,
     path: &Path,
 ) -> Result<Vec<u8>> {
     let Some(span) = last else {
         return Ok(volatile.to_vec());
     };
-    if !tear || span.path != path {
+    let tear_this = tear && tear_only.is_none_or(|only| only == path);
+    if !tear_this || span.path != path {
         return Ok(volatile.to_vec());
     }
     tear_last_write(previous, volatile, span)
@@ -569,6 +614,46 @@ mod tests {
         assert_eq!(&got[..TEAR_PREFIX], &second[..TEAR_PREFIX]);
         assert_eq!(&got[TEAR_PREFIX..], &first[TEAR_PREFIX..]);
         assert!(verify(0, &got).is_err());
+    }
+
+    #[test]
+    fn a_failed_sync_does_not_publish() {
+        let mut disk = SimDisk::new();
+        disk.create(Path::new("db")).expect("create");
+        disk.sync_dir().expect("dir");
+        disk.fail_after_syncs(0);
+        disk.write_at(Path::new("db"), b"abc", 0).expect("write");
+        assert!(disk.sync(Path::new("db")).is_err());
+        disk.crash();
+        assert_eq!(disk.len(Path::new("db")).expect("len"), 0);
+    }
+
+    #[test]
+    fn tear_only_spares_the_other_file() {
+        let mut disk = SimDisk::new();
+        disk.create(Path::new("db")).expect("create");
+        disk.create(Path::new("wal")).expect("create");
+        disk.sync_dir().expect("dir");
+        let first = vec![1u8; 4096];
+        disk.write_at(Path::new("db"), &first, 0).expect("db");
+        disk.write_at(Path::new("wal"), &first, 0).expect("wal");
+        disk.sync(Path::new("db")).expect("sync db");
+        disk.sync(Path::new("wal")).expect("sync wal");
+        disk.set_tear_only(Path::new("db")).expect("tear");
+        let second = vec![2u8; 4096];
+        disk.write_at(Path::new("wal"), &second, 0).expect("wal");
+        disk.sync(Path::new("wal")).expect("sync wal");
+        disk.write_at(Path::new("db"), &second, 0).expect("db");
+        disk.sync(Path::new("db")).expect("sync db");
+        disk.crash();
+        let mut wal = vec![0; 4096];
+        disk.read_at(Path::new("wal"), &mut wal, 0)
+            .expect("read wal");
+        assert_eq!(wal, second);
+        let mut db = vec![0; 4096];
+        disk.read_at(Path::new("db"), &mut db, 0).expect("read db");
+        assert_eq!(&db[..TEAR_PREFIX], &second[..TEAR_PREFIX]);
+        assert_eq!(&db[TEAR_PREFIX..], &first[TEAR_PREFIX..]);
     }
 
     #[test]

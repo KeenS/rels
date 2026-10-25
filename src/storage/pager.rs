@@ -3,23 +3,52 @@
 //! Clock drops a clean unpinned page. A dirty page spills instead of being written to the
 //! database file. `write_page` is how tests and the freelist change an image; commit logs
 //! the images that are already dirty and does not build them here.
+//!
+//! Commit appends those images to the WAL. The main file receives a page only at checkpoint,
+//! except the salt handshake, which writes a copy of the last committed page 0.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use crate::error::{Error, ErrorKind, LimitKind, Result};
 use crate::limits::{
-    ALLOWED_PAGE_SIZES, DEFAULT_BUFFER_POOL, DEFAULT_OVERLAY_SPILL, DEFAULT_PAGE_SIZE,
-    MAX_MEMORY_CAP,
+    ALLOWED_PAGE_SIZES, DEFAULT_BUFFER_POOL, DEFAULT_CHECKPOINT_FRAMES, DEFAULT_OVERLAY_SPILL,
+    DEFAULT_PAGE_SIZE, MAX_MEMORY_CAP,
 };
 use crate::storage::freelist::{Trunk, decode_trunk, encode_trunk, trunk_capacity};
 use crate::storage::page::{Page0, verify};
 use crate::storage::vfs::Storage;
+use crate::storage::wal::{self, FrameSpec, Scan, SyncMode};
 
 const DB_NAME: &str = "db";
+const WAL_NAME: &str = "db.rels-wal";
 /// Bytes charged to one spill-index entry. Eight mebibytes of entries is the cap.
 const SPILL_ENTRY_BYTES: usize = 32;
+/// Acknowledged `Normal` commits that make the next call sync the WAL.
+const NORMAL_SYNC_COMMITS: u32 = 100;
+/// How long acknowledged `Normal` commits may sit unsynced.
+const NORMAL_SYNC_WAIT: Duration = Duration::from_millis(10);
+
+/// Where a test stops a durable operation. The pager returns [`ErrorKind::Aborted`] and does not roll back.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Halt {
+    /// WAL header and handshake frame are durable. The main file is unchanged.
+    HandshakeWalSync,
+    /// The handshake image has been synced to the main file. No commit frame yet.
+    HandshakeMainSync,
+    /// A failed commit restored the pre-handshake page 0. The WAL still holds the handshake frame.
+    RestoreMainSync,
+    /// Recovery has synced replayed pages. The WAL is not truncated yet.
+    ReplayMainSync,
+    /// Checkpoint has synced the WAL and has not written the main file.
+    CheckpointWalSync,
+    /// Checkpoint has synced the main file and has not truncated the WAL.
+    CheckpointMainSync,
+    /// Recovery truncated a WAL with no commit and has not synced the directory.
+    NoCommitTruncate,
+}
 
 /// Knobs for the pool. `open` of a database checks the same floors later.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -32,6 +61,12 @@ pub(crate) struct PagerOptions {
     pub overlay_spill: usize,
     /// Spill-index entries before [`ErrorKind::Limits`].
     pub spill_entries: usize,
+    /// When the WAL is synced. The default is [`SyncMode::Full`].
+    pub sync: SyncMode,
+    /// Page frames plus the commit frame. The default is 1024.
+    pub checkpoint_frames: u32,
+    /// Test stop. Production opens leave this empty.
+    pub halt: Option<Halt>,
 }
 
 impl Default for PagerOptions {
@@ -41,6 +76,9 @@ impl Default for PagerOptions {
             pool_budget: DEFAULT_BUFFER_POOL,
             overlay_spill: DEFAULT_OVERLAY_SPILL,
             spill_entries: (8 * 1024 * 1024) / SPILL_ENTRY_BYTES,
+            sync: SyncMode::Full,
+            checkpoint_frames: DEFAULT_CHECKPOINT_FRAMES,
+            halt: None,
         }
     }
 }
@@ -92,6 +130,25 @@ pub(crate) struct Pager<S> {
     pool_budget: usize,
     overlay_spill: usize,
     spill_entries: usize,
+    sync: SyncMode,
+    checkpoint_frames: u32,
+    halt: Option<Halt>,
+    read_only: bool,
+    poisoned: bool,
+    /// Page id to the offset of its latest frame header.
+    wal_index: HashMap<u32, u64>,
+    /// Byte length of the current incarnation, including the header.
+    wal_end: u64,
+    /// Chain CRC of the last frame in this incarnation.
+    chain_crc: u32,
+    /// Salt of the open incarnation. `None` after checkpoint or open.
+    incarnation_salt: Option<u64>,
+    /// Page frames and commit frames since the last checkpoint.
+    frames_since_checkpoint: u32,
+    unsynced_commits: u32,
+    unsynced_since: Option<Instant>,
+    /// Pre-handshake page 0, kept until this incarnation's first commit is durable.
+    handshake_restore: Option<Vec<u8>>,
 }
 
 impl<S: Storage> Pager<S> {
@@ -109,27 +166,27 @@ impl<S: Storage> Pager<S> {
         Ok(pager)
     }
 
-    /// Read page 0. The file length must be `page_count * page_size`.
-    pub(crate) fn open(mut storage: S, options: PagerOptions) -> Result<Self> {
-        let path = db_path();
-        let mut size_buf = [0u8; 4];
-        storage.read_at(path, &mut size_buf, 12)?;
-        let page_size = u32::from_le_bytes(size_buf);
-        if page_size != options.page_size {
-            return Err(corrupt(Some(0), "page size does not match the image"));
-        }
+    /// Recover if needed, then read page 0.
+    pub(crate) fn open(storage: S, options: PagerOptions) -> Result<Self> {
+        Self::open_mode(storage, options, false)
+    }
+
+    /// Open without replaying. A non-empty WAL is [`ErrorKind::NeedsRecovery`].
+    pub(crate) fn open_read_only(storage: S, options: PagerOptions) -> Result<Self> {
+        Self::open_mode(storage, options, true)
+    }
+
+    fn open_mode(storage: S, options: PagerOptions, read_only: bool) -> Result<Self> {
         let options = checked(options)?;
-        let mut bytes = vec![0u8; page_size as usize];
-        storage.read_at(path, &mut bytes, 0)?;
-        let header = Page0::decode(&bytes)?;
-        let expect = u64::from(header.page_count) * u64::from(page_size);
-        if storage.len(path)? != expect {
-            return Err(corrupt(Some(0), "file length does not match page_count"));
-        }
-        let committed = header.page_count;
-        let mut pager = Self::empty(storage, &options, committed);
-        pager.insert_new(0, Arc::new(PageImage { bytes }))?;
+        let mut pager = Self::boot(storage, &options, read_only);
+        pager.recover()?;
         Ok(pager)
+    }
+
+    fn boot(storage: S, options: &PagerOptions, read_only: bool) -> Self {
+        let mut pager = Self::empty(storage, options, 0);
+        pager.read_only = read_only;
+        pager
     }
 
     /// Give the directory back. The pool is dropped.
@@ -258,6 +315,499 @@ impl<S: Storage> Pager<S> {
 
     /// Put the transaction's pages back and truncate growth past the last baseline.
     pub(crate) fn txn_abort(&mut self) -> Result<()> {
+        self.guard()?;
+        self.rollback_pool()
+    }
+
+    /// Append one frame per dirty page, then a commit frame.
+    ///
+    /// An empty dirty set writes nothing. `SyncMode::Full` syncs the WAL before `Ok`.
+    pub(crate) fn commit_frames(&mut self) -> Result<()> {
+        self.guard()?;
+        self.flush_unsynced_wal()?;
+        if self.txn_undo.is_empty() && self.spill_index.is_empty() {
+            return Ok(());
+        }
+        let txn_id = self.header()?.next_txn_id;
+        self.ensure_incarnation()?;
+        let wal_before = self.wal_end;
+        let crc_before = self.chain_crc;
+        let page_count = match self.stamp_page0(txn_id) {
+            Ok(count) => count,
+            Err(err) => return self.fail_uncommitted(wal_before, crc_before, err),
+        };
+        let logged = match self.append_txn_frames(txn_id, page_count) {
+            Ok(logged) => logged,
+            Err(err) => return self.fail_uncommitted(wal_before, crc_before, err),
+        };
+        if let Err(err) = self.sync_commit_frames() {
+            return self.fail_uncommitted(wal_before, crc_before, err);
+        }
+        self.acknowledge(page_count, logged);
+        if self.frames_since_checkpoint >= self.checkpoint_frames
+            && let Err(err) = self.checkpoint()
+            && is_aborted(&err)
+        {
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    /// Copy committed frames into the main file, then truncate the WAL to length 0.
+    pub(crate) fn checkpoint(&mut self) -> Result<()> {
+        self.guard()?;
+        self.flush_unsynced_wal()?;
+        if self.wal_index.is_empty() {
+            return Ok(());
+        }
+        self.storage.sync(wal_path())?;
+        self.unsynced_commits = 0;
+        self.unsynced_since = None;
+        self.halt_at(Halt::CheckpointWalSync)?;
+        let image = self.write_checkpoint_pages()?;
+        self.storage.sync(db_path())?;
+        self.halt_at(Halt::CheckpointMainSync)?;
+        let page_count = Page0::decode(&image)?.page_count;
+        self.append_frame(wal::FLAG_CHECKPOINT, 0, 0, page_count, &[])?;
+        self.storage.sync(wal_path())?;
+        self.storage
+            .truncate(wal_path(), 0)
+            .map_err(|err| self.mark_poison(err))?;
+        self.storage
+            .sync_dir()
+            .map_err(|err| self.mark_poison(err))?;
+        self.wal_index.clear();
+        self.wal_end = 0;
+        self.chain_crc = 0;
+        self.incarnation_salt = None;
+        self.frames_since_checkpoint = 0;
+        self.install_clean_page0(image);
+        Ok(())
+    }
+
+    /// Sync the WAL through the last acknowledged commit. Does not checkpoint.
+    pub(crate) fn sync_log(&mut self) -> Result<()> {
+        self.guard()?;
+        if self.wal_len()? > 0 {
+            self.storage.sync(wal_path())?;
+        }
+        self.unsynced_commits = 0;
+        self.unsynced_since = None;
+        Ok(())
+    }
+
+    /// Checkpoint when a log is open, then unlink a zero-length WAL. Does not write page 0 itself.
+    pub(crate) fn close(&mut self) -> Result<()> {
+        self.guard()?;
+        self.flush_unsynced_wal()?;
+        if self.wal_len()? > 0 {
+            self.checkpoint()?;
+        }
+        if self.wal_exists()? {
+            self.storage.unlink(wal_path())?;
+            self.storage.sync_dir()?;
+        }
+        Ok(())
+    }
+
+    fn ensure_incarnation(&mut self) -> Result<()> {
+        if self.wal_len_checked()? > 0 {
+            return Ok(());
+        }
+        let preimage = self.read_db_page0()?;
+        verify(0, &preimage)?;
+        let mut header = Page0::decode(&preimage)?;
+        let salt = next_salt(header.wal_salt);
+        header.wal_salt = salt;
+        header.checkpoint_covers_wal = false;
+        let patched = header.encode()?;
+        let chain = self.write_handshake(&patched, salt)?;
+        if let Err(err) = self.storage.sync(wal_path()) {
+            self.abandon_new_wal()?;
+            self.rollback_pool()?;
+            return Err(err);
+        }
+        self.storage.sync_dir()?;
+        self.halt_at(Halt::HandshakeWalSync)?;
+        self.storage.write_at(db_path(), &patched, 0)?;
+        if let Err(err) = self.storage.sync(db_path()) {
+            self.handshake_restore = Some(preimage);
+            return self.fail_uncommitted(0, 0, err);
+        }
+        let end = wal::HEADER_LEN
+            .checked_add(wal::FRAME_HEADER_LEN)
+            .and_then(|n| n.checked_add(u64::from(self.page_size)))
+            .ok_or_else(|| internal("wal length"))?;
+        self.incarnation_salt = Some(salt);
+        self.chain_crc = chain;
+        self.wal_end = end;
+        self.handshake_restore = Some(preimage);
+        self.halt_at(Halt::HandshakeMainSync)?;
+        Ok(())
+    }
+
+    fn write_handshake(&mut self, patched: &[u8], salt: u64) -> Result<u32> {
+        self.ensure_wal_file()?;
+        let header = wal::encode_header(self.page_size, salt);
+        let prev = wal::stored_header_crc(&header);
+        let (frame, chain) = wal::encode_frame(
+            prev,
+            FrameSpec {
+                page_id: 0,
+                txn_id: 0,
+                flags: wal::FLAG_PAGE,
+                page_count: 0,
+            },
+            patched,
+        )?;
+        self.storage.write_at(wal_path(), &header, 0)?;
+        self.storage.write_at(wal_path(), &frame, wal::HEADER_LEN)?;
+        Ok(chain)
+    }
+
+    fn stamp_page0(&mut self, txn_id: u64) -> Result<u32> {
+        let salt = self.incarnation_salt.ok_or_else(|| internal("salt"))?;
+        let undo = self.current_undo(0);
+        self.txn_undo.entry(0).or_insert(undo);
+        let bytes = self.fetch(0)?.bytes.clone();
+        let mut header = Page0::decode(&bytes)?;
+        header.wal_salt = salt;
+        header.checkpoint_covers_wal = false;
+        header.next_txn_id = txn_id.checked_add(1).ok_or_else(|| internal("txn id"))?;
+        let page_count = header.page_count;
+        let image = Arc::new(PageImage {
+            bytes: header.encode()?,
+        });
+        if let Some(slot) = self.pool.get_mut(&0) {
+            slot.image = image;
+            slot.referenced = true;
+        } else {
+            self.insert_new(0, image)?;
+        }
+        self.spill_index.remove(&0);
+        Ok(page_count)
+    }
+
+    fn append_txn_frames(&mut self, txn_id: u64, page_count: u32) -> Result<Vec<(u32, u64)>> {
+        let mut ids: Vec<u32> = self.txn_undo.keys().copied().collect();
+        ids.sort_unstable();
+        let mut logged = Vec::with_capacity(ids.len());
+        for id in ids {
+            let image = self.log_image(id)?;
+            let offset = self.append_frame(wal::FLAG_PAGE, id, txn_id, page_count, &image)?;
+            logged.push((id, offset));
+        }
+        self.append_frame(wal::FLAG_COMMIT, 0, txn_id, page_count, &[])?;
+        Ok(logged)
+    }
+
+    fn append_frame(
+        &mut self,
+        flags: u32,
+        page_id: u32,
+        txn_id: u64,
+        page_count: u32,
+        image: &[u8],
+    ) -> Result<u64> {
+        let offset = self.wal_end;
+        if offset < wal::HEADER_LEN {
+            return Err(internal("frame at offset 0"));
+        }
+        let (bytes, chain) = wal::encode_frame(
+            self.chain_crc,
+            FrameSpec {
+                page_id,
+                txn_id,
+                flags,
+                page_count,
+            },
+            image,
+        )?;
+        self.storage.write_at(wal_path(), &bytes, offset)?;
+        let len = u64::try_from(bytes.len()).map_err(|_| internal("frame length"))?;
+        self.wal_end = offset
+            .checked_add(len)
+            .ok_or_else(|| internal("wal length"))?;
+        self.chain_crc = chain;
+        Ok(offset)
+    }
+
+    fn sync_commit_frames(&mut self) -> Result<()> {
+        match self.sync {
+            SyncMode::Full => self.storage.sync(wal_path()),
+            SyncMode::Normal => {
+                if self.unsynced_since.is_none() {
+                    self.unsynced_since = Some(Instant::now());
+                }
+                self.unsynced_commits = self.unsynced_commits.saturating_add(1);
+                Ok(())
+            }
+            SyncMode::Off => Ok(()),
+        }
+    }
+
+    fn acknowledge(&mut self, page_count: u32, logged: Vec<(u32, u64)>) {
+        let frames = u32::try_from(logged.len())
+            .unwrap_or(u32::MAX)
+            .saturating_add(1);
+        self.frames_since_checkpoint = self.frames_since_checkpoint.saturating_add(frames);
+        for (id, offset) in logged {
+            self.wal_index.insert(id, offset);
+        }
+        self.spill_index.clear();
+        self.spill.clear();
+        self.next_generation = 1;
+        self.txn_undo.clear();
+        self.stmt_undo.clear();
+        self.committed_page_count = page_count;
+        self.handshake_restore = None;
+    }
+
+    fn fail_uncommitted(&mut self, wal_before: u64, crc_before: u32, err: Error) -> Result<()> {
+        if is_aborted(&err) {
+            return Err(err);
+        }
+        self.fail_commit(wal_before, crc_before)?;
+        Err(err)
+    }
+
+    fn fail_commit(&mut self, wal_before: u64, crc_before: u32) -> Result<()> {
+        if let Some(preimage) = self.handshake_restore.take() {
+            self.storage
+                .write_at(db_path(), &preimage, 0)
+                .map_err(|err| self.mark_poison(err))?;
+            self.storage
+                .sync(db_path())
+                .map_err(|err| self.mark_poison(err))?;
+            self.halt_at(Halt::RestoreMainSync)?;
+            self.storage
+                .truncate(wal_path(), 0)
+                .map_err(|err| self.mark_poison(err))?;
+            self.storage
+                .sync_dir()
+                .map_err(|err| self.mark_poison(err))?;
+            self.wal_end = 0;
+            self.chain_crc = 0;
+            self.incarnation_salt = None;
+            self.wal_index.clear();
+            self.frames_since_checkpoint = 0;
+        } else if self.wal_exists()? {
+            self.storage
+                .truncate(wal_path(), wal_before)
+                .map_err(|err| self.mark_poison(err))?;
+            self.storage
+                .sync_dir()
+                .map_err(|err| self.mark_poison(err))?;
+            self.wal_end = wal_before;
+            self.chain_crc = crc_before;
+        }
+        self.rollback_pool()
+    }
+
+    fn write_checkpoint_pages(&mut self) -> Result<Vec<u8>> {
+        let mut ids: Vec<u32> = self.wal_index.keys().copied().collect();
+        ids.sort_unstable();
+        let mut page0 = None;
+        for id in ids {
+            let offset = *self
+                .wal_index
+                .get(&id)
+                .ok_or_else(|| internal("checkpoint page"))?;
+            let image = self.read_wal_image(offset, id)?;
+            if id == 0 {
+                page0 = Some(image);
+                continue;
+            }
+            let at = u64::from(id) * u64::from(self.page_size);
+            self.storage.write_at(db_path(), &image, at)?;
+        }
+        let Some(image) = page0 else {
+            return Err(internal("checkpoint has no page 0"));
+        };
+        let mut header = Page0::decode(&image)?;
+        header.checkpoint_covers_wal = true;
+        let image = header.encode()?;
+        self.storage.write_at(db_path(), &image, 0)?;
+        Ok(image)
+    }
+
+    fn install_clean_page0(&mut self, bytes: Vec<u8>) {
+        if self.is_dirty(0) {
+            return;
+        }
+        if let Some(slot) = self.pool.get_mut(&0) {
+            slot.image = Arc::new(PageImage { bytes });
+            slot.referenced = true;
+        }
+    }
+
+    fn recover(&mut self) -> Result<()> {
+        let wal_len = self.wal_len()?;
+        if self.read_only && wal_len > 0 {
+            return Err(Error::new(
+                ErrorKind::NeedsRecovery,
+                "read-only database has a WAL",
+            ));
+        }
+        if (1..wal::HEADER_LEN).contains(&wal_len) {
+            return Err(corrupt(None, "WAL header is truncated"));
+        }
+        let page0 = self.read_db_page0()?;
+        if verify(0, &page0).is_err() {
+            if wal_len == 0 {
+                return Err(corrupt(Some(0), "page checksum does not match"));
+            }
+            let scan = self.read_scan()?;
+            let image = repair_source(&scan)?;
+            self.storage.write_at(db_path(), &image, 0)?;
+            self.storage.sync(db_path())?;
+            return self.recover_chain(image, scan);
+        }
+        let header = Page0::decode(&page0)?;
+        if header.page_size != self.page_size {
+            return Err(corrupt(Some(0), "page size does not match the image"));
+        }
+        self.truncate_extension(header.page_count)?;
+        if wal_len == 0 {
+            return self.finish_open(page0, header.page_count);
+        }
+        let scan = self.read_scan()?;
+        self.recover_chain(page0, scan)
+    }
+
+    fn recover_chain(&mut self, page0: Vec<u8>, scan: Scan) -> Result<()> {
+        let header = Page0::decode(&page0)?;
+        let commit_at = scan
+            .frames
+            .iter()
+            .rposition(|frame| frame.flags & wal::FLAG_COMMIT != 0);
+        let salt_ok = header.wal_salt != 0 && header.wal_salt == scan.header.salt;
+        if !salt_ok {
+            if commit_at.is_some() {
+                return Err(corrupt(None, "WAL salt does not match page 0"));
+            }
+            return self.drop_wal_trust_main(page0, header.page_count);
+        }
+        let Some(commit_at) = commit_at else {
+            return self.drop_wal_trust_main(page0, header.page_count);
+        };
+        self.replay(&scan, commit_at)?;
+        self.halt_at(Halt::ReplayMainSync)?;
+        self.truncate_wal_raw(0)?;
+        self.storage.sync_dir()?;
+        let bytes = self.read_db_page0()?;
+        let header = Page0::decode(&bytes)?;
+        self.finish_open(bytes, header.page_count)
+    }
+
+    fn drop_wal_trust_main(&mut self, page0: Vec<u8>, page_count: u32) -> Result<()> {
+        if self.wal_exists()? {
+            self.storage.truncate(wal_path(), 0)?;
+        }
+        self.halt_at(Halt::NoCommitTruncate)?;
+        self.storage.sync_dir()?;
+        self.finish_open(page0, page_count)
+    }
+
+    fn replay(&mut self, scan: &Scan, commit_at: usize) -> Result<()> {
+        let mut latest: BTreeMap<u32, Vec<u8>> = BTreeMap::new();
+        for frame in scan.frames.iter().take(commit_at + 1) {
+            if frame.flags & wal::FLAG_PAGE != 0 {
+                latest.insert(frame.page_id, frame.image.clone());
+            }
+        }
+        let commit = &scan.frames[commit_at];
+        let page_count = commit.page_count;
+        if page_count == 0 {
+            return Err(corrupt(Some(0), "commit page_count is zero"));
+        }
+        let raw = latest
+            .get(&0)
+            .ok_or_else(|| corrupt(Some(0), "commit has no page 0"))?;
+        let mut header = Page0::decode(raw)?;
+        header.page_count = page_count;
+        header.next_txn_id = header.next_txn_id.max(commit.txn_id.saturating_add(1));
+        let page0 = header.encode()?;
+        for (id, image) in &latest {
+            if *id == 0 || *id >= page_count {
+                continue;
+            }
+            verify(*id, image)?;
+        }
+        for (id, image) in &latest {
+            if *id == 0 || *id >= page_count {
+                continue;
+            }
+            let at = u64::from(*id) * u64::from(self.page_size);
+            self.storage.write_at(db_path(), image, at)?;
+        }
+        self.storage.write_at(db_path(), &page0, 0)?;
+        self.storage.sync(db_path())?;
+        let len = u64::from(page_count) * u64::from(self.page_size);
+        if self.storage.len(db_path())? != len {
+            self.storage.truncate(db_path(), len)?;
+        }
+        Ok(())
+    }
+
+    fn finish_open(&mut self, page0: Vec<u8>, page_count: u32) -> Result<()> {
+        self.committed_page_count = page_count;
+        self.pool.clear();
+        self.clock.clear();
+        self.hand = 0;
+        self.wal_index.clear();
+        self.wal_end = 0;
+        self.chain_crc = 0;
+        self.incarnation_salt = None;
+        self.frames_since_checkpoint = 0;
+        self.handshake_restore = None;
+        self.insert_new(0, Arc::new(PageImage { bytes: page0 }))
+    }
+
+    fn truncate_extension(&mut self, page_count: u32) -> Result<()> {
+        let expect = u64::from(page_count) * u64::from(self.page_size);
+        let len = self.storage.len(db_path())?;
+        if len == expect {
+            return Ok(());
+        }
+        if len < expect {
+            return Err(corrupt(Some(0), "file length does not match page_count"));
+        }
+        let mut rest = expect;
+        while rest < len {
+            let chunk = usize::try_from((len - rest).min(8192))
+                .map_err(|_| corrupt(Some(0), "file is too large"))?;
+            let mut buf = vec![0u8; chunk];
+            self.storage.read_at(db_path(), &mut buf, rest)?;
+            if buf.iter().any(|byte| *byte != 0) {
+                return Err(corrupt(Some(0), "file tail is not zero"));
+            }
+            rest = rest
+                .checked_add(chunk as u64)
+                .ok_or_else(|| corrupt(Some(0), "file is too large"))?;
+        }
+        if self.read_only {
+            return Ok(());
+        }
+        // Publish the shorter length before replay syncs. A pending truncate would
+        // keep that sync from becoming durable.
+        self.storage.truncate(db_path(), expect)?;
+        self.storage.sync_dir()
+    }
+
+    fn read_scan(&mut self) -> Result<Scan> {
+        let len = self.wal_len_checked()?;
+        let len_usize = usize::try_from(len).map_err(|_| corrupt(None, "WAL is too large"))?;
+        let mut bytes = vec![0u8; len_usize];
+        self.storage.read_at(wal_path(), &mut bytes, 0)?;
+        let scan = wal::scan(&bytes)?;
+        if scan.header.page_size != self.page_size {
+            return Err(corrupt(None, "WAL page size does not match"));
+        }
+        Ok(scan)
+    }
+
+    fn rollback_pool(&mut self) -> Result<()> {
         let undo = std::mem::take(&mut self.txn_undo);
         self.stmt_undo.clear();
         self.restore(undo)?;
@@ -265,7 +815,128 @@ impl<S: Storage> Pager<S> {
         self.spill.clear();
         self.next_generation = 1;
         let len = u64::from(self.committed_page_count) * u64::from(self.page_size);
-        self.storage.truncate(db_path(), len)
+        if self.storage.len(db_path())? != len {
+            self.storage.truncate(db_path(), len)?;
+            self.storage.sync_dir()?;
+        }
+        Ok(())
+    }
+
+    fn abandon_new_wal(&mut self) -> Result<()> {
+        if let Err(err) = self.truncate_wal_raw(0) {
+            return Err(self.mark_poison(err));
+        }
+        if let Err(err) = self.storage.sync_dir() {
+            return Err(self.mark_poison(err));
+        }
+        self.wal_end = 0;
+        self.chain_crc = 0;
+        self.incarnation_salt = None;
+        Ok(())
+    }
+
+    fn truncate_wal_raw(&mut self, len: u64) -> Result<()> {
+        if self.wal_exists()? {
+            self.storage.truncate(wal_path(), len)?;
+        }
+        Ok(())
+    }
+
+    fn log_image(&mut self, id: u32) -> Result<Vec<u8>> {
+        if let Some(slot) = self.pool.get(&id) {
+            return Ok(slot.image.bytes.clone());
+        }
+        if let Some(loc) = self.spill_index.get(&id).copied() {
+            return self.read_spill(loc);
+        }
+        Err(internal("dirty page has no image"))
+    }
+
+    fn read_wal_image(&mut self, offset: u64, id: u32) -> Result<Vec<u8>> {
+        let at = offset
+            .checked_add(wal::FRAME_HEADER_LEN)
+            .ok_or_else(|| corrupt(Some(id), "WAL frame offset is too large"))?;
+        let mut image = vec![0u8; self.page_size as usize];
+        self.storage.read_at(wal_path(), &mut image, at)?;
+        verify(id, &image)?;
+        Ok(image)
+    }
+
+    fn read_db_page0(&mut self) -> Result<Vec<u8>> {
+        let mut bytes = vec![0u8; self.page_size as usize];
+        self.storage.read_at(db_path(), &mut bytes, 0)?;
+        Ok(bytes)
+    }
+
+    fn flush_unsynced_wal(&mut self) -> Result<()> {
+        if self.sync != SyncMode::Normal {
+            return Ok(());
+        }
+        let aged = self
+            .unsynced_since
+            .is_some_and(|start| start.elapsed() >= NORMAL_SYNC_WAIT);
+        if self.unsynced_commits < NORMAL_SYNC_COMMITS && !aged {
+            return Ok(());
+        }
+        if self.wal_len()? > 0 {
+            self.storage.sync(wal_path())?;
+        }
+        self.unsynced_commits = 0;
+        self.unsynced_since = None;
+        Ok(())
+    }
+
+    fn ensure_wal_file(&mut self) -> Result<()> {
+        if self.wal_exists()? {
+            Ok(())
+        } else {
+            self.storage.create(wal_path())
+        }
+    }
+
+    fn wal_exists(&self) -> Result<bool> {
+        match self.storage.len(wal_path()) {
+            Ok(_) => Ok(true),
+            Err(err) if is_not_found(&err) => Ok(false),
+            Err(err) => Err(err),
+        }
+    }
+
+    fn wal_len(&self) -> Result<u64> {
+        match self.storage.len(wal_path()) {
+            Ok(len) => Ok(len),
+            Err(err) if is_not_found(&err) => Ok(0),
+            Err(err) => Err(err),
+        }
+    }
+
+    fn wal_len_checked(&self) -> Result<u64> {
+        let len = self.wal_len()?;
+        if (1..wal::HEADER_LEN).contains(&len) {
+            return Err(corrupt(None, "WAL header is truncated"));
+        }
+        Ok(len)
+    }
+
+    fn halt_at(&self, point: Halt) -> Result<()> {
+        if self.halt == Some(point) {
+            Err(Error::new(ErrorKind::Aborted, "simulated crash"))
+        } else {
+            Ok(())
+        }
+    }
+
+    fn guard(&self) -> Result<()> {
+        if self.poisoned {
+            Err(Error::new(ErrorKind::Poisoned, "pager is poisoned"))
+        } else {
+            Ok(())
+        }
+    }
+
+    fn mark_poison(&mut self, err: Error) -> Error {
+        self.poisoned = true;
+        err
     }
 
     fn alloc_body(&mut self) -> Result<u32> {
@@ -441,6 +1112,8 @@ impl<S: Storage> Pager<S> {
         }
         let bytes = if let Some(loc) = self.spill_index.get(&id).copied() {
             self.read_spill(loc)?
+        } else if let Some(offset) = self.wal_index.get(&id).copied() {
+            self.read_wal_image(offset, id)?
         } else {
             self.read_file(id)?
         };
@@ -728,6 +1401,19 @@ impl<S: Storage> Pager<S> {
             pool_budget: options.pool_budget,
             overlay_spill: options.overlay_spill,
             spill_entries: options.spill_entries,
+            sync: options.sync,
+            checkpoint_frames: options.checkpoint_frames,
+            halt: options.halt,
+            read_only: false,
+            poisoned: false,
+            wal_index: HashMap::new(),
+            wal_end: 0,
+            chain_crc: 0,
+            incarnation_salt: None,
+            frames_since_checkpoint: 0,
+            unsynced_commits: 0,
+            unsynced_since: None,
+            handshake_restore: None,
         }
     }
 
@@ -759,6 +1445,54 @@ fn db_path() -> &'static Path {
     Path::new(DB_NAME)
 }
 
+fn wal_path() -> &'static Path {
+    Path::new(WAL_NAME)
+}
+
+fn next_salt(current: u64) -> u64 {
+    match current.wrapping_add(1) {
+        0 => 1,
+        salt => salt,
+    }
+}
+
+fn repair_source(scan: &Scan) -> Result<Vec<u8>> {
+    let end = scan
+        .frames
+        .iter()
+        .rposition(|frame| frame.flags & wal::FLAG_COMMIT != 0);
+    let considered = match end {
+        Some(index) => &scan.frames[..=index],
+        None => scan.frames.as_slice(),
+    };
+    let mut found = None;
+    for frame in considered {
+        if frame.flags & wal::FLAG_PAGE == 0 || frame.page_id != 0 {
+            continue;
+        }
+        let Ok(header) = Page0::decode(&frame.image) else {
+            continue;
+        };
+        if header.wal_salt == scan.header.salt {
+            found = Some(frame.image.clone());
+        }
+    }
+    found.ok_or_else(|| corrupt(Some(0), "WAL has no page 0 frame for this salt"))
+}
+
+fn is_aborted(err: &Error) -> bool {
+    matches!(err.kind, ErrorKind::Aborted)
+}
+
+fn is_not_found(err: &Error) -> bool {
+    matches!(
+        err.kind,
+        ErrorKind::Io {
+            kind: std::io::ErrorKind::NotFound
+        }
+    )
+}
+
 fn checked(options: PagerOptions) -> Result<PagerOptions> {
     if !ALLOWED_PAGE_SIZES.contains(&options.page_size) {
         return Err(Error::new(
@@ -775,6 +1509,9 @@ fn checked(options: PagerOptions) -> Result<PagerOptions> {
     }
     if options.spill_entries == 0 {
         return Err(memory("spill index is empty"));
+    }
+    if options.checkpoint_frames == 0 || options.checkpoint_frames > 1_000_000 {
+        return Err(memory("checkpoint frame cap is out of range"));
     }
     Ok(options)
 }
@@ -996,5 +1733,645 @@ mod tests {
         let mut pager = Pager::open(storage, PagerOptions::default()).expect("open");
         assert_eq!(pager.header().expect("header").page_count, 1);
         assert_eq!(pager.header().expect("header").next_txn_id, 1);
+    }
+
+    fn make(options: PagerOptions) -> Pager<SimDisk> {
+        Pager::create(SimDisk::new(), options).expect("create")
+    }
+
+    fn options_of(pager: &Pager<SimDisk>) -> PagerOptions {
+        PagerOptions {
+            page_size: pager.page_size,
+            pool_budget: pager.pool_budget,
+            overlay_spill: pager.overlay_spill,
+            spill_entries: pager.spill_entries,
+            sync: pager.sync,
+            checkpoint_frames: pager.checkpoint_frames,
+            halt: None,
+        }
+    }
+
+    fn plant(pager: &mut Pager<SimDisk>, byte: u8) -> (u32, Vec<u8>) {
+        let id = pager.alloc().expect("alloc");
+        let image = marker(id, byte);
+        pager.write_page(id, image.clone()).expect("write");
+        (id, image)
+    }
+
+    fn wal_len_of(pager: &Pager<SimDisk>) -> u64 {
+        match pager.storage.len(wal_path()) {
+            Ok(len) => len,
+            Err(err) if is_not_found(&err) => 0,
+            Err(err) => panic!("wal length: {err}"),
+        }
+    }
+
+    fn file_header(pager: &mut Pager<SimDisk>) -> Page0 {
+        Page0::decode(&file_page(pager, 0)).expect("file header")
+    }
+
+    fn reopen(pager: Pager<SimDisk>) -> Pager<SimDisk> {
+        let options = options_of(&pager);
+        Pager::open(pager.into_storage(), options).expect("open")
+    }
+
+    fn crash_open(pager: Pager<SimDisk>) -> Pager<SimDisk> {
+        let options = options_of(&pager);
+        let mut disk = pager.into_storage();
+        disk.crash();
+        Pager::open(disk, options).expect("recover")
+    }
+
+    fn open_halted(disk: SimDisk, halt: Halt, base: PagerOptions) -> (Pager<SimDisk>, Error) {
+        let options = checked(PagerOptions {
+            halt: Some(halt),
+            ..base
+        })
+        .expect("options");
+        let mut pager = Pager::boot(disk, &options, false);
+        match pager.recover() {
+            Ok(()) => panic!("halt did not fire"),
+            Err(err) => (pager, err),
+        }
+    }
+
+    fn assert_abort(err: &Error) {
+        assert!(matches!(err.kind, ErrorKind::Aborted), "{err:?}");
+    }
+
+    fn assert_corrupt(err: &Error) {
+        assert!(matches!(err.kind, ErrorKind::Corruption { .. }), "{err:?}");
+    }
+
+    fn assert_io(err: &Error) {
+        assert!(matches!(err.kind, ErrorKind::Io { .. }), "{err:?}");
+    }
+
+    #[test]
+    fn commit_keeps_the_pool_image_and_leaves_the_file_page_alone() {
+        let mut pager = fresh();
+        let (id, image) = plant(&mut pager, 4);
+        pager.commit_frames().expect("commit");
+        assert_eq!(pager.get(id).expect("pool").bytes, image);
+        assert_ne!(file_page(&mut pager, id), image);
+        assert_eq!(pager.header().expect("header").wal_salt, 1);
+        assert_eq!(pager.header().expect("header").next_txn_id, 2);
+        assert!(wal_len_of(&pager) > wal::HEADER_LEN);
+        let mut magic = [0u8; 8];
+        pager
+            .storage
+            .read_at(wal_path(), &mut magic, 0)
+            .expect("magic");
+        assert_eq!(&magic, b"RELSWAL\x01");
+    }
+
+    #[test]
+    fn an_evicted_page_reloads_from_the_wal() {
+        let mut pager = sized(2, 64);
+        let (id, image) = plant(&mut pager, 4);
+        pager.commit_frames().expect("commit");
+        pager.pin(0).expect("pin");
+        let grown = pager.alloc().expect("grow");
+        pager.spill(grown).expect("spill");
+        assert!(!pager.pool.contains_key(&id));
+        assert_eq!(pager.get(id).expect("wal").bytes, image);
+        pager.unpin(0).expect("unpin");
+    }
+
+    #[test]
+    fn a_crash_between_statements_loses_both() {
+        let mut pager = fresh();
+        let (first, _) = plant(&mut pager, 1);
+        pager.stmt_success();
+        let (second, _) = plant(&mut pager, 2);
+        assert_ne!(first, second);
+        let mut pager = crash_open(pager);
+        assert!(pager.get(first).is_err());
+        assert!(pager.get(second).is_err());
+        assert_eq!(pager.header().expect("header").page_count, 1);
+    }
+
+    #[test]
+    fn delete_reuse_crash_before_commit_keeps_the_old_image() {
+        let mut pager = fresh();
+        let (id, image) = plant(&mut pager, 1);
+        pager.commit_frames().expect("commit");
+        pager.free(id).expect("free");
+        assert_eq!(pager.alloc().expect("reuse"), id);
+        pager.write_page(id, marker(id, 2)).expect("rewrite");
+        let mut pager = crash_open(pager);
+        assert_eq!(pager.get(id).expect("old").bytes, image);
+    }
+
+    #[test]
+    fn recovery_is_idempotent() {
+        let mut pager = fresh();
+        let (id, image) = plant(&mut pager, 8);
+        pager.commit_frames().expect("commit");
+        let mut pager = crash_open(pager);
+        assert_eq!(pager.get(id).expect("once").bytes, image);
+        assert_eq!(wal_len_of(&pager), 0);
+        let mut pager = reopen(pager);
+        assert_eq!(pager.get(id).expect("twice").bytes, image);
+        assert_ne!(pager.header().expect("header").wal_salt, 0);
+    }
+
+    #[test]
+    fn commit_past_the_checkpoint_threshold_starts_a_new_log() {
+        let mut pager = make(PagerOptions {
+            checkpoint_frames: 4,
+            ..PagerOptions::default()
+        });
+        let (id, _) = plant(&mut pager, 1);
+        pager.commit_frames().expect("first");
+        assert!(wal_len_of(&pager) > wal::HEADER_LEN);
+        pager.write_page(id, marker(id, 2)).expect("rewrite");
+        pager.commit_frames().expect("checkpoint");
+        assert_eq!(wal_len_of(&pager), 0);
+        assert!(pager.header().expect("header").checkpoint_covers_wal);
+        let second = marker(id, 3);
+        pager.write_page(id, second.clone()).expect("rewrite");
+        pager.commit_frames().expect("after");
+        assert!(wal_len_of(&pager) > wal::HEADER_LEN);
+        let mut magic = [0u8; 8];
+        pager
+            .storage
+            .read_at(wal_path(), &mut magic, 0)
+            .expect("magic");
+        assert_eq!(&magic, b"RELSWAL\x01");
+        let mut pager = crash_open(pager);
+        assert_eq!(pager.get(id).expect("post").bytes, second);
+    }
+
+    #[test]
+    fn a_later_commit_in_the_incarnation_keeps_the_salt() {
+        let mut pager = fresh();
+        let (id, _) = plant(&mut pager, 1);
+        pager.commit_frames().expect("first");
+        let salt = pager.header().expect("header").wal_salt;
+        pager.write_page(id, marker(id, 2)).expect("rewrite");
+        pager.commit_frames().expect("second");
+        assert_eq!(pager.header().expect("header").wal_salt, salt);
+        let mut stored = [0u8; 8];
+        pager
+            .storage
+            .read_at(wal_path(), &mut stored, 16)
+            .expect("salt");
+        assert_eq!(u64::from_le_bytes(stored), salt);
+    }
+
+    #[test]
+    fn handshake_crash_before_the_main_pwrite_trusts_the_main_file() {
+        let mut pager = make(PagerOptions {
+            checkpoint_frames: 1,
+            ..PagerOptions::default()
+        });
+        let (id, image) = plant(&mut pager, 5);
+        pager.commit_frames().expect("checkpoint");
+        let salt = pager.header().expect("header").wal_salt;
+        pager.halt = Some(Halt::HandshakeWalSync);
+        pager.write_page(id, marker(id, 6)).expect("dirty");
+        assert_abort(&pager.commit_frames().expect_err("halt"));
+        let mut pager = crash_open(pager);
+        assert_eq!(pager.get(id).expect("old").bytes, image);
+        assert_eq!(pager.header().expect("header").wal_salt, salt);
+        assert_eq!(wal_len_of(&pager), 0);
+    }
+
+    #[test]
+    fn a_second_recovery_after_a_replayed_page_zero_reads_the_commit() {
+        let mut pager = fresh();
+        let (id, image) = plant(&mut pager, 7);
+        pager.commit_frames().expect("commit");
+        let options = options_of(&pager);
+        let mut disk = pager.into_storage();
+        disk.crash();
+        let (pager, err) = open_halted(disk, Halt::ReplayMainSync, options.clone());
+        assert_abort(&err);
+        let mut disk = pager.into_storage();
+        disk.crash();
+        let mut pager = Pager::open(disk, options).expect("again");
+        assert_eq!(pager.get(id).expect("row").bytes, image);
+        assert_ne!(pager.header().expect("header").wal_salt, 0);
+    }
+
+    #[test]
+    fn checkpoint_crash_after_the_main_sync_keeps_the_pages() {
+        let mut pager = fresh();
+        let (id, image) = plant(&mut pager, 3);
+        pager.commit_frames().expect("commit");
+        pager.halt = Some(Halt::CheckpointMainSync);
+        assert_abort(&pager.checkpoint().expect_err("halt"));
+        let mut pager = crash_open(pager);
+        assert!(pager.header().is_ok());
+        assert_eq!(pager.get(id).expect("row").bytes, image);
+    }
+
+    #[test]
+    fn a_spilled_commit_survives_a_crash_during_recovery() {
+        let page = DEFAULT_PAGE_SIZE as usize;
+        let mut pager = make(PagerOptions {
+            pool_budget: page * 16,
+            overlay_spill: page,
+            ..PagerOptions::default()
+        });
+        let planted: Vec<_> = (1..=3).map(|byte| plant(&mut pager, byte)).collect();
+        pager.commit_frames().expect("commit");
+        let options = options_of(&pager);
+        let mut disk = pager.into_storage();
+        disk.crash();
+        let (pager, err) = open_halted(disk, Halt::ReplayMainSync, options.clone());
+        assert_abort(&err);
+        let mut disk = pager.into_storage();
+        disk.crash();
+        let mut pager = Pager::open(disk, options).expect("again");
+        for (id, image) in planted {
+            assert_eq!(pager.get(id).expect("row").bytes, image);
+        }
+    }
+
+    #[test]
+    fn a_torn_checkpoint_page_zero_is_repaired_from_the_frame() {
+        let mut pager = fresh();
+        let (id, image) = plant(&mut pager, 9);
+        pager.commit_frames().expect("commit");
+        pager.storage.set_tear_only(db_path()).expect("tear");
+        pager.halt = Some(Halt::CheckpointMainSync);
+        assert_abort(&pager.checkpoint().expect_err("halt"));
+        let options = options_of(&pager);
+        let mut disk = pager.into_storage();
+        disk.set_tear_writes(false);
+        disk.crash();
+        let mut pager = Pager::open(disk, options).expect("repair");
+        assert_eq!(pager.get(id).expect("row").bytes, image);
+    }
+
+    #[test]
+    fn a_torn_recovery_page_zero_is_repaired_from_the_frame() {
+        let mut pager = fresh();
+        let (id, image) = plant(&mut pager, 9);
+        pager.commit_frames().expect("commit");
+        let options = options_of(&pager);
+        let mut disk = pager.into_storage();
+        disk.crash();
+        disk.set_tear_only(db_path()).expect("tear");
+        let (pager, err) = open_halted(disk, Halt::ReplayMainSync, options.clone());
+        assert_abort(&err);
+        let mut disk = pager.into_storage();
+        disk.set_tear_writes(false);
+        disk.crash();
+        let mut pager = Pager::open(disk, options).expect("repair");
+        assert_eq!(pager.get(id).expect("row").bytes, image);
+    }
+
+    #[test]
+    fn crash_after_the_no_commit_truncate_leaves_page_zero_unpatched() {
+        let mut pager = make(PagerOptions {
+            checkpoint_frames: 1,
+            ..PagerOptions::default()
+        });
+        let (id, image) = plant(&mut pager, 5);
+        pager.commit_frames().expect("checkpoint");
+        pager.halt = Some(Halt::HandshakeMainSync);
+        pager.write_page(id, marker(id, 6)).expect("dirty");
+        assert_abort(&pager.commit_frames().expect_err("halt"));
+        let options = options_of(&pager);
+        let mut disk = pager.into_storage();
+        disk.crash();
+        let mut before = vec![0; DEFAULT_PAGE_SIZE as usize];
+        disk.read_at(db_path(), &mut before, 0).expect("before");
+        let (pager, err) = open_halted(disk, Halt::NoCommitTruncate, options.clone());
+        assert_abort(&err);
+        let mut disk = pager.into_storage();
+        disk.crash();
+        let mut after = vec![0; DEFAULT_PAGE_SIZE as usize];
+        disk.read_at(db_path(), &mut after, 0).expect("after");
+        assert_eq!(before, after);
+        let mut pager = Pager::open(disk, options).expect("open");
+        assert_eq!(pager.get(id).expect("row").bytes, image);
+    }
+
+    #[test]
+    fn close_under_a_torn_prefix_does_not_write_page_zero() {
+        let mut pager = make(PagerOptions {
+            checkpoint_frames: 1,
+            ..PagerOptions::default()
+        });
+        let (id, image) = plant(&mut pager, 4);
+        pager.commit_frames().expect("checkpoint");
+        let salt = file_header(&mut pager).wal_salt;
+        let before = file_page(&mut pager, 0);
+        pager.storage.set_tear_only(db_path()).expect("tear");
+        pager.close().expect("close");
+        assert_eq!(file_page(&mut pager, 0), before);
+        assert_eq!(file_header(&mut pager).wal_salt, salt);
+        assert_eq!(pager.get(id).expect("row").bytes, image);
+        assert_eq!(wal_len_of(&pager), 0);
+    }
+
+    #[test]
+    fn opening_a_zero_length_wal_does_not_pwrite_page_zero() {
+        let mut pager = make(PagerOptions {
+            checkpoint_frames: 1,
+            ..PagerOptions::default()
+        });
+        let (id, image) = plant(&mut pager, 4);
+        pager.commit_frames().expect("checkpoint");
+        assert_eq!(wal_len_of(&pager), 0);
+        let salt = file_header(&mut pager).wal_salt;
+        assert_ne!(salt, 0);
+        let before = file_page(&mut pager, 0);
+        let options = options_of(&pager);
+        let mut disk = pager.into_storage();
+        disk.set_tear_only(db_path()).expect("tear");
+        let mut pager = Pager::open(disk, options).expect("open");
+        assert_eq!(file_page(&mut pager, 0), before);
+        assert_eq!(pager.header().expect("header").wal_salt, salt);
+        assert_eq!(pager.get(id).expect("row").bytes, image);
+    }
+
+    #[test]
+    fn a_torn_handshake_pwrite_replays_nothing() {
+        let mut pager = make(PagerOptions {
+            checkpoint_frames: 1,
+            ..PagerOptions::default()
+        });
+        let (id, image) = plant(&mut pager, 5);
+        pager.commit_frames().expect("checkpoint");
+        pager.storage.set_tear_only(db_path()).expect("tear");
+        pager.halt = Some(Halt::HandshakeMainSync);
+        pager.write_page(id, marker(id, 9)).expect("dirty");
+        assert_abort(&pager.commit_frames().expect_err("halt"));
+        let options = options_of(&pager);
+        let mut disk = pager.into_storage();
+        disk.set_tear_writes(false);
+        disk.crash();
+        let mut pager = Pager::open(disk, options).expect("repair");
+        assert_eq!(pager.get(id).expect("old").bytes, image);
+        assert_eq!(wal_len_of(&pager), 0);
+    }
+
+    #[test]
+    fn a_salt_mismatch_with_a_commit_is_corruption() {
+        let mut pager = make(PagerOptions {
+            checkpoint_frames: 1,
+            ..PagerOptions::default()
+        });
+        let (id, image) = plant(&mut pager, 3);
+        pager.commit_frames().expect("checkpoint");
+        let salt = pager.header().expect("header").wal_salt;
+        let options = options_of(&pager);
+        let mut disk = pager.into_storage();
+        let header = wal::encode_header(DEFAULT_PAGE_SIZE, salt.wrapping_add(9));
+        let prev = wal::stored_header_crc(&header);
+        let (frame, _) = wal::encode_frame(
+            prev,
+            FrameSpec {
+                page_id: 0,
+                txn_id: 1,
+                flags: wal::FLAG_COMMIT,
+                page_count: 1,
+            },
+            &[],
+        )
+        .expect("frame");
+        disk.write_at(wal_path(), &header, 0).expect("header");
+        disk.write_at(wal_path(), &frame, wal::HEADER_LEN)
+            .expect("frame");
+        disk.sync(wal_path()).expect("sync");
+        let options = checked(options).expect("options");
+        let mut pager = Pager::boot(disk, &options, false);
+        assert_corrupt(&pager.recover().expect_err("mismatch"));
+        assert!(wal_len_of(&pager) > wal::HEADER_LEN);
+        assert_eq!(file_header(&mut pager).wal_salt, salt);
+        assert_eq!(file_page(&mut pager, id), image);
+        let disk = pager.into_storage();
+        match Pager::open(disk, options) {
+            Err(err) => assert_corrupt(&err),
+            Ok(_) => panic!("expected corruption"),
+        }
+    }
+
+    #[test]
+    fn a_salt_mismatch_without_a_commit_drops_the_wal() {
+        let mut pager = make(PagerOptions {
+            checkpoint_frames: 1,
+            ..PagerOptions::default()
+        });
+        let (id, image) = plant(&mut pager, 3);
+        pager.commit_frames().expect("checkpoint");
+        let salt = pager.header().expect("header").wal_salt;
+        let options = options_of(&pager);
+        let mut disk = pager.into_storage();
+        let header = wal::encode_header(DEFAULT_PAGE_SIZE, salt.wrapping_add(9));
+        disk.write_at(wal_path(), &header, 0).expect("header");
+        disk.sync(wal_path()).expect("sync");
+        disk.sync_dir().expect("dir");
+        let mut pager = Pager::open(disk, options).expect("drop");
+        assert_eq!(wal_len_of(&pager), 0);
+        assert_eq!(pager.header().expect("header").wal_salt, salt);
+        assert_eq!(pager.get(id).expect("row").bytes, image);
+    }
+
+    #[test]
+    fn read_only_open_of_a_non_empty_wal_does_not_pwrite() {
+        let mut pager = fresh();
+        let (id, image) = plant(&mut pager, 1);
+        pager.commit_frames().expect("commit");
+        let before = file_page(&mut pager, 0);
+        let options = options_of(&pager);
+        let disk = pager.into_storage();
+        let checked = checked(options.clone()).expect("options");
+        let mut pager = Pager::boot(disk, &checked, true);
+        let err = pager.recover().expect_err("needs recovery");
+        assert!(matches!(err.kind, ErrorKind::NeedsRecovery), "{err:?}");
+        let mut after = vec![0; DEFAULT_PAGE_SIZE as usize];
+        pager
+            .storage
+            .read_at(db_path(), &mut after, 0)
+            .expect("read");
+        assert_eq!(after, before);
+        let disk = pager.into_storage();
+        match Pager::open_read_only(disk, options) {
+            Err(err) => assert!(matches!(err.kind, ErrorKind::NeedsRecovery), "{err:?}"),
+            Ok(_) => panic!("expected NeedsRecovery"),
+        }
+        let _ = (id, image);
+    }
+
+    #[test]
+    fn read_only_open_trusts_an_empty_wal() {
+        let mut pager = make(PagerOptions {
+            checkpoint_frames: 1,
+            ..PagerOptions::default()
+        });
+        let (id, image) = plant(&mut pager, 1);
+        pager.commit_frames().expect("checkpoint");
+        let options = options_of(&pager);
+        let disk = pager.into_storage();
+        let mut pager = Pager::open_read_only(disk, options).expect("open");
+        assert_eq!(pager.get(id).expect("row").bytes, image);
+    }
+
+    #[test]
+    fn a_torn_page_zero_with_an_empty_wal_is_corruption() {
+        let mut pager = make(PagerOptions {
+            checkpoint_frames: 1,
+            ..PagerOptions::default()
+        });
+        let (_id, _) = plant(&mut pager, 1);
+        pager.commit_frames().expect("checkpoint");
+        assert_eq!(wal_len_of(&pager), 0);
+        let mut bytes = file_page(&mut pager, 0);
+        bytes[100] ^= 0x01;
+        pager.storage.write_at(db_path(), &bytes, 0).expect("tear");
+        pager.storage.sync(db_path()).expect("sync");
+        let options = options_of(&pager);
+        match Pager::open(pager.into_storage(), options) {
+            Err(err) => assert_corrupt(&err),
+            Ok(_) => panic!("expected corruption"),
+        }
+    }
+
+    #[test]
+    fn a_short_wal_is_corruption() {
+        let pager = fresh();
+        let mut disk = pager.into_storage();
+        disk.create(wal_path()).expect("create");
+        disk.write_at(wal_path(), &[1, 2, 3, 4], 0).expect("write");
+        disk.sync(wal_path()).expect("sync");
+        disk.sync_dir().expect("dir");
+        match Pager::open(disk, PagerOptions::default()) {
+            Err(err) => assert_corrupt(&err),
+            Ok(_) => panic!("expected corruption"),
+        }
+    }
+
+    #[test]
+    fn a_failed_handshake_sync_does_not_pwrite_or_keep_the_write() {
+        let mut pager = fresh();
+        let (id, _) = plant(&mut pager, 1);
+        pager.storage.fail_after_syncs(0);
+        assert_io(&pager.commit_frames().expect_err("sync"));
+        assert_eq!(file_header(&mut pager).wal_salt, 0);
+        assert_eq!(pager.header().expect("header").page_count, 1);
+        assert!(pager.get(id).is_err());
+        assert_eq!(wal_len_of(&pager), 0);
+    }
+
+    #[test]
+    fn a_failed_frame_sync_restores_the_pre_handshake_page_while_the_frame_remains() {
+        let mut pager = fresh();
+        let (_id, _) = plant(&mut pager, 1);
+        pager.halt = Some(Halt::RestoreMainSync);
+        pager.storage.fail_after_syncs(2);
+        assert_abort(&pager.commit_frames().expect_err("halt"));
+        assert!(wal_len_of(&pager) > wal::HEADER_LEN);
+        assert_eq!(file_header(&mut pager).wal_salt, 0);
+        let options = options_of(&pager);
+        let mut disk = pager.into_storage();
+        disk.crash();
+        let mut pager = Pager::open(disk, options).expect("trust");
+        assert_eq!(pager.header().expect("header").wal_salt, 0);
+        assert_eq!(pager.header().expect("header").page_count, 1);
+        assert_eq!(wal_len_of(&pager), 0);
+    }
+
+    #[test]
+    fn a_later_failed_sync_truncates_to_the_previous_commit() {
+        let mut pager = fresh();
+        let (id, image) = plant(&mut pager, 1);
+        pager.storage.fail_after_syncs(3);
+        pager.commit_frames().expect("first");
+        let salt = file_header(&mut pager).wal_salt;
+        pager.write_page(id, marker(id, 2)).expect("rewrite");
+        assert_io(&pager.commit_frames().expect_err("sync"));
+        assert_eq!(file_header(&mut pager).wal_salt, salt);
+        assert_eq!(pager.get(id).expect("kept").bytes, image);
+        assert!(wal_len_of(&pager) > wal::HEADER_LEN);
+        let mut pager = crash_open(pager);
+        assert_eq!(pager.get(id).expect("recovered").bytes, image);
+    }
+
+    #[test]
+    fn a_failed_restore_poisons_the_pager() {
+        let mut pager = fresh();
+        let (_id, _) = plant(&mut pager, 1);
+        pager.storage.fail_syncs_after(2, 2);
+        assert_io(&pager.commit_frames().expect_err("sync"));
+        let err = pager.commit_frames().expect_err("poison");
+        assert!(matches!(err.kind, ErrorKind::Poisoned), "{err:?}");
+    }
+
+    #[test]
+    fn normal_checkpoint_syncs_the_wal_before_truncating_it() {
+        let mut pager = make(PagerOptions {
+            sync: SyncMode::Normal,
+            ..PagerOptions::default()
+        });
+        let (id, image) = plant(&mut pager, 1);
+        pager.commit_frames().expect("commit");
+        pager.halt = Some(Halt::CheckpointWalSync);
+        assert_abort(&pager.checkpoint().expect_err("halt"));
+        let mut pager = crash_open(pager);
+        assert_eq!(pager.get(id).expect("row").bytes, image);
+    }
+
+    #[test]
+    fn normal_mode_syncs_an_aged_commit_before_the_next_one() {
+        let mut pager = make(PagerOptions {
+            sync: SyncMode::Normal,
+            ..PagerOptions::default()
+        });
+        let (id, first) = plant(&mut pager, 1);
+        pager.commit_frames().expect("first");
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        pager.write_page(id, marker(id, 2)).expect("rewrite");
+        pager.commit_frames().expect("second");
+        let mut pager = crash_open(pager);
+        assert_eq!(pager.get(id).expect("first").bytes, first);
+    }
+
+    #[test]
+    fn sync_log_makes_a_normal_commit_durable() {
+        let mut pager = make(PagerOptions {
+            sync: SyncMode::Normal,
+            ..PagerOptions::default()
+        });
+        let (id, image) = plant(&mut pager, 1);
+        pager.commit_frames().expect("commit");
+        pager.sync_log().expect("sync");
+        let mut pager = crash_open(pager);
+        assert_eq!(pager.get(id).expect("row").bytes, image);
+    }
+
+    #[test]
+    fn off_mode_loses_an_unsynced_commit_and_close_keeps_it() {
+        let mut pager = make(PagerOptions {
+            sync: SyncMode::Off,
+            ..PagerOptions::default()
+        });
+        let (id, _) = plant(&mut pager, 1);
+        pager.commit_frames().expect("commit");
+        let mut pager = crash_open(pager);
+        assert!(pager.get(id).is_err());
+
+        let mut pager = make(PagerOptions {
+            sync: SyncMode::Off,
+            ..PagerOptions::default()
+        });
+        let (id, image) = plant(&mut pager, 1);
+        pager.commit_frames().expect("commit");
+        pager.close().expect("close");
+        let mut pager = crash_open(pager);
+        assert_eq!(pager.get(id).expect("row").bytes, image);
+    }
+
+    #[test]
+    fn an_empty_commit_does_not_start_an_incarnation() {
+        let mut pager = fresh();
+        pager.commit_frames().expect("empty");
+        assert_eq!(wal_len_of(&pager), 0);
+        assert_eq!(pager.header().expect("header").wal_salt, 0);
     }
 }
