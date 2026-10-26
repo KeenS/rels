@@ -169,6 +169,36 @@ pub(crate) fn create_base<S: Storage>(
     bump_schema(pager, 1, index_count)
 }
 
+/// Fill one secondary index from the tuples already stored.
+///
+/// `INDEX` creates an empty tree. Without this pass a later restrict would
+/// miss every row that was inserted before the index existed.
+pub(crate) fn backfill_index<S: Storage>(pager: &mut Pager<S>, index_name: &str) -> Result<()> {
+    let rel_name = relation_of_index(pager, index_name)?;
+    let tuples = scan_rel(pager, &rel_name)?;
+    let mut rel = load_relation(pager, &rel_name)?;
+    let (attrs, unique) = {
+        let index = rel
+            .indexes
+            .iter()
+            .find(|index| index.name == index_name)
+            .ok_or_else(|| internal("catalog index"))?;
+        if index.clustered {
+            return Err(internal("catalog index"));
+        }
+        (index.attrs.clone(), index.unique)
+    };
+    for tuple in &tuples {
+        let slots = tuple.values();
+        let key = encode_tuple_key(&secondary_key(&rel, &attrs, unique, slots)?)?;
+        let clustered = encode_tuple_key(&clustered_values(&rel, slots)?)?;
+        let root = index_root(&rel, index_name)?;
+        let new_root = btree::insert_unique(pager, root, &key, &clustered)?;
+        persist_root(pager, &mut rel, index_name, new_root)?;
+    }
+    Ok(())
+}
+
 /// Insert one tuple and maintain every secondary index. A duplicate key writes nothing.
 pub(crate) fn insert_tuple<S: Storage>(
     pager: &mut Pager<S>,

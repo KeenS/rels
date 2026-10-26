@@ -30,7 +30,7 @@ use crate::value::{Heading, Ident, Tuple, TypeRef, Value};
 
 use super::bootstrap::{catalog_delete_row, catalog_rows, catalog_write};
 use super::layout::spell_type;
-use super::mutate::{IndexSpec, create_base};
+use super::mutate::{IndexSpec, backfill_index, create_base};
 
 const TYPE_TABLES: [&str; 6] = [
     "sys.ScalarTypes",
@@ -382,7 +382,8 @@ fn execute_index<S: Storage>(
             .checked_add(1)
             .ok_or_else(|| internal("catalog id"))?;
         bump_version(header)
-    })
+    })?;
+    backfill_index(pager, name.as_str())
 }
 
 fn execute_constraint<S: Storage>(

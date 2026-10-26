@@ -4145,4 +4145,47 @@ mod tests {
         bytes[80] ^= 0xff;
         std::fs::write(path, bytes).expect("flip");
     }
+
+    #[test]
+    fn a_secondary_equality_matches_the_index_probe() {
+        let (_tmp, mut db) = fresh();
+        exec(
+            &mut db,
+            "RELATION R { a Int, b Int } { KEY { a, b } };
+             INDEX r_b ON R { b };
+             INSERT R RELATION {
+               TUPLE { a 1, b 10 },
+               TUPLE { a 2, b 10 },
+               TUPLE { a 2, b 20 }
+             };",
+        );
+        let mut txn = db.begin().expect("begin");
+        let probed = txn.probe("r_b", &[Value::Int(20)]).expect("probe");
+        let queried = txn
+            .query("R WHERE b = 20")
+            .expect("query")
+            .collect()
+            .expect("rows");
+        assert_eq!(probed.len(), 1, "probe {probed:?}");
+        assert_eq!(queried.len(), 1, "query {queried:?}");
+        txn.rollback().expect("end");
+
+        exec(
+            &mut db,
+            "RELATION Q { a Int, b Int } { KEY { a, b } };
+             INSERT Q RELATION { TUPLE { a 2, b 20 }, TUPLE { a 3, b 30 } };
+             INDEX q_b ON Q { b };",
+        );
+        let mut txn = db.begin().expect("begin");
+        assert_eq!(
+            txn.query("Q WHERE b = 20")
+                .expect("late index")
+                .collect()
+                .expect("rows")
+                .len(),
+            1
+        );
+        assert_eq!(txn.probe("q_b", &[Value::Int(30)]).expect("probe").len(), 1);
+        txn.rollback().expect("end");
+    }
 }
