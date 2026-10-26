@@ -606,6 +606,64 @@ fn the_cli_splits_strings_stops_on_the_first_error_and_rejects_a_bad_invocation(
     assert!(!stdout(&bare).contains("a;b"), "{}", stdout(&bare));
 }
 
+#[test]
+fn the_shell_continues_a_statement_and_quits_on_a_dot_command() {
+    let tmp = Temp::new();
+    let path = tmp.path("shell.rels");
+    {
+        let db = created(&path);
+        db.close().expect("close");
+    }
+    let path = path.to_str().expect("utf8");
+
+    let mut started = Command::new(env!("CARGO_BIN_EXE_rels"))
+        .args(["shell", "--db", path])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn");
+    {
+        use std::io::Write;
+        started
+            .stdin
+            .take()
+            .expect("stdin")
+            .write_all(
+                b"RELATION T {\n  id INT\n} { KEY { id } };\n\
+                  INSERT T RELATION {\n  TUPLE { id 7 }\n};\n\
+                  .quit\n\
+                  T;\n",
+            )
+            .expect("write");
+    }
+    let started = started.wait_with_output().expect("wait");
+    assert_eq!(started.status.code(), Some(0), "{}", stderr(&started));
+    assert!(!stdout(&started).contains("TUPLE"), "{}", stdout(&started));
+    assert!(!stderr(&started).contains("rels>"), "{}", stderr(&started));
+
+    let mut queried = Command::new(env!("CARGO_BIN_EXE_rels"))
+        .args(["shell", "--db", path])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn");
+    {
+        use std::io::Write;
+        queried
+            .stdin
+            .take()
+            .expect("stdin")
+            .write_all(b".help\nT;\n")
+            .expect("write");
+    }
+    let queried = queried.wait_with_output().expect("wait");
+    assert_eq!(queried.status.code(), Some(0), "{}", stderr(&queried));
+    assert!(stdout(&queried).contains('7'), "{}", stdout(&queried));
+    assert!(stderr(&queried).contains(".quit"), "{}", stderr(&queried));
+}
+
 fn run(args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_rels"))
         .args(args)
