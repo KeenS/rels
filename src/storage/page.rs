@@ -421,4 +421,26 @@ mod tests {
             ErrorKind::Type
         ));
     }
+
+    #[test]
+    fn random_pages_fail_closed_or_decode_without_panicking() {
+        let mut state = 0xA5A5_1234u32;
+        let mut next = || {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (state >> 16) as u8
+        };
+        assert!(Page0::decode(&[]).is_err());
+        assert!(verify(0, &[]).is_err());
+        assert!(Page0::decode(&[0, 1, 2, 3]).is_err());
+        for _ in 0..64 {
+            let mut page = vec![0u8; 4096];
+            for byte in &mut page {
+                *byte = next();
+            }
+            let _ = Page0::decode(&page);
+            let _ = verify(0, &page);
+            seal(0, &mut page).expect("seal");
+            let _ = Page0::decode(&page);
+        }
+    }
 }

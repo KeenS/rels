@@ -1,0 +1,620 @@
+//! Public-API behavior past the suppliers pin: algebra, writers, parameters, and the CLI.
+
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use rels::ast::{Program, Statement};
+use rels::{
+    ConstraintKind, Database, ErrorKind, LimitKind, OpenOptions, Outcome, RelationValue, Value,
+};
+
+static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+struct Temp(PathBuf);
+
+impl Temp {
+    fn new() -> Self {
+        let n = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!("rels-behavior-{}-{n}", std::process::id()));
+        std::fs::create_dir_all(&path).expect("temp dir");
+        Self(path)
+    }
+
+    fn path(&self, name: &str) -> PathBuf {
+        self.0.join(name)
+    }
+}
+
+impl Drop for Temp {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn created(path: &Path) -> Database {
+    Database::open(
+        path,
+        OpenOptions {
+            create: true,
+            ..OpenOptions::default()
+        },
+    )
+    .expect("create")
+}
+
+fn script(db: &mut Database, src: &str) {
+    db.execute_script(src)
+        .unwrap_or_else(|err| panic!("{src}: {err}"));
+}
+
+fn rel(db: &mut Database, src: &str) -> RelationValue {
+    let outcomes = db
+        .execute_script(src)
+        .unwrap_or_else(|err| panic!("{src}: {err}"));
+    match outcomes.as_slice() {
+        [Outcome::Relation(relation)] => relation.clone(),
+        other => panic!("{src}: {other:?}"),
+    }
+}
+
+fn fail(db: &mut Database, src: &str) -> rels::Error {
+    db.execute_script(src)
+        .expect_err(&format!("{src} should fail"))
+}
+
+const ALGEBRA: &str = r#"
+RELATION R { a Int, b Int } { KEY { a, b } };
+RELATION S { a Int, c Int } { KEY { a, c } };
+RELATION T { b Int, d Int } { KEY { b } };
+RELATION E { a Int, b Int } { KEY { a, b } };
+INSERT R RELATION {
+  TUPLE { a 1, b 10 },
+  TUPLE { a 2, b 10 },
+  TUPLE { a 2, b 20 }
+};
+INSERT S RELATION {
+  TUPLE { a 2, c 7 },
+  TUPLE { a 4, c 8 }
+};
+INSERT T RELATION { TUPLE { b 10, d 1 } };
+INDEX r_b ON R { b };
+"#;
+
+#[test]
+fn algebra_identities_hold_for_a_stored_fixture() {
+    let tmp = Temp::new();
+    let mut db = created(&tmp.path("a.rels"));
+    script(&mut db, ALGEBRA);
+    let r = rel(&mut db, "R;");
+
+    assert_eq!(rel(&mut db, "R UNION R;"), r);
+    assert_eq!(rel(&mut db, "R INTERSECT R;"), r);
+    let cleared = rel(&mut db, "R MINUS R;");
+    assert!(cleared.is_empty());
+    assert_eq!(cleared.heading(), r.heading());
+    assert_eq!(rel(&mut db, "R JOIN TABLE_DEE;"), r);
+    let dummed = rel(&mut db, "R JOIN TABLE_DUM;");
+    assert!(dummed.is_empty());
+    assert_eq!(dummed.heading(), r.heading());
+    assert_eq!(rel(&mut db, "R JOIN S;"), rel(&mut db, "S JOIN R;"));
+    assert_eq!(
+        rel(&mut db, "(R JOIN S) JOIN T;"),
+        rel(&mut db, "R JOIN (S JOIN T);")
+    );
+    assert_eq!(rel(&mut db, "R { a } { a };"), rel(&mut db, "R { a };"));
+    assert_eq!(rel(&mut db, "R { ALL BUT b };"), rel(&mut db, "R { a };"));
+    assert_eq!(rel(&mut db, "(R MATCHING S) UNION (R NOT MATCHING S);"), r);
+    assert!(rel(&mut db, "(R MATCHING S) INTERSECT (R NOT MATCHING S);").is_empty());
+    assert_eq!(
+        rel(&mut db, "R WHERE a >= 1 AND a <= 2;"),
+        rel(&mut db, "R WHERE a >= 1 WHERE a <= 2;")
+    );
+    assert_eq!(rel(&mut db, "R WHERE b = 20;").len(), 1);
+    assert_eq!(
+        rel(&mut db, "R WHERE a = 1 OR b = 20;"),
+        rel(&mut db, "(R WHERE a = 1) UNION (R WHERE b = 20);")
+    );
+    assert_eq!(
+        rel(&mut db, "R WHERE NOT (a = 2);"),
+        rel(&mut db, "R MINUS (R WHERE a = 2);")
+    );
+    assert_eq!(
+        rel(&mut db, "R EXTEND { n := a } EXTEND { m := n };"),
+        rel(&mut db, "R EXTEND { n := a, m := a };")
+    );
+    assert_eq!(
+        fail(&mut db, "R EXTEND { n := a, m := n };").kind,
+        ErrorKind::Type
+    );
+    assert_eq!(
+        rel(&mut db, "SUMMARIZE R BY { a } : { n := COUNT() };"),
+        rel(
+            &mut db,
+            "RELATION { a Int, n Int } { TUPLE { a 1, n 1 }, TUPLE { a 2, n 2 } };"
+        )
+    );
+    assert_eq!(
+        rel(&mut db, "SUMMARIZE R : { n := COUNT() };"),
+        rel(&mut db, "RELATION { n Int } { TUPLE { n 3 } };")
+    );
+    assert_eq!(
+        rel(&mut db, "SUMMARIZE E : { n := COUNT() };"),
+        rel(&mut db, "RELATION { n Int } { TUPLE { n 0 } };")
+    );
+    assert_eq!(rel(&mut db, "R GROUP { b } AS g UNGROUP g;"), r);
+    assert_eq!(rel(&mut db, "R WRAP { b } AS t UNWRAP t;"), r);
+    assert_eq!(
+        rel(&mut db, "WITH w := R : w { a };"),
+        rel(&mut db, "R { a };")
+    );
+    assert!(rel(&mut db, "E EXTEND { x := 1 / 0 };").is_empty());
+    assert_eq!(
+        fail(&mut db, "(R EXTEND { x := 1 / 0 }) JOIN TABLE_DUM;").kind,
+        ErrorKind::Arithmetic
+    );
+    assert!(rel(&mut db, "R WHERE FALSE AND 1 / 0 = 1;").is_empty());
+    assert_eq!(rel(&mut db, "R WHERE TRUE OR 1 / 0 = 1;"), r);
+    assert_eq!(rel(&mut db, "R WHERE a = 1 AND b = 10;").len(), 1);
+    assert_eq!(rel(&mut db, "R WHERE a >= 2 AND a < 3;").len(), 2);
+    assert_eq!(rel(&mut db, "R WHERE b = 10;").len(), 2);
+    let plan = rel(&mut db, "EXPLAIN R WHERE a = 1 AND b = 10;");
+    assert!(
+        plan.iter().any(|tuple| {
+            matches!(tuple.values().get(2), Some(Value::Text(op)) if op == "IndexLookup")
+        }),
+        "{plan:?}"
+    );
+    assert_eq!(
+        fail(&mut db, "EXPLAIN CHECK DATABASE;").kind,
+        ErrorKind::Unsupported("explain")
+    );
+    drop(db);
+}
+
+#[test]
+fn writers_count_rows_and_a_fault_keeps_the_old_tuples() {
+    let tmp = Temp::new();
+    let mut db = created(&tmp.path("w.rels"));
+    script(
+        &mut db,
+        "RELATION S { id Int, city Text } { KEY { id } };
+         INSERT S RELATION { TUPLE { id 1, city \"a\" }, TUPLE { id 2, city \"b\" } };",
+    );
+    assert_eq!(
+        db.execute_script("DELETE S WHERE id = 1;").expect("delete"),
+        vec![Outcome::Ack { rows_written: 1 }]
+    );
+    assert_eq!(rel(&mut db, "S { id };").len(), 1);
+    assert_eq!(
+        db.execute_script("UPDATE S WHERE id = 2 ( city := \"z\" );")
+            .expect("update"),
+        vec![Outcome::Ack { rows_written: 1 }]
+    );
+    assert_eq!(
+        rel(&mut db, "S;"),
+        rel(
+            &mut db,
+            "RELATION { id Int, city Text } { TUPLE { id 2, city \"z\" } };"
+        )
+    );
+    assert_eq!(
+        db.execute_script("UPDATE S ( id := 3 - id, city := city );")
+            .expect("swap"),
+        vec![Outcome::Ack { rows_written: 2 }]
+    );
+    assert_eq!(
+        rel(&mut db, "S { id };"),
+        rel(&mut db, "RELATION { id Int } { TUPLE { id 1 } };")
+    );
+    let before = rel(&mut db, "S;");
+    assert!(matches!(
+        fail(
+            &mut db,
+            "INSERT S RELATION { TUPLE { id 1, city \"no\" } };"
+        )
+        .kind,
+        ErrorKind::Constraint {
+            kind: ConstraintKind::Key,
+            ..
+        }
+    ));
+    assert_eq!(
+        fail(&mut db, "UPDATE S ( id := 1 / 0 );").kind,
+        ErrorKind::Arithmetic
+    );
+    assert_eq!(rel(&mut db, "S;"), before);
+    assert_eq!(
+        db.execute_script("S := S UNION S;").expect("union"),
+        vec![Outcome::Ack { rows_written: 0 }]
+    );
+    assert_eq!(
+        db.execute_script("S := S MINUS S;").expect("clear"),
+        vec![Outcome::Ack { rows_written: 1 }]
+    );
+    assert!(rel(&mut db, "S;").is_empty());
+    drop(db);
+}
+
+#[test]
+fn a_failed_script_rolls_back_and_an_open_transaction_keeps_the_first_statement() {
+    let tmp = Temp::new();
+    let path = tmp.path("k.rels");
+    let mut db = created(&path);
+    script(
+        &mut db,
+        "RELATION S { id Int } { KEY { id } };
+         INSERT S RELATION { TUPLE { id 1 } };",
+    );
+    let src = "INSERT S RELATION { TUPLE { id 2 } };
+               INSERT S RELATION { TUPLE { id 1 } };";
+    assert!(matches!(
+        fail(&mut db, src).kind,
+        ErrorKind::Constraint {
+            kind: ConstraintKind::Key,
+            ..
+        }
+    ));
+    assert_eq!(rel(&mut db, "S;").len(), 1);
+
+    let mut txn = db.begin().expect("begin");
+    txn.execute_script(src).expect_err("key");
+    assert_eq!(
+        txn.query("S")
+            .expect("query")
+            .collect()
+            .expect("rows")
+            .len(),
+        2
+    );
+    txn.rollback().expect("rollback");
+    assert_eq!(rel(&mut db, "S;").len(), 1);
+
+    db.transaction(|txn| {
+        let err = txn.execute_script(src).expect_err("key");
+        assert!(matches!(
+            err.kind,
+            ErrorKind::Constraint {
+                kind: ConstraintKind::Key,
+                ..
+            }
+        ));
+        Ok(())
+    })
+    .expect("commit the first insert");
+    assert_eq!(rel(&mut db, "S;").len(), 2);
+    drop(db);
+}
+
+#[test]
+fn scalars_sums_and_options_roundtrip_and_skip_the_unselected_arm() {
+    let tmp = Temp::new();
+    let mut db = created(&tmp.path("v.rels"));
+    script(
+        &mut db,
+        r#"
+        TYPE Qty POSSREP { INT } CONSTRAINT value > 0;
+        TYPE Shape UNION { Circle { radius Int }, Point };
+        RELATION Q { q Qty } { KEY { q } };
+        RELATION G { id Int, shape Shape } { KEY { id } };
+        RELATION O { id Int, v Option<Int> } { KEY { id } };
+        RELATION B { id Int, blob Bytes, ok Bool, note Text } { KEY { id } };
+        RELATION M { id Int } { KEY { id } };
+        RELATION D { id Int, amount DEC(10,2) } { KEY { id } };
+        INSERT Q RELATION { TUPLE { q Qty(3) } };
+        INSERT G RELATION {
+          TUPLE { id 1, shape Shape::Circle { radius 3 } },
+          TUPLE { id 2, shape Shape::Point }
+        };
+        INSERT O RELATION {
+          TUPLE { id 1, v Option<Int>::None },
+          TUPLE { id 2, v Option<Int>::Some { value 4 } }
+        };
+        INSERT B RELATION { TUPLE { id 1, blob X'DEAD', ok TRUE, note "a;b\"c" } };
+        INSERT M RELATION { TUPLE { id -9223372036854775807 - 1 } };
+        INSERT D RELATION {
+          TUPLE { id 1, amount CAST(12345 AS DEC(10,2)) / CAST(100 AS DEC(10,2)) }
+        };
+        "#,
+    );
+    assert!(matches!(
+        fail(&mut db, "INSERT Q RELATION { TUPLE { q Qty(0) } };").kind,
+        ErrorKind::Constraint {
+            kind: ConstraintKind::Type,
+            ..
+        }
+    ));
+    assert_eq!(rel(&mut db, "Q;").len(), 1);
+    assert_eq!(
+        rel(
+            &mut db,
+            "(G WHERE id = 1) WHERE CASE shape WHEN Shape::Circle { radius } THEN radius = 3 WHEN Shape::Point THEN 1 / 0 = 1 END;"
+        )
+        .len(),
+        1
+    );
+    assert_eq!(
+        rel(
+            &mut db,
+            "(G WHERE id = 2) WHERE CASE shape WHEN Shape::Point THEN TRUE WHEN Shape::Circle { radius } THEN 1 / 0 = 1 END;"
+        )
+        .len(),
+        1
+    );
+    assert_eq!(rel(&mut db, "O WHERE v IS Option<Int>::Some;").len(), 1);
+    assert_eq!(rel(&mut db, "O WHERE v IS Option<Int>::None;").len(), 1);
+    let stored = rel(&mut db, "B;");
+    let tuple = stored.iter().next().expect("row");
+    assert_eq!(
+        tuple.values(),
+        &[
+            Value::Int(1),
+            Value::Bytes(vec![0xDE, 0xAD]),
+            Value::Bool(true),
+            Value::Text("a;b\"c".into()),
+        ]
+    );
+    let min = rel(&mut db, "M;").iter().next().expect("min").values()[0].clone();
+    assert_eq!(min, Value::Int(i64::MIN));
+    assert_eq!(
+        rel(&mut db, "M WHERE id = -9223372036854775807 - 1;").len(),
+        1
+    );
+    assert_eq!(
+        rel(
+            &mut db,
+            "D WHERE amount = CAST(12345 AS DEC(10,2)) / CAST(100 AS DEC(10,2));"
+        )
+        .len(),
+        1
+    );
+    drop(db);
+}
+
+#[test]
+fn parameters_fuel_cancel_and_read_only_follow_the_public_contract() {
+    let tmp = Temp::new();
+    let path = tmp.path("p.rels");
+    let mut db = created(&path);
+    script(
+        &mut db,
+        "RELATION S { id Int, city Text } { KEY { id } };
+         INSERT S RELATION { TUPLE { id 1, city \"a\" }, TUPLE { id 2, city \"b\" } };",
+    );
+    let program = Program::parse("S WHERE id = $1;").expect("parse");
+    let Statement::Expr(expr) = &program.statements[0] else {
+        panic!("query");
+    };
+    let mut txn = db.begin().expect("begin");
+    let prepared = txn.prepare_query(expr).expect("prepare");
+    match txn.execute(&prepared, &[Value::Int(2)]).expect("run") {
+        Outcome::Relation(relation) => assert_eq!(relation.len(), 1),
+        other => panic!("{other:?}"),
+    }
+    let wrong = txn
+        .execute(&prepared, &[Value::Text("a".into())])
+        .expect_err("type");
+    assert_eq!(wrong.kind, ErrorKind::Type);
+    assert!(wrong.message.contains("wrong type"), "{}", wrong.message);
+    let count = txn.execute(&prepared, &[]).expect_err("count");
+    assert!(
+        count.message.contains("parameter count"),
+        "{}",
+        count.message
+    );
+    let ambiguous = Program::parse("S WHERE id = $1 + 1;").expect("parse");
+    let err = match txn.prepare(&ambiguous.statements[0]) {
+        Ok(_) => panic!("ambiguous parameter was prepared"),
+        Err(err) => err,
+    };
+    assert!(err.message.contains("ambiguous"), "{}", err.message);
+    let conflict = Program::parse("S WHERE id = $1 AND city = $1;").expect("parse");
+    let err = match txn.prepare(&conflict.statements[0]) {
+        Ok(_) => panic!("conflicting parameter was prepared"),
+        Err(err) => err,
+    };
+    assert!(err.message.contains("conflicting"), "{}", err.message);
+    txn.rollback().expect("end");
+
+    let token = db.cancel_handle();
+    let mut txn = db.begin().expect("begin");
+    let mut cursor = txn.query("S").expect("query");
+    assert!(cursor.next().expect("row").is_some());
+    token.cancel();
+    assert_eq!(cursor.next().expect_err("aborted").kind, ErrorKind::Aborted);
+    drop(cursor);
+    txn.rollback().expect("end");
+    db.close().expect("close");
+
+    let fuel_path = tmp.path("fuel.rels");
+    {
+        let mut seeded = created(&fuel_path);
+        script(
+            &mut seeded,
+            "RELATION S { id Int } { KEY { id } };
+             INSERT S RELATION { TUPLE { id 1 }, TUPLE { id 2 }, TUPLE { id 3 } };",
+        );
+        seeded.close().expect("close");
+    }
+    let mut limited = Database::open(
+        &fuel_path,
+        OpenOptions {
+            fuel: 2,
+            ..OpenOptions::default()
+        },
+    )
+    .expect("fuel");
+    assert_eq!(
+        fail(&mut limited, "S;").kind,
+        ErrorKind::Limits(LimitKind::Fuel)
+    );
+    limited.close().expect("close");
+
+    let mut db = Database::open(
+        &path,
+        OpenOptions {
+            read_only: true,
+            ..OpenOptions::default()
+        },
+    )
+    .expect("read");
+    assert_eq!(rel(&mut db, "S;").len(), 2);
+    assert_eq!(rel(&mut db, "CHECK DATABASE;").len(), 0);
+    assert_eq!(
+        fail(&mut db, "INSERT S RELATION { TUPLE { id 3, city \"c\" } };").kind,
+        ErrorKind::Unsupported("read-only")
+    );
+    assert_eq!(
+        db.checkpoint().expect_err("checkpoint").kind,
+        ErrorKind::Unsupported("read-only")
+    );
+    drop(db);
+}
+
+#[test]
+fn dump_skips_user_version_and_format_relation_roundtrips_a_flat_result() {
+    let tmp = Temp::new();
+    let mut db = created(&tmp.path("d.rels"));
+    script(
+        &mut db,
+        "SET USER_VERSION 4;
+         RELATION E { id Int } { KEY { id } };
+         RELATION R { id Int, city Text } { KEY { id } };
+         INSERT R RELATION { TUPLE { id 1, city \"London\" } };",
+    );
+    let dumped = db.dump().expect("dump");
+    assert!(dumped.contains("RELATION E"), "{dumped}");
+    assert!(dumped.contains("E :="), "{dumped}");
+    assert!(!dumped.contains("USER_VERSION"), "{dumped}");
+    let flat = rel(&mut db, "R { city };");
+    let literal = db.format_relation(&flat).expect("format");
+    assert_eq!(rel(&mut db, &format!("{literal};")), flat);
+    let dee = rel(&mut db, "TABLE_DEE;");
+    assert_eq!(db.format_relation(&dee).expect("dee"), "TABLE_DEE");
+    let grouped = rel(&mut db, "R GROUP { city } AS g;");
+    let err = db.format_relation(&grouped).expect_err("nested");
+    assert_eq!(err.kind, ErrorKind::Unsupported("dump"));
+    assert!(err.message.contains("tuple or relation"), "{}", err.message);
+    drop(db);
+
+    let mut empty = created(&tmp.path("empty.rels"));
+    assert_eq!(empty.dump().expect("empty"), "");
+    empty.close().expect("close");
+}
+
+#[test]
+fn the_cli_splits_strings_stops_on_the_first_error_and_rejects_a_bad_invocation() {
+    let tmp = Temp::new();
+    let path = tmp.path("c.rels");
+    {
+        let mut db = created(&path);
+        script(
+            &mut db,
+            r#"RELATION Q { note Text } { KEY { note } };
+               INSERT Q RELATION { TUPLE { note "a;b" } };"#,
+        );
+        db.close().expect("close");
+    }
+    let path = path.to_str().expect("utf8");
+
+    let usage = run(&["exec"]);
+    assert_eq!(usage.status.code(), Some(2));
+    assert!(stderr(&usage).contains("usage"));
+    let bare = run(&["dump"]);
+    assert_eq!(bare.status.code(), Some(2));
+
+    let empty_db = tmp.path("empty.rels");
+    {
+        let db = created(&empty_db);
+        db.close().expect("close");
+    }
+    let dumped = run(&["dump", "--db", empty_db.to_str().expect("utf8")]);
+    assert_eq!(dumped.status.code(), Some(0), "{}", stderr(&dumped));
+    assert!(stdout(&dumped).is_empty(), "{}", stdout(&dumped));
+
+    let inserted = run(&[
+        "exec",
+        "--db",
+        path,
+        r#"INSERT Q RELATION { TUPLE { note "c" } };"#,
+    ]);
+    assert_eq!(inserted.status.code(), Some(0), "{}", stderr(&inserted));
+    assert!(stdout(&inserted).is_empty(), "{}", stdout(&inserted));
+
+    let mut shelled = Command::new(env!("CARGO_BIN_EXE_rels"))
+        .args(["shell", "--db", path])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn");
+    {
+        use std::io::Write;
+        shelled
+            .stdin
+            .take()
+            .expect("stdin")
+            .write_all(b"Q WHERE note = \"a;b\";\n")
+            .expect("write");
+    }
+    let shelled = shelled.wait_with_output().expect("wait");
+    assert_eq!(shelled.status.code(), Some(0), "{}", stderr(&shelled));
+    assert!(stdout(&shelled).contains("a;b"), "{}", stdout(&shelled));
+
+    let mut stopped = Command::new(env!("CARGO_BIN_EXE_rels"))
+        .args(["shell", "--db", path])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn");
+    {
+        use std::io::Write;
+        stopped
+            .stdin
+            .take()
+            .expect("stdin")
+            .write_all(b"NOPE;\nQ;\n")
+            .expect("write");
+    }
+    let stopped = stopped.wait_with_output().expect("wait");
+    assert_eq!(stopped.status.code(), Some(1), "{}", stderr(&stopped));
+    assert!(
+        stderr(&stopped).starts_with("rels:"),
+        "{}",
+        stderr(&stopped)
+    );
+    assert!(!stdout(&stopped).contains("a;b"), "{}", stdout(&stopped));
+
+    let mut bare = Command::new(env!("CARGO_BIN_EXE_rels"))
+        .args(["shell", "--db", path])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn");
+    {
+        use std::io::Write;
+        bare.stdin
+            .take()
+            .expect("stdin")
+            .write_all(b"Q")
+            .expect("write");
+    }
+    let bare = bare.wait_with_output().expect("wait");
+    assert_eq!(bare.status.code(), Some(1), "{}", stderr(&bare));
+    assert!(!stdout(&bare).contains("a;b"), "{}", stdout(&bare));
+}
+
+fn run(args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_rels"))
+        .args(args)
+        .output()
+        .expect("run")
+}
+fn stdout(output: &Output) -> String {
+    String::from_utf8(output.stdout.clone()).expect("utf8")
+}
+fn stderr(output: &Output) -> String {
+    String::from_utf8(output.stderr.clone()).expect("utf8")
+}

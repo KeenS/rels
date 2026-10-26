@@ -4188,4 +4188,194 @@ mod tests {
         assert_eq!(txn.probe("q_b", &[Value::Int(30)]).expect("probe").len(), 1);
         txn.rollback().expect("end");
     }
+
+    /// The interpreter generator, run against a `SyncMode::Off` database.
+    #[test]
+    fn generated_identities_match_the_interpreter() {
+        for seed in [1_u64, 7, 11, 42] {
+            let mut rng = SplitMix(seed);
+            for _ in 0..4 {
+                let tmp = TempDir::new();
+                let mut db = Database::open(
+                    tmp.0.join("gen.rels"),
+                    OpenOptions {
+                        create: true,
+                        sync: SyncMode::Off,
+                        ..OpenOptions::default()
+                    },
+                )
+                .expect("create");
+                let r = gen_ints(&mut rng);
+                let s = gen_ints(&mut rng);
+                let t = gen_ints(&mut rng);
+                install_ints(&mut db, "r", &r);
+                install_ints(&mut db, "s", &s);
+                install_ints(&mut db, "t", &t);
+                let types = load_type_env(&mut db.pager).expect("types");
+                let mut env = Env::with_types(types);
+                env.insert_rel("r", r.clone()).expect("r");
+                env.insert_rel("s", s.clone()).expect("s");
+                env.insert_rel("t", t.clone()).expect("t");
+                let mut txn = db.begin().expect("begin");
+
+                let union = agree(&mut txn, &mut env, "r UNION r");
+                assert_eq!(union, r);
+                let cleared = agree(&mut txn, &mut env, "r MINUS r");
+                assert!(cleared.is_empty());
+                assert_eq!(cleared.heading(), r.heading());
+                assert_eq!(agree(&mut txn, &mut env, "r JOIN TABLE_DEE"), r);
+                assert!(agree(&mut txn, &mut env, "r JOIN TABLE_DUM").is_empty());
+                assert_eq!(
+                    agree(&mut txn, &mut env, "r JOIN s"),
+                    agree(&mut txn, &mut env, "s JOIN r")
+                );
+                assert_eq!(
+                    agree(&mut txn, &mut env, "(r JOIN s) JOIN t"),
+                    agree(&mut txn, &mut env, "r JOIN (s JOIN t)")
+                );
+                let name = r.heading().attrs()[0].name.as_str();
+                let projected = format!("r {{ {name} }}");
+                assert_eq!(
+                    agree(&mut txn, &mut env, &projected),
+                    agree(&mut txn, &mut env, &format!("{projected} {{ {name} }}"))
+                );
+                assert_eq!(
+                    agree(
+                        &mut txn,
+                        &mut env,
+                        "(r MATCHING s) UNION (r NOT MATCHING s)"
+                    ),
+                    r
+                );
+                assert!(
+                    agree(
+                        &mut txn,
+                        &mut env,
+                        "(r MATCHING s) INTERSECT (r NOT MATCHING s)"
+                    )
+                    .is_empty()
+                );
+                if r.heading() == s.heading() {
+                    agree(&mut txn, &mut env, "r INTERSECT s");
+                    agree(&mut txn, &mut env, "r MINUS s");
+                } else if !shares(&r, &s) {
+                    agree(&mut txn, &mut env, "r TIMES s");
+                }
+                agree(&mut txn, &mut env, "SUMMARIZE r : { n := COUNT() }");
+                agree(&mut txn, &mut env, &format!("r GROUP {{ {name} }} AS g"));
+                agree(
+                    &mut txn,
+                    &mut env,
+                    &format!("r GROUP {{ {name} }} AS g UNGROUP g"),
+                );
+                if r.heading().get(&Ident::new("a").expect("a")).is_some() {
+                    assert_eq!(
+                        agree(&mut txn, &mut env, "r WHERE a >= 1 AND a <= 2"),
+                        agree(&mut txn, &mut env, "r WHERE a >= 1 WHERE a <= 2")
+                    );
+                    agree(&mut txn, &mut env, "r WHERE a = 1 OR a = 2");
+                    agree(&mut txn, &mut env, "r WHERE NOT (a = 1)");
+                    agree(&mut txn, &mut env, "r EXTEND { n := a } EXTEND { m := n }");
+                    if r.is_empty() {
+                        assert!(agree(&mut txn, &mut env, "r EXTEND { x := 1 / 0 }").is_empty());
+                    } else {
+                        agree_outcome(&mut txn, &mut env, "r EXTEND { x := 1 / 0 }");
+                    }
+                }
+                txn.rollback().expect("end");
+            }
+        }
+    }
+
+    struct SplitMix(u64);
+
+    impl SplitMix {
+        fn next(&mut self) -> u64 {
+            self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = self.0;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^ (z >> 31)
+        }
+
+        fn below(&mut self, n: usize) -> usize {
+            (self.next() as usize) % n
+        }
+    }
+
+    fn gen_ints(rng: &mut SplitMix) -> RelationValue {
+        let mask = rng.below(7) + 1;
+        let mut names = Vec::new();
+        for (index, name) in ["a", "b", "c"].into_iter().enumerate() {
+            if mask & (1 << index) != 0 {
+                names.push(name);
+            }
+        }
+        let mut rows = Vec::new();
+        for _ in 0..rng.below(7) {
+            rows.push(
+                (0..names.len())
+                    .map(|_| rng.below(4) as i64)
+                    .collect::<Vec<_>>(),
+            );
+        }
+        RelationValue::try_new(
+            heading(
+                names
+                    .iter()
+                    .map(|name| (*name, int_ty()))
+                    .collect::<Vec<_>>(),
+            ),
+            rows.into_iter().map(|row: Vec<i64>| {
+                Tuple::new(row.into_iter().map(Value::Int).collect::<Vec<_>>())
+            }),
+        )
+        .expect("relation")
+    }
+
+    fn shares(left: &RelationValue, right: &RelationValue) -> bool {
+        left.heading()
+            .attrs()
+            .iter()
+            .any(|attr| right.heading().get(&attr.name).is_some())
+    }
+
+    fn install_ints(db: &mut Database, name: &str, relation: &RelationValue) {
+        let cols: Vec<_> = relation
+            .heading()
+            .attrs()
+            .iter()
+            .map(|attr| attr.name.as_str().to_owned())
+            .collect();
+        let listed = cols.join(", ");
+        let typed = cols
+            .iter()
+            .map(|col| format!("{col} Int"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let mut tuples = Vec::new();
+        for tuple in relation.iter() {
+            let fields = cols
+                .iter()
+                .zip(tuple.values())
+                .map(|(col, value)| {
+                    let Value::Int(n) = value else {
+                        panic!("int");
+                    };
+                    format!("{col} {n}")
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            tuples.push(format!("TUPLE {{ {fields} }}"));
+        }
+        let insert = if tuples.is_empty() {
+            String::new()
+        } else {
+            format!("INSERT {name} RELATION {{ {} }};", tuples.join(", "))
+        };
+        exec(
+            db,
+            &format!("RELATION {name} {{ {typed} }} {{ KEY {{ {listed} }} }};{insert}"),
+        );
+    }
 }

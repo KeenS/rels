@@ -2143,8 +2143,8 @@ VIEW v AS S WHERE status >= $1 AND city = :city;
         assert!(Program::parse(&format!("{deep};")).is_err());
 
         let mut state = 0x1234_5678u32;
-        for _ in 0..80 {
-            let mut bytes = [0u8; 48];
+        for n in 0..2_048 {
+            let mut bytes = vec![0u8; (n % 64) + 1];
             for byte in &mut bytes {
                 state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
                 *byte = (state >> 16) as u8;
