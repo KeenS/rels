@@ -6,28 +6,14 @@ This tutorial is one session at the shell. The rules, the grammar, and the limit
 
 ## Open a shell
 
-The shell opens an existing file. Create the file before the first prompt:
-
-```rust
-use rels::{Database, OpenOptions};
-
-fn main() -> rels::Result<()> {
-    Database::open(
-        "learn.rels",
-        OpenOptions {
-            create: true,
-            ..OpenOptions::default()
-        },
-    )?;
-    Ok(())
-}
-```
-
-Then:
+Create a database, then start the shell:
 
 ```text
+rels create --db learn.rels
 rels shell --db learn.rels
 ```
+
+`rels create` refuses to replace a file that already exists. A host creates the same file with `Database::open` and `OpenOptions { create: true, ..OpenOptions::default() }`.
 
 `rels> ` starts a statement. `...> ` continues it across lines. A semicolon ends the statement. A semicolon inside a string or a comment is part of the text. Prompts and errors go to stderr. Relation literals go to stdout. The transcripts below show them together, the way they appear on a terminal.
 
@@ -35,7 +21,7 @@ A successful write prints nothing. The next `rels> ` is the shell waiting. A que
 
 A line `rels:` is the shell reporting a failed statement and staying open. The process exits 0 when every statement succeeded. It exits 1 when any statement failed, including when you leave with `.quit`.
 
-Each statement is its own transaction. A later failure leaves the earlier statement committed. `rels exec` takes the whole script as one argument, and `Database::execute_script` does the same. A failure there rolls that whole call back.
+Each statement is its own transaction. A later failure leaves the earlier statement committed. `.begin` holds the following statements in one transaction, `.commit` commits them, and `.rollback` discards them. Leaving the shell while that transaction is open rolls it back. `rels exec` takes the whole script as one argument, and `Database::execute_script` does the same. A failure there rolls that whole call back.
 
 `.help` lists the dot commands. `.quit` and `.exit` leave. A dot command is recognized only as a whole line at the start of a statement, with an optional trailing semicolon. In the middle of a continued statement it is source text. The shell keeps no history. The terminal edits the line you are typing.
 
@@ -541,10 +527,13 @@ RELATION { sname Text } { TUPLE { sname "Smith" } }
 
 ## Parameters, check, and the catalog
 
-`$1` is the first parameter. `$0` does not parse. A named parameter `:city` takes the next slot after the highest `$n`, in the order the names first appear. Parameters are scalars. Prepare rejects a parameter whose type is not fixed by the surrounding attribute or by `CAST($1 AS INT)`. The host passes a slice of values in that order. The shell has no place to pass those values, so this spelling is not a session line:
+`$1` is the first parameter. `$0` does not parse. A named parameter `:city` takes the next slot after the highest `$n`, in the order the names first appear. Parameters are scalars. Prepare rejects a parameter whose type is not fixed by the surrounding attribute or by `CAST($1 AS INT)`.
+
+`rels exec` and `rels shell` take those scalars as `--param`. The value is Rel syntax, evaluated in the open catalog, and it is not pasted into the statement. Text keeps its quotes. `$1` is the first `--param`, and `:city` is the next. Inside the shell, `.param` appends one value and `.params clear` drops them.
 
 ```text
-(S WHERE status >= $1 AND city = :city) { sno, sname }
+rels exec --db learn.rels --param 20 --param '"London"' \
+  '(S WHERE status >= $1 AND city = :city) { sno, sname };'
 ```
 
 `CHECK DATABASE` returns `{ kind TEXT, detail TEXT }`. An empty result means the check found nothing. It reports structural faults, an inclusion that has to scan, and a thin index. A distinct index whose counts disagree with its relation is a structural fault. It does not evaluate a general boolean constraint, and it does not repair anything. `shipper` starts from `S.sno`, which is the clustered key, so the inclusion has a leading index.

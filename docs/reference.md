@@ -502,7 +502,7 @@ Built-in type ids below 100 are reserved. `Option` is type id 10.
 | `Limits(Tuples)` | A heading or a tuple has more than 64 attributes |
 | `Unsupported("explain")` | `EXPLAIN` of something other than a query or a write |
 | `Unsupported("qualified attribute")` | `SP.sno`, or a correlated `EXISTS` |
-| `Unsupported("read-only")` | A read-only open was asked to write, commit, checkpoint, or back up |
+| `Unsupported("read-only")` | A read-only open was asked to write, commit, checkpoint, back up, or sync |
 | `SchemaChanged` | A prepared plan was executed after the schema changed |
 | `Aborted` | A cancel token was observed between tuples |
 | `Busy` | The file lock was not acquired |
@@ -513,17 +513,27 @@ Fuel is charged once per produced tuple of a stored scan, a literal, a join, a s
 
 ## Running it
 
-The CLI opens an existing file. It does not create one, and it does not take `--version`.
+The CLI creates and opens a database file. It does not take `--version`. A host cancels a query with `CancelToken` and watches `OpenOptions.observer`. The binary does neither.
 
 ```text
-rels exec --db PATH SCRIPT
-rels check --db PATH
-rels checkpoint --db PATH
-rels dump --db PATH
-rels shell --db PATH
+rels create --db PATH [open]
+rels exec --db PATH [open] [--param SCALAR]... SCRIPT
+rels check --db PATH [open]
+rels checkpoint --db PATH [open]
+rels dump --db PATH [open]
+rels backup --db PATH DEST [open]
+rels sync --db PATH [open]
+rels close --db PATH [open]
+rels shell --db PATH [open] [--param SCALAR]...
 ```
 
-`SCRIPT` is the source text. Relation results print as canonical literals. An acknowledgement prints nothing. `check` prints the result relation and exits 1 when it is non-empty, with no extra error line. `dump` prints a script and adds no extra newline when the script is empty. Usage errors exit 2. Database errors print `rels: ...` and exit 1.
+`open` is zero or more of `--create`, `--read-only`, `--page-size N`, `--sync full|normal|off`, `--busy-timeout MS`, `--buffer-pages N`, `--fuel N`, `--sort-memory BYTES`, `--hash-memory BYTES`, `--overlay-spill BYTES`, `--checkpoint-frames N`, `--allow-symlink`, and `--allow-insecure-permissions`.
+
+`rels create` creates an empty file and refuses one that already exists. `--create` does the same on the other commands. `--page-size` is 4096, 8192, 16384, or 32768, and an existing file must already use that size. `--sync` is `full` (the default), `normal`, or `off`. The other numbers are the fields of `OpenOptions`. A value that is not a number is a usage error. A number the library rejects is a database error.
+
+`SCRIPT` is the source text. Relation results print as canonical literals. An acknowledgement prints nothing. `check` prints the result relation and exits 1 when it is non-empty, with no extra error line. `dump` prints a script and adds no extra newline when the script is empty. `backup` checkpoints, then copies the main file to `DEST` with mode `0o600`. `sync` calls `Database::sync`. `close` calls `Database::close`. Every command that opens a database calls `Database::close` before it exits. Close checkpoints and removes a zero-length log. Usage errors exit 2. Database errors print `rels: ...` and exit 1.
+
+`--param SCALAR` evaluates one Rel scalar in the open catalog and appends it. The text is not pasted into the script. `$1` is the first value. A named parameter takes the next value, in the order the names first appear. Quotes stay part of a text literal: `--param '"London"'`. A query or a write that mentions a parameter is prepared with that list. A statement that does not mention one runs with an empty list, so a script can mix DDL with a parameterized statement. `Txn::prepare` rejects `EXPLAIN`, so a parameter there is not substituted.
 
 ### Shell
 
@@ -533,20 +543,25 @@ When stdin is a terminal, the prompt is `rels> ` at the start of a statement and
 
 When stdin is a pipe, there is no prompt. The shell stops at the first failed statement and exits 1. Later statements in the pipe are not run.
 
-Each statement is its own `execute_script` transaction. An earlier statement stays committed when a later one fails. This is different from passing several statements to one `execute_script` call, which rolls the whole call back.
+Each statement is its own `execute_script` transaction until `.begin`. An earlier statement stays committed when a later one fails. This is different from passing several statements to one `execute_script` call, which rolls the whole call back. `.begin` holds later statements in one transaction. `.commit` commits it and `.rollback` rolls it back. A failed statement inside that transaction restores only that statement. End of input, `.quit`, or a pipe that stops on an error rolls the open transaction back and prints `rels: rolled back the open transaction`.
 
 Dot commands are recognized only as a whole line at the start of a statement. A trailing semicolon is optional.
 
 | Command | Effect |
 | --- | --- |
 | `.help` | Print the short help on stderr |
+| `.begin` | Start a transaction |
+| `.commit` | Commit the open transaction |
+| `.rollback` | Roll back the open transaction |
+| `.param SCALAR` | Evaluate one scalar and append it |
+| `.params clear` | Drop the parameter list |
 | `.quit` | Leave the shell |
 | `.exit` | Leave the shell |
 
-The shell does not keep a history and does not edit lines itself. The terminal's canonical line editing applies to the line being typed. `.help` in the middle of a continued statement is source text, not a command.
+`--param` before the prompt appends to the same list. The shell does not keep a history and does not edit lines itself. The terminal's canonical line editing applies to the line being typed. `.help` in the middle of a continued statement is source text, not a command.
 
 `dump` emits types in dependency order, then empty base relations, then non-clustered indexes whose names are not the synthesized `{relation}_key_N`, then constraints, then one assignment of every base relation, then views. An empty database dumps the empty string. `SET USER_VERSION` is omitted. A decimal scale of 19 or more has no literal (`Unsupported("dump")`). A nested tuple or relation value has no literal either.
 
-Create the file with `Database::open(path, OpenOptions { create: true, ..Default::default() })`. The same text is `Database::execute_script` or `Txn::execute_script`. `OpenOptions` also carries the fuel budget, sort and hash memory, and `SyncMode`. The default sync mode is `Full`.
+The same open options are `OpenOptions` in Rust. `Database::execute_script` and `Txn::execute_script` run a script. Inside an open `Txn`, `Txn::format_relation` prints a value with that transaction's catalog. The default sync mode is `Full`.
 
 The Rust query builder in `rels::builder` builds the same trees as the parser. `RelationValue::sorted` orders tuples for a host. It is not an operator in a script.

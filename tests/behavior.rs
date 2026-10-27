@@ -1,5 +1,6 @@
 //! Public-API behavior past the suppliers pin: algebra, writers, parameters, and the CLI.
 
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -675,4 +676,332 @@ fn stdout(output: &Output) -> String {
 }
 fn stderr(output: &Output) -> String {
     String::from_utf8(output.stderr.clone()).expect("utf8")
+}
+
+fn wal(path: &Path) -> PathBuf {
+    let mut name = path.file_name().expect("name").to_os_string();
+    name.push("-wal");
+    path.with_file_name(name)
+}
+
+#[test]
+fn the_cli_creates_a_database_and_runs_the_file_operations() {
+    let tmp = Temp::new();
+    let path = tmp.path("new.rels");
+    let path_s = path.to_str().expect("utf8");
+    let created = run(&["create", "--db", path_s, "--page-size", "8192"]);
+    assert_eq!(created.status.code(), Some(0), "{}", stderr(&created));
+    assert!(path.is_file());
+    assert!(!wal(&path).exists(), "wal left behind");
+    let mode = std::fs::metadata(&path).expect("meta").permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600);
+
+    let again = run(&["create", "--db", path_s, "--page-size", "8192"]);
+    assert_eq!(again.status.code(), Some(1), "{}", stderr(&again));
+    assert!(stderr(&again).starts_with("rels:"), "{}", stderr(&again));
+
+    let wrong_page = run(&["dump", "--db", path_s, "--page-size", "4096"]);
+    assert_eq!(wrong_page.status.code(), Some(1), "{}", stderr(&wrong_page));
+    assert!(
+        stderr(&wrong_page).starts_with("rels:"),
+        "{}",
+        stderr(&wrong_page)
+    );
+    let dumped = run(&["dump", "--db", path_s, "--page-size", "8192"]);
+    assert_eq!(dumped.status.code(), Some(0), "{}", stderr(&dumped));
+    assert!(stdout(&dumped).is_empty(), "{}", stdout(&dumped));
+
+    let wrote = run(&[
+        "exec",
+        "--db",
+        path_s,
+        "--page-size",
+        "8192",
+        "--sync",
+        "off",
+        "RELATION R { id INT } { KEY { id } }; INSERT R RELATION { TUPLE { id 1 } };",
+    ]);
+    assert_eq!(wrote.status.code(), Some(0), "{}", stderr(&wrote));
+    assert!(stdout(&wrote).is_empty(), "{}", stdout(&wrote));
+    assert!(!wal(&path).exists(), "wal left behind");
+
+    let read = run(&[
+        "exec",
+        "--db",
+        path_s,
+        "--page-size",
+        "8192",
+        "--read-only",
+        "R;",
+    ]);
+    assert_eq!(read.status.code(), Some(0), "{}", stderr(&read));
+    assert!(stdout(&read).contains("id 1"), "{}", stdout(&read));
+
+    let denied = run(&[
+        "exec",
+        "--db",
+        path_s,
+        "--page-size",
+        "8192",
+        "--read-only",
+        "INSERT R RELATION { TUPLE { id 2 } };",
+    ]);
+    assert_eq!(denied.status.code(), Some(1), "{}", stderr(&denied));
+    assert!(stderr(&denied).contains("read-only"), "{}", stderr(&denied));
+
+    let synced = run(&["sync", "--db", path_s, "--page-size", "8192"]);
+    assert_eq!(synced.status.code(), Some(0), "{}", stderr(&synced));
+    let sync_ro = run(&["sync", "--db", path_s, "--page-size", "8192", "--read-only"]);
+    assert_eq!(sync_ro.status.code(), Some(1), "{}", stderr(&sync_ro));
+    assert!(
+        stderr(&sync_ro).contains("read-only"),
+        "{}",
+        stderr(&sync_ro)
+    );
+
+    let dest = tmp.path("copy.rels");
+    let copied = run(&[
+        "backup",
+        "--db",
+        path_s,
+        dest.to_str().expect("utf8"),
+        "--page-size",
+        "8192",
+    ]);
+    assert_eq!(copied.status.code(), Some(0), "{}", stderr(&copied));
+    let copy_mode = std::fs::metadata(&dest).expect("meta").permissions().mode() & 0o777;
+    assert_eq!(copy_mode, 0o600);
+    assert!(!wal(&dest).exists());
+    let restored = run(&[
+        "exec",
+        "--db",
+        dest.to_str().expect("utf8"),
+        "--page-size",
+        "8192",
+        "R;",
+    ]);
+    assert_eq!(restored.status.code(), Some(0), "{}", stderr(&restored));
+    assert!(stdout(&restored).contains("id 1"), "{}", stdout(&restored));
+
+    let closed = run(&["close", "--db", path_s, "--page-size", "8192"]);
+    assert_eq!(closed.status.code(), Some(0), "{}", stderr(&closed));
+    assert!(!wal(&path).exists());
+    let still = run(&["exec", "--db", path_s, "--page-size", "8192", "R;"]);
+    assert!(stdout(&still).contains("id 1"), "{}", stdout(&still));
+}
+
+#[test]
+fn the_cli_rejects_bad_open_flags_and_applies_a_fuel_budget() {
+    let tmp = Temp::new();
+    let path = tmp.path("opts.rels");
+    let path_s = path.to_str().expect("utf8");
+    let rejects: &[(&[&str], &str)] = &[
+        (
+            &["create", "--db", path_s, "--fuel", "0"],
+            "fuel is outside",
+        ),
+        (
+            &["create", "--db", path_s, "--page-size", "1024"],
+            "page size must be",
+        ),
+        (
+            &["create", "--db", path_s, "--sort-memory", "0"],
+            "sort memory cap is out of range",
+        ),
+        (
+            &["create", "--db", path_s, "--hash-memory", "0"],
+            "hash memory cap is out of range",
+        ),
+        (
+            &["create", "--db", path_s, "--overlay-spill", "0"],
+            "overlay spill cap is out of range",
+        ),
+        (
+            &["create", "--db", path_s, "--checkpoint-frames", "0"],
+            "checkpoint frame cap is out of range",
+        ),
+        (
+            &["create", "--db", path_s, "--buffer-pages", "0"],
+            "buffer pool is smaller than a page",
+        ),
+    ];
+    for (args, needle) in rejects {
+        let output = run(args);
+        assert_eq!(
+            output.status.code(),
+            Some(1),
+            "{needle} {}",
+            stderr(&output)
+        );
+        assert!(stderr(&output).contains(needle), "{}", stderr(&output));
+        assert!(!path.exists(), "{needle}");
+    }
+
+    let usage = run(&["create", "--db", path_s, "--sync", "sometimes"]);
+    assert_eq!(usage.status.code(), Some(2), "{}", stderr(&usage));
+    assert!(stderr(&usage).contains("usage"));
+    assert!(!path.exists());
+    let missing = run(&["create", "--db", path_s, "--fuel"]);
+    assert_eq!(missing.status.code(), Some(2));
+
+    let made = run(&[
+        "create",
+        "--db",
+        path_s,
+        "--sync",
+        "normal",
+        "--busy-timeout",
+        "5",
+        "--buffer-pages",
+        "8",
+        "--fuel",
+        "3",
+        "--sort-memory",
+        "4096",
+        "--hash-memory",
+        "4096",
+        "--overlay-spill",
+        "4096",
+        "--checkpoint-frames",
+        "4",
+    ]);
+    assert_eq!(made.status.code(), Some(0), "{}", stderr(&made));
+    let limited = run(&[
+        "exec",
+        "--db",
+        path_s,
+        "--fuel",
+        "1",
+        "RELATION { TUPLE { a 1 }, TUPLE { a 2 } };",
+    ]);
+    assert_eq!(limited.status.code(), Some(1), "{}", stderr(&limited));
+    assert!(
+        stderr(&limited).contains("fuel is exhausted"),
+        "{}",
+        stderr(&limited)
+    );
+}
+
+#[test]
+fn the_cli_passes_parameters_without_pasting_them_into_the_script() {
+    let tmp = Temp::new();
+    let path = tmp.path("params.rels");
+    let path_s = path.to_str().expect("utf8");
+    let script = r#"
+        RELATION R { id INT, city TEXT } { KEY { id } };
+        INSERT R RELATION { id INT, city TEXT } { TUPLE { id $1, city $2 } };
+        R WHERE id = $1 AND city = :city;
+        TABLE_DEE;
+    "#;
+    let ran = run(&[
+        "exec",
+        "--db",
+        path_s,
+        "--create",
+        "--param",
+        "4",
+        "--param",
+        r#""London""#,
+        script,
+    ]);
+    assert_eq!(ran.status.code(), Some(0), "{}", stderr(&ran));
+    let text = stdout(&ran);
+    assert!(text.contains("London"), "{text}");
+    assert!(text.contains("TABLE_DEE"), "{text}");
+
+    let sneaky = run(&[
+        "exec",
+        "--db",
+        path_s,
+        "--param",
+        "1 }; INSERT R RELATION { TUPLE { id 99, city \"no\" } }; --",
+        "R;",
+    ]);
+    assert_eq!(sneaky.status.code(), Some(1), "{}", stderr(&sneaky));
+    let after = run(&["exec", "--db", path_s, "R;"]);
+    assert_eq!(after.status.code(), Some(0), "{}", stderr(&after));
+    assert!(!stdout(&after).contains("99"), "{}", stdout(&after));
+    assert!(stdout(&after).contains("London"), "{}", stdout(&after));
+
+    let unused = run(&["check", "--db", path_s, "--param", "1"]);
+    assert_eq!(unused.status.code(), Some(2), "{}", stderr(&unused));
+}
+
+#[test]
+fn the_cli_shell_rolls_back_an_open_transaction_and_honors_open_flags() {
+    let tmp = Temp::new();
+    let path = tmp.path("real.rels");
+    let path_s = path.to_str().expect("utf8");
+    let made = run(&[
+        "exec",
+        "--db",
+        path_s,
+        "--create",
+        "RELATION R { id INT } { KEY { id } }; INSERT R RELATION { TUPLE { id 1 } };",
+    ]);
+    assert_eq!(made.status.code(), Some(0), "{}", stderr(&made));
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_rels"))
+        .args(["shell", "--db", path_s])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn");
+    {
+        use std::io::Write;
+        child
+            .stdin
+            .take()
+            .expect("stdin")
+            .write_all(b".begin\nINSERT R RELATION { TUPLE { id 8 } };\n")
+            .expect("write");
+    }
+    let child = child.wait_with_output().expect("wait");
+    assert_eq!(child.status.code(), Some(0), "{}", stderr(&child));
+    assert!(
+        stderr(&child).contains("rolled back the open transaction"),
+        "{}",
+        stderr(&child)
+    );
+    let left = run(&["exec", "--db", path_s, "R;"]);
+    assert!(stdout(&left).contains("id 1"), "{}", stdout(&left));
+    assert!(!stdout(&left).contains("id 8"), "{}", stdout(&left));
+
+    let link = tmp.path("link.rels");
+    std::os::unix::fs::symlink("real.rels", &link).expect("symlink");
+    let link_s = link.to_str().expect("utf8");
+    let blocked = run(&["exec", "--db", link_s, "TABLE_DEE;"]);
+    assert_eq!(blocked.status.code(), Some(1), "{}", stderr(&blocked));
+    let followed = run(&["exec", "--db", link_s, "--allow-symlink", "TABLE_DEE;"]);
+    assert_eq!(followed.status.code(), Some(0), "{}", stderr(&followed));
+    assert!(
+        stdout(&followed).contains("TABLE_DEE"),
+        "{}",
+        stdout(&followed)
+    );
+
+    let mut perms = std::fs::metadata(&path).expect("meta").permissions();
+    perms.set_mode(0o666);
+    std::fs::set_permissions(&path, perms).expect("chmod");
+    let insecure = run(&["exec", "--db", path_s, "TABLE_DEE;"]);
+    assert_eq!(insecure.status.code(), Some(1), "{}", stderr(&insecure));
+    assert!(
+        stderr(&insecure).contains("group or world writable"),
+        "{}",
+        stderr(&insecure)
+    );
+    let allowed = run(&[
+        "exec",
+        "--db",
+        path_s,
+        "--allow-insecure-permissions",
+        "TABLE_DEE;",
+    ]);
+    assert_eq!(allowed.status.code(), Some(0), "{}", stderr(&allowed));
+    assert!(
+        stdout(&allowed).contains("TABLE_DEE"),
+        "{}",
+        stdout(&allowed)
+    );
 }

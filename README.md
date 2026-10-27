@@ -54,21 +54,27 @@ RELATION { name Text, country Text } { TUPLE { name "Paris", country "France" } 
 
 ## Command line
 
-The binary opens an existing file. It does not create one.
-
 ```text
-rels exec --db PATH SCRIPT
-rels check --db PATH
-rels checkpoint --db PATH
-rels dump --db PATH
-rels shell --db PATH
+rels create --db PATH [open]
+rels exec --db PATH [open] [--param SCALAR]... SCRIPT
+rels check --db PATH [open]
+rels checkpoint --db PATH [open]
+rels dump --db PATH [open]
+rels backup --db PATH DEST [open]
+rels sync --db PATH [open]
+rels close --db PATH [open]
+rels shell --db PATH [open] [--param SCALAR]...
 ```
 
-`SCRIPT` is the source text, not a path. Relation results print as canonical literals. An acknowledgement prints nothing. `check` prints the result and exits 1 when it is non-empty. Usage errors exit 2. Database errors print `rels: ...` and exit 1.
+`rels create` makes an empty file and refuses a path that already exists. `--create` does the same on the other commands. `SCRIPT` is the source text, not a path. Relation results print as canonical literals. An acknowledgement prints nothing. `check` prints the result and exits 1 when it is non-empty. `backup` checkpoints and copies the main file. `sync` syncs the log. `close` checkpoints and removes a zero-length log. Every command calls `Database::close` when it finishes, which does that too.
 
-`rels shell` prompts when stdin is a terminal. `rels> ` starts a statement and `...> ` continues it. A semicolon inside a string or a comment does not end the statement. Each finished statement is its own transaction. At a terminal, an error is printed and the shell stays open. The process exits 1 if any statement failed. A pipe has no prompt and stops at the first error.
+`open` flags are `--read-only`, `--page-size N`, `--sync full|normal|off`, `--busy-timeout MS`, `--buffer-pages N`, `--fuel N`, `--sort-memory BYTES`, `--hash-memory BYTES`, `--overlay-spill BYTES`, `--checkpoint-frames N`, `--allow-symlink`, and `--allow-insecure-permissions`. They are the fields of `OpenOptions`. Usage errors exit 2. Database errors print `rels: ...` and exit 1. The binary does not take `--version`.
 
-`.help`, `.quit`, and `.exit` are recognized as a whole line at the start of a statement. The shell keeps no history. The terminal edits the line you are typing.
+`--param SCALAR` is one Rel scalar, evaluated in the catalog, and not pasted into the script. `$1` is the first `--param`. A named parameter takes the next value, in the order the names first appear.
+
+`rels shell` prompts when stdin is a terminal. `rels> ` starts a statement and `...> ` continues it. A semicolon inside a string or a comment does not end the statement. Each finished statement is its own transaction until `.begin`. `.commit` and `.rollback` end that transaction. Leaving with it still open rolls it back. At a terminal, an error is printed and the shell stays open. The process exits 1 if any statement failed. A pipe has no prompt and stops at the first error.
+
+`.help`, `.quit`, `.exit`, `.begin`, `.commit`, `.rollback`, `.param`, and `.params clear` are recognized as a whole line at the start of a statement. `.param` appends one scalar and `.params clear` drops them. The shell keeps no history. The terminal edits the line you are typing.
 
 ## Build
 

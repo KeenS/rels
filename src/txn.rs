@@ -493,6 +493,13 @@ impl<'db> Txn<'db> {
         self.db.rollback_open()
     }
 
+    /// [`Database::format_relation`] through this transaction's catalog.
+    ///
+    /// Uncommitted types and possreps in this transaction are visible.
+    pub fn format_relation(&mut self, relation: &RelationValue) -> Result<String> {
+        self.db.format_relation(relation)
+    }
+
     /// Run `src` in this transaction. This does not begin or commit.
     ///
     /// A failing statement restores only that statement. Earlier statements stay.
