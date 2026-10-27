@@ -325,6 +325,26 @@ impl W {
                 self.op(input, depth)?;
                 self.u16(*attr);
             }
+            OpKind::Top {
+                input,
+                from,
+                to,
+                by,
+                ord,
+            } => {
+                self.u8(30);
+                self.op(input, depth)?;
+                self.scalar(from, depth)?;
+                self.scalar(to, depth)?;
+                self.ords(by)?;
+                match ord {
+                    None => self.u8(0),
+                    Some(ord) => {
+                        self.u8(1);
+                        self.u16(*ord);
+                    }
+                }
+            }
             OpKind::DeltaInsert { rel, input } => {
                 self.u8(23);
                 self.u32(rel.0);
@@ -470,6 +490,26 @@ impl W {
                 self.u8(22);
                 self.bound(input, depth)?;
                 self.u16(*attr);
+            }
+            BoundKind::Top {
+                input,
+                from,
+                to,
+                by,
+                ord,
+            } => {
+                self.u8(28);
+                self.bound(input, depth)?;
+                self.scalar(from, depth)?;
+                self.scalar(to, depth)?;
+                self.ords(by)?;
+                match ord {
+                    None => self.u8(0),
+                    Some(ord) => {
+                        self.u8(1);
+                        self.u16(*ord);
+                    }
+                }
             }
             BoundKind::Insert { rel, input } => {
                 self.u8(23);
@@ -875,6 +915,14 @@ impl R<'_> {
         }
     }
 
+    fn optional_ord(&mut self) -> Result<Option<u16>> {
+        match self.u8()? {
+            0 => Ok(None),
+            1 => Ok(Some(self.u16()?)),
+            _ => Err(corrupt("flag is not 0 or 1")),
+        }
+    }
+
     fn op(&mut self, depth: u32) -> Result<Op> {
         let depth = deepen(depth)?;
         let keys = self.keys()?;
@@ -1039,6 +1087,13 @@ impl R<'_> {
                 input: Box::new(self.op(depth)?),
                 attr: self.u16()?,
             }),
+            30 => Ok(OpKind::Top {
+                input: Box::new(self.op(depth)?),
+                from: self.scalar(depth)?,
+                to: self.scalar(depth)?,
+                by: self.ords()?,
+                ord: self.optional_ord()?,
+            }),
             23 => Ok(OpKind::DeltaInsert {
                 rel: RelId(self.u32()?),
                 input: Box::new(self.op(depth)?),
@@ -1157,6 +1212,13 @@ impl R<'_> {
             22 => Ok(BoundKind::Unwrap {
                 input: Box::new(self.bound(depth)?),
                 attr: self.u16()?,
+            }),
+            28 => Ok(BoundKind::Top {
+                input: Box::new(self.bound(depth)?),
+                from: self.scalar(depth)?,
+                to: self.scalar(depth)?,
+                by: self.ords()?,
+                ord: self.optional_ord()?,
             }),
             23 => Ok(BoundKind::Insert {
                 rel: RelId(self.u32()?),
@@ -1875,6 +1937,13 @@ mod tests {
             OpKind::Unwrap {
                 input: child(),
                 attr: 0,
+            },
+            OpKind::Top {
+                input: child(),
+                from: BoundScalar::Lit(Value::Int(0)),
+                to: BoundScalar::Lit(Value::Int(1)),
+                by: vec![0],
+                ord: Some(1),
             },
             OpKind::DeltaInsert {
                 rel: RelId(4),

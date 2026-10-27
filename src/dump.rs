@@ -387,6 +387,13 @@ fn walk_rel(
         | RelExpr::Ungroup { input, .. }
         | RelExpr::Wrap { input, .. }
         | RelExpr::Unwrap { input, .. } => walk_rel(input, self_name, params, known, deps),
+        RelExpr::Top {
+            input, from, to, ..
+        } => {
+            walk_rel(input, self_name, params, known, deps);
+            walk_scalar(from, self_name, params, known, deps);
+            walk_scalar(to, self_name, params, known, deps);
+        }
         RelExpr::Restrict { input, pred } => {
             walk_rel(input, self_name, params, known, deps);
             walk_bool(pred, self_name, params, known, deps);

@@ -93,6 +93,8 @@ pub(crate) enum PhysKind {
         start_inclusive: bool,
         end: Vec<BoundScalar>,
         end_inclusive: bool,
+        /// Accept this many in-bound records, then stop the leaf walk.
+        stop: Option<BoundScalar>,
     },
     IndexLookup {
         rel: RelId,
@@ -250,6 +252,15 @@ pub(crate) enum PhysKind {
     Unwrap {
         input: Box<PhysOp>,
         attr: u16,
+    },
+    /// Positions `from + 1` through `to`. `ordered` walks an index and stops.
+    Top {
+        input: Box<PhysOp>,
+        from: BoundScalar,
+        to: BoundScalar,
+        by: Vec<u16>,
+        ord: Option<u16>,
+        ordered: bool,
     },
     Literal {
         rows: Vec<Vec<BoundScalar>>,
@@ -447,6 +458,13 @@ impl Planner<'_> {
                     },
                 ))
             }
+            OpKind::Top {
+                input,
+                from,
+                to,
+                by,
+                ord,
+            } => self.plan_top(heading, input, from, to, by, *ord),
             OpKind::DeltaInsert { rel, input } => {
                 self.plan_writer(heading, *rel, input, Writer::Insert)
             }
@@ -499,6 +517,126 @@ impl Planner<'_> {
                 ))
             }
         }
+    }
+
+    fn plan_top(
+        &mut self,
+        heading: Heading,
+        input: &Op,
+        from: &BoundScalar,
+        to: &BoundScalar,
+        by: &[u16],
+        ord: Option<u16>,
+    ) -> Result<PhysOp> {
+        let mut child = self.plan_op(input)?;
+        let ordered = self.order_top(input, &mut child, by, to)?;
+        let order = if ordered {
+            Order::Keys(by.to_vec())
+        } else {
+            Order::None
+        };
+        Ok(node(
+            heading,
+            order,
+            estimate_top(child.est_rows, from, to),
+            PhysKind::Top {
+                input: Box::new(child),
+                from: from.clone(),
+                to: to.clone(),
+                by: by.to_vec(),
+                ord,
+                ordered,
+            },
+        ))
+    }
+
+    /// An index whose tree order starts with `by` is walked and stopped at `to`.
+    fn order_top(
+        &self,
+        input: &Op,
+        child: &mut PhysOp,
+        by: &[u16],
+        to: &BoundScalar,
+    ) -> Result<bool> {
+        if self.index_orders(child, by)? {
+            if let PhysKind::IndexScan { stop, .. } = &mut child.kind {
+                *stop = Some(to.clone());
+            }
+            return Ok(true);
+        }
+        if scan_has_bounds(child) {
+            return Ok(false);
+        }
+        let rel = match &input.kind {
+            OpKind::Get { rel } => Some(*rel),
+            _ => unbounded_rel(child),
+        };
+        let Some(rel) = rel else {
+            return Ok(false);
+        };
+        let Some(scan) = self.prefix_scan(rel, &child.heading, by, to)? else {
+            return Ok(false);
+        };
+        *child = scan;
+        Ok(true)
+    }
+
+    fn index_orders(&self, child: &PhysOp, by: &[u16]) -> Result<bool> {
+        let PhysKind::IndexScan { rel, index, .. } = &child.kind else {
+            return Ok(false);
+        };
+        if ordered_on(&child.order, by) {
+            return Ok(true);
+        }
+        let stat = self.catalog.get(*rel)?;
+        let Some(found) = stat.indexes.iter().find(|item| item.id == *index) else {
+            return Ok(false);
+        };
+        Ok(tree_order(stat, found).is_some_and(|order| is_prefix(&order, by)))
+    }
+
+    fn prefix_scan(
+        &self,
+        rel: RelId,
+        heading: &Heading,
+        by: &[u16],
+        to: &BoundScalar,
+    ) -> Result<Option<PhysOp>> {
+        let stat = self.catalog.get(rel)?;
+        let mut best: Option<&IndexStat> = None;
+        for index in &stat.indexes {
+            let Some(order) = tree_order(stat, index) else {
+                continue;
+            };
+            if !is_prefix(&order, by) {
+                continue;
+            }
+            let take = match best {
+                None => true,
+                Some(current) => index.clustered && !current.clustered,
+            };
+            if take {
+                best = Some(index);
+            }
+        }
+        let Some(index) = best else {
+            return Ok(None);
+        };
+        let Some(order) = tree_order(stat, index) else {
+            return Ok(None);
+        };
+        let mut scan = scan_node(
+            heading.clone(),
+            rel,
+            index,
+            &Bounds::open(),
+            cost::scan(stat.cardinality),
+        );
+        scan.order = Order::Keys(order);
+        if let PhysKind::IndexScan { stop, .. } = &mut scan.kind {
+            *stop = Some(to.clone());
+        }
+        Ok(Some(scan))
     }
 
     fn plan_get(&self, heading: Heading, rel: RelId) -> Result<PhysOp> {
@@ -1802,6 +1940,7 @@ fn scan_node(heading: Heading, rel: RelId, index: &IndexStat, bounds: &Bounds, e
             start_inclusive: bounds.start_inclusive,
             end: bounds.end.clone(),
             end_inclusive: bounds.end_inclusive,
+            stop: None,
         },
     )
 }
@@ -1817,6 +1956,55 @@ fn node(heading: Heading, order: Order, est_rows: u64, kind: PhysKind) -> PhysOp
 
 fn empty_op(heading: Heading) -> PhysOp {
     node(heading, Order::Empty, 0, PhysKind::Empty)
+}
+
+fn estimate_top(rows: u64, from: &BoundScalar, to: &BoundScalar) -> u64 {
+    let (BoundScalar::Lit(Value::Int(start)), BoundScalar::Lit(Value::Int(end))) = (from, to)
+    else {
+        return rows;
+    };
+    if *start < 0 || *end < *start {
+        return rows;
+    }
+    let kept = u64::try_from(*end - *start).unwrap_or(u64::MAX);
+    rows.min(kept)
+}
+
+fn scan_has_bounds(op: &PhysOp) -> bool {
+    match &op.kind {
+        PhysKind::IndexScan { start, end, .. } => !start.is_empty() || !end.is_empty(),
+        _ => false,
+    }
+}
+
+fn unbounded_rel(op: &PhysOp) -> Option<RelId> {
+    match &op.kind {
+        PhysKind::IndexScan {
+            rel, start, end, ..
+        } if start.is_empty() && end.is_empty() => Some(*rel),
+        _ => None,
+    }
+}
+
+fn tree_order(stat: &RelStat, index: &IndexStat) -> Option<Vec<u16>> {
+    if index.distinct {
+        return None;
+    }
+    if index.clustered {
+        return Some(index.attrs.clone());
+    }
+    let clustered = stat.indexes.iter().find(|item| item.clustered)?;
+    let mut order = index.attrs.clone();
+    for ordinal in &clustered.attrs {
+        if !order.contains(ordinal) {
+            order.push(*ordinal);
+        }
+    }
+    Some(order)
+}
+
+fn is_prefix(order: &[u16], by: &[u16]) -> bool {
+    order.len() >= by.len() && order[..by.len()] == *by
 }
 
 fn ordered_on(order: &Order, key: &[u16]) -> bool {
@@ -1965,6 +2153,7 @@ fn count_slot(op: &Op, slot: u16) -> usize {
         | OpKind::Ungroup { input, .. }
         | OpKind::Wrap { input, .. }
         | OpKind::Unwrap { input, .. }
+        | OpKind::Top { input, .. }
         | OpKind::DeltaInsert { input, .. }
         | OpKind::DeltaUnion { input, .. }
         | OpKind::DeltaMinus { input, .. }
@@ -2114,6 +2303,9 @@ fn logical_est(op: &Op, catalog: &PhysCatalog) -> u64 {
         | OpKind::Ungroup { input, .. }
         | OpKind::Wrap { input, .. }
         | OpKind::Unwrap { input, .. } => logical_est(input, catalog),
+        OpKind::Top {
+            input, from, to, ..
+        } => estimate_top(logical_est(input, catalog), from, to),
         OpKind::Summarize { input, group, .. } => {
             let card = logical_est(input, catalog);
             if group.is_empty() {
@@ -2144,6 +2336,7 @@ fn logical_children(op: &Op) -> Vec<&Op> {
         | OpKind::Ungroup { input, .. }
         | OpKind::Wrap { input, .. }
         | OpKind::Unwrap { input, .. }
+        | OpKind::Top { input, .. }
         | OpKind::DeltaInsert { input, .. }
         | OpKind::DeltaUnion { input, .. }
         | OpKind::DeltaMinus { input, .. }
@@ -2192,6 +2385,7 @@ fn logical_name(kind: &OpKind) -> &'static str {
         OpKind::Ungroup { .. } => "Ungroup",
         OpKind::Wrap { .. } => "Wrap",
         OpKind::Unwrap { .. } => "Unwrap",
+        OpKind::Top { .. } => "Top",
         OpKind::DeltaInsert { .. } => "DeltaInsert",
         OpKind::DeltaUnion { .. } => "DeltaUnion",
         OpKind::DeltaMinus { .. } => "DeltaMinus",
@@ -2229,6 +2423,7 @@ fn children(op: &PhysOp) -> Vec<&PhysOp> {
         | PhysKind::Ungroup { input, .. }
         | PhysKind::Wrap { input, .. }
         | PhysKind::Unwrap { input, .. }
+        | PhysKind::Top { input, .. }
         | PhysKind::DeltaInsert { input, .. }
         | PhysKind::DeltaUnion { input, .. }
         | PhysKind::DeltaMinus { input, .. }
@@ -2293,6 +2488,7 @@ fn kind_name(kind: &PhysKind) -> &'static str {
         PhysKind::Ungroup { .. } => "Ungroup",
         PhysKind::Wrap { .. } => "Wrap",
         PhysKind::Unwrap { .. } => "Unwrap",
+        PhysKind::Top { .. } => "Top",
         PhysKind::Literal { .. } => "Literal",
         PhysKind::Empty => "Empty",
         PhysKind::DeltaInsert { .. } => "DeltaInsert",
@@ -2315,11 +2511,13 @@ fn detail(op: &PhysOp) -> String {
             start_inclusive,
             end,
             end_inclusive,
+            stop,
         } => format!(
-            "rel {} index {index} start {} incl {start_inclusive} end {} incl {end_inclusive}",
+            "rel {} index {index} start {} incl {start_inclusive} end {} incl {end_inclusive}{}",
             rel.0,
             start.len(),
-            end.len()
+            end.len(),
+            if stop.is_some() { " stop" } else { "" }
         ),
         PhysKind::IndexLookup {
             rel,
@@ -2410,6 +2608,27 @@ fn detail(op: &PhysOp) -> String {
         PhysKind::Materialize { slot, .. } => format!("slot {slot}"),
         PhysKind::Group { cols, .. } | PhysKind::Wrap { cols, .. } => {
             format!("cols {}", cols.len())
+        }
+        PhysKind::Top {
+            by, ordered, ord, ..
+        } => {
+            let names = by
+                .iter()
+                .map(|ordinal| {
+                    op.heading
+                        .attrs()
+                        .iter()
+                        .find(|attr| attr.ordinal == *ordinal)
+                        .map(|attr| attr.name.as_str())
+                        .unwrap_or("?")
+                })
+                .collect::<Vec<_>>()
+                .join(",");
+            let position = match ord {
+                Some(ordinal) => ordinal.to_string(),
+                None => "-".to_owned(),
+            };
+            format!("by {names} ord {position} ordered {ordered}")
         }
         PhysKind::Ungroup { attr, .. } | PhysKind::Unwrap { attr, .. } => format!("attr {attr}"),
         PhysKind::Literal { rows } => format!("rows {}", rows.len()),
@@ -3158,6 +3377,7 @@ mod tests {
                     start_inclusive: true,
                     end: Vec::new(),
                     end_inclusive: true,
+                    stop: None,
                 },
             ),
             node(
@@ -3399,6 +3619,19 @@ mod tests {
             ),
             node(
                 heading.clone(),
+                Order::Keys(vec![0]),
+                1,
+                PhysKind::Top {
+                    input: child(),
+                    from: BoundScalar::Lit(Value::Int(0)),
+                    to: BoundScalar::Lit(Value::Int(1)),
+                    by: vec![0],
+                    ord: None,
+                    ordered: true,
+                },
+            ),
+            node(
+                heading.clone(),
                 Order::None,
                 1,
                 PhysKind::Literal { rows: Vec::new() },
@@ -3472,7 +3705,7 @@ mod tests {
                 PhysKind::WithRead { slot: 0 },
             ),
         ];
-        assert_eq!(arms.len(), 35);
+        assert_eq!(arms.len(), 36);
         assert!(
             arms.iter()
                 .any(|op| matches!(op.kind, PhysKind::Sort { .. }))

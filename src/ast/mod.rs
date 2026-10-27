@@ -263,6 +263,23 @@ pub enum RelExpr {
         /// Tuple-valued attribute.
         attr: Ident,
     },
+    /// `TOP n [TO m] BY { attrs } [AS ord]`.
+    ///
+    /// Keeps positions `n + 1` through `m` of the unique order named by `by`.
+    /// `from` is `n`. Omitting `TO` stores `n` as the integer `0`. `ord` is the
+    /// 1-based position in that full order.
+    Top {
+        /// Input.
+        input: Box<RelExpr>,
+        /// Tuples before this 0-based position are skipped.
+        from: ScalarExpr,
+        /// The first position that is not kept.
+        to: ScalarExpr,
+        /// Attributes that determine the order. The list is not empty.
+        by: Vec<Ident>,
+        /// New `INT` attribute holding the 1-based position.
+        ord: Option<Ident>,
+    },
 }
 
 /// Projection list.

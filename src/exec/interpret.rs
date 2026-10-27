@@ -398,6 +398,7 @@ impl Eval<'_> {
                 self.eval_summarize(input, group, aggs, heading, depth)
             }
             BoundKind::Group { input, cols } => self.eval_group(input, cols, heading, depth),
+            BoundKind::Top { .. } => self.eval_top(bound, depth),
             BoundKind::Ungroup { input, attr } => self.eval_ungroup(input, *attr, heading, depth),
             BoundKind::Wrap { input, cols } => self.eval_wrap(input, cols, heading, depth),
             BoundKind::Unwrap { input, attr } => self.eval_unwrap(input, *attr, heading, depth),
@@ -1305,6 +1306,59 @@ impl Eval<'_> {
         self.eval_bound(&as_bound(op)?, depth)
     }
 
+    fn eval_top(&mut self, bound: &Bound, depth: u32) -> Result<RelationValue> {
+        let BoundKind::Top {
+            input,
+            from,
+            to,
+            by,
+            ord,
+        } = &bound.kind
+        else {
+            return Err(internal("top"));
+        };
+        let relation = self.eval_bound(input, depth)?;
+        let start = self.top_bound(from, depth)?;
+        let end = self.top_bound(to, depth)?;
+        if start > end {
+            return Err(type_err("TOP bounds must satisfy 0 <= n <= m"));
+        }
+        let mut rows: Vec<Tuple> = relation.iter().cloned().collect();
+        for tuple in &rows {
+            if by
+                .iter()
+                .any(|ordinal| usize::from(*ordinal) >= tuple.len())
+            {
+                return Err(internal("ordinal"));
+            }
+        }
+        rows.sort_by(|left, right| cmp_top(left, right, by));
+        let from_index = usize::try_from(start).unwrap_or(usize::MAX);
+        let to_index = usize::try_from(end).unwrap_or(usize::MAX);
+        if from_index >= rows.len() || from_index >= to_index {
+            return RelationValue::try_new(bound.heading.clone(), Vec::new());
+        }
+        let last = to_index.min(rows.len());
+        let mut out = Vec::new();
+        for (offset, tuple) in rows[from_index..last].iter().enumerate() {
+            let position = start
+                .checked_add(u64::try_from(offset).map_err(|_| internal("top"))?)
+                .and_then(|value| value.checked_add(1))
+                .ok_or_else(|| internal("top"))?;
+            out.push(with_position(tuple, position, *ord)?);
+        }
+        RelationValue::try_new(bound.heading.clone(), out)
+    }
+
+    fn top_bound(&mut self, expr: &BoundScalar, depth: u32) -> Result<u64> {
+        let row = Row::closed();
+        match self.eval_scalar(&row, expr, depth)?.value {
+            Value::Int(value) if value >= 0 => u64::try_from(value).map_err(|_| internal("top")),
+            Value::Int(_) => Err(type_err("TOP bounds must satisfy 0 <= n <= m")),
+            _ => Err(type_err("TOP bound must be an integer")),
+        }
+    }
+
     fn stored(&self, rel: RelId) -> Result<RelationValue> {
         self.rels
             .get(&rel)
@@ -2129,6 +2183,19 @@ fn as_bound_kind(kind: &OpKind) -> Result<BoundKind> {
             input: Box::new(as_bound(input)?),
             attr: *attr,
         },
+        OpKind::Top {
+            input,
+            from,
+            to,
+            by,
+            ord,
+        } => BoundKind::Top {
+            input: Box::new(as_bound(input)?),
+            from: from.clone(),
+            to: to.clone(),
+            by: by.clone(),
+            ord: *ord,
+        },
         OpKind::DeltaInsert { .. }
         | OpKind::DeltaUnion { .. }
         | OpKind::DeltaMinus { .. }
@@ -2137,6 +2204,27 @@ fn as_bound_kind(kind: &OpKind) -> Result<BoundKind> {
         | OpKind::Replace { .. }
         | OpKind::MultiWrite { .. } => return Err(internal("write")),
     })
+}
+
+fn cmp_top(left: &Tuple, right: &Tuple, by: &[u16]) -> Ordering {
+    for ordinal in by {
+        let order =
+            left.values()[usize::from(*ordinal)].cmp(&right.values()[usize::from(*ordinal)]);
+        if order != Ordering::Equal {
+            return order;
+        }
+    }
+    left.values().cmp(right.values())
+}
+
+fn with_position(tuple: &Tuple, position: u64, ord: Option<u16>) -> Result<Tuple> {
+    if ord.is_none() {
+        return Ok(tuple.clone());
+    }
+    let position = i64::try_from(position).map_err(|_| internal("top"))?;
+    let mut values = tuple.values().to_vec();
+    values.push(Value::Int(position));
+    Ok(Tuple::new(values))
 }
 
 fn key_conflict() -> Error {
@@ -3811,6 +3899,9 @@ mod tests {
             | OpKind::Ungroup { input, .. }
             | OpKind::Wrap { input, .. }
             | OpKind::Unwrap { input, .. } => plan_has_div(input),
+            OpKind::Top {
+                input, from, to, ..
+            } => plan_has_div(input) || scalar_has_div(from) || scalar_has_div(to),
             OpKind::Join { left, right, .. }
             | OpKind::Times { left, right }
             | OpKind::Union(left, right)

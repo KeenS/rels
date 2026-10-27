@@ -171,20 +171,35 @@ pub(crate) fn get<S: Storage>(
 
 /// Every record, in key order.
 pub(crate) fn scan<S: Storage>(pager: &mut Pager<S>, root: u32) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+    let mut out = Vec::new();
+    visit_records(pager, root, |key, payload| {
+        out.push((key.to_vec(), payload.to_vec()));
+        Ok(true)
+    })?;
+    Ok(out)
+}
+
+/// Walk leaves from the left. `visit` returns `Ok(false)` to stop before later leaves.
+pub(crate) fn visit_records<S: Storage>(
+    pager: &mut Pager<S>,
+    root: u32,
+    mut visit: impl FnMut(&[u8], &[u8]) -> Result<bool>,
+) -> Result<()> {
     let mut id = leftmost(pager, root)?;
     let mut seen = HashSet::new();
-    let mut out = Vec::new();
     while id != 0 {
         if !seen.insert(id) {
             return Err(corrupt(id, "leaf chain cycles"));
         }
         let leaf = load_leaf(pager, id)?;
         for rec in &leaf.records {
-            out.push((rec.key.clone(), rec.payload.clone()));
+            if !visit(&rec.key, &rec.payload)? {
+                return Ok(());
+            }
         }
         id = leaf.next;
     }
-    Ok(out)
+    Ok(())
 }
 
 /// Records whose memcomparable key starts with `prefix`, in key order.

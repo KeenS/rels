@@ -99,6 +99,19 @@ fn lower_kind(bound: &Bound) -> Result<OpKind> {
             input: Box::new(lower(input)?),
             attr: *attr,
         }),
+        BoundKind::Top {
+            input,
+            from,
+            to,
+            by,
+            ord,
+        } => Ok(OpKind::Top {
+            input: Box::new(lower(input)?),
+            from: from.clone(),
+            to: to.clone(),
+            by: by.clone(),
+            ord: *ord,
+        }),
         BoundKind::Insert { rel, input } => Ok(OpKind::DeltaInsert {
             rel: *rel,
             input: Box::new(lower(input)?),

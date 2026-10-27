@@ -383,7 +383,83 @@ impl<'a> Ctx<'a> {
                     },
                 ))
             }
+            RelExpr::Top {
+                input,
+                from,
+                to,
+                by,
+                ord: ord_name,
+            } => {
+                let input = self.bind_rel(input, depth)?;
+                let from = self.bind_top_bound(from, depth)?;
+                let to = self.bind_top_bound(to, depth)?;
+                let mut seen = BTreeSet::new();
+                let mut by_ords = Vec::with_capacity(by.len());
+                for name in by {
+                    let Some(attr) = input.heading.get(name) else {
+                        return Err(type_err(format!("unknown attribute `{name}`")));
+                    };
+                    if !seen.insert(name.clone()) {
+                        return Err(type_err(format!("duplicate attribute `{name}`")));
+                    }
+                    by_ords.push(attr.ordinal);
+                }
+                if !orders_relation(&input.heading, &input.keys, &by_ords) {
+                    let list = by
+                        .iter()
+                        .map(|name| name.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    return Err(type_err(format!(
+                        "TOP BY {{ {list} }} does not order the relation"
+                    )));
+                }
+                let mut attrs = heading_attrs(&input.heading);
+                let ord_slot = if let Some(name) = ord_name {
+                    if input.heading.get(name).is_some() {
+                        return Err(type_err(format!("attribute `{name}` already exists")));
+                    }
+                    let slot = ord(attrs.len())?;
+                    attrs.push((name.clone(), builtin("Int")));
+                    Some(slot)
+                } else {
+                    None
+                };
+                Ok(finished(
+                    Heading::try_new(attrs)?,
+                    BoundKind::Top {
+                        input: Box::new(input),
+                        from,
+                        to,
+                        by: by_ords,
+                        ord: ord_slot,
+                    },
+                ))
+            }
         }
+    }
+
+    /// Bounds see neither the input nor an outer tuple. A bare parameter learns `INT`.
+    fn bind_top_bound(&mut self, expr: &ScalarExpr, depth: u32) -> Result<BoundScalar> {
+        let saved_heading = self.heading.take();
+        let saved_binders = std::mem::take(&mut self.binders);
+        let saved_outers = std::mem::take(&mut self.outers);
+        let result = (|| {
+            if self.inferred.is_some()
+                && let Some(index) = self.bare_slot(expr)?
+            {
+                self.learn(index, &builtin("Int"))?;
+            }
+            let (scalar, ty) = self.bind_scalar(expr, depth)?;
+            if ty != builtin("Int") {
+                return Err(type_err("TOP bound must be an integer"));
+            }
+            Ok(scalar)
+        })();
+        self.heading = saved_heading;
+        self.binders = saved_binders;
+        self.outers = saved_outers;
+        result
     }
 
     fn bind_var(&mut self, name: &Ident, depth: u32) -> Result<Bound> {
@@ -1894,6 +1970,21 @@ fn type_err(message: impl Into<String>) -> Error {
     Error::type_error(message)
 }
 
+fn orders_relation(heading: &Heading, keys: &Option<Vec<Vec<u16>>>, by: &[u16]) -> bool {
+    let covered: BTreeSet<u16> = by.iter().copied().collect();
+    if heading
+        .attrs()
+        .iter()
+        .all(|attr| covered.contains(&attr.ordinal))
+    {
+        return true;
+    }
+    keys.as_ref().is_some_and(|keys| {
+        keys.iter()
+            .any(|key| key.iter().all(|ord| covered.contains(ord)))
+    })
+}
+
 fn unsupported(what: &'static str) -> Error {
     Error::new(
         ErrorKind::Unsupported(what),
@@ -1994,6 +2085,13 @@ fn walk_rel(expr: &RelExpr, max: &mut Option<u32>) -> Result<()> {
             Ok(())
         }
         RelExpr::Group { input, .. } | RelExpr::Wrap { input, .. } => walk_rel(input, max),
+        RelExpr::Top {
+            input, from, to, ..
+        } => {
+            walk_rel(input, max)?;
+            walk_scalar(from, max)?;
+            walk_scalar(to, max)
+        }
     }
 }
 

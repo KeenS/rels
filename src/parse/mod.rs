@@ -614,6 +614,7 @@ impl<'a> Parser<'a> {
             || self.at_kw(Kw::Ungroup)
             || self.at_kw(Kw::Wrap)
             || self.at_kw(Kw::Unwrap)
+            || self.at_kw(Kw::Top)
     }
 
     fn one_postfix(&mut self, input: RelExpr) -> Result<RelExpr> {
@@ -678,6 +679,28 @@ impl<'a> Parser<'a> {
             return Ok(RelExpr::Unwrap {
                 input: Box::new(input),
                 attr: self.parse_ident()?,
+            });
+        }
+        if self.eat_kw(Kw::Top)? {
+            let end = self.parse_scalar()?;
+            let (from, to) = if self.eat_kw(Kw::To)? {
+                (end, self.parse_scalar()?)
+            } else {
+                (ScalarExpr::Lit(Literal::Int(0)), end)
+            };
+            self.expect_kw(Kw::By)?;
+            let by = self.parse_brace_names()?;
+            let ord = if self.eat_kw(Kw::As)? {
+                Some(self.parse_ident()?)
+            } else {
+                None
+            };
+            return Ok(RelExpr::Top {
+                input: Box::new(input),
+                from,
+                to,
+                by,
+                ord,
             });
         }
         Err(self.error("expected a postfix operator"))
@@ -1486,6 +1509,7 @@ impl<'a> Parser<'a> {
                         | Kw::Ungroup
                         | Kw::Wrap
                         | Kw::Unwrap
+                        | Kw::Top
                         | Kw::Join
                         | Kw::Times
                         | Kw::Matching
@@ -1856,6 +1880,7 @@ fn kw_name(kw: Kw) -> &'static str {
         Kw::Then => "THEN",
         Kw::Times => "TIMES",
         Kw::To => "TO",
+        Kw::Top => "TOP",
         Kw::True => "TRUE",
         Kw::Tuple => "TUPLE",
         Kw::Type => "TYPE",

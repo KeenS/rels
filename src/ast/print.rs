@@ -260,7 +260,8 @@ fn rel_prec(expr: &RelExpr) -> u8 {
         | RelExpr::Group { .. }
         | RelExpr::Ungroup { .. }
         | RelExpr::Wrap { .. }
-        | RelExpr::Unwrap { .. } => PREC_POSTFIX,
+        | RelExpr::Unwrap { .. }
+        | RelExpr::Top { .. } => PREC_POSTFIX,
         RelExpr::Summarize { .. } => 4,
         RelExpr::Var(_) | RelExpr::Dee | RelExpr::Dum | RelExpr::Literal { .. } => PREC_PRIMARY,
     }
@@ -378,6 +379,29 @@ fn print_rel_body(out: &mut String, expr: &RelExpr) {
             print_rel(out, input, PREC_POSTFIX);
             out.push_str(" UNWRAP ");
             push_ident(out, attr);
+        }
+        RelExpr::Top {
+            input,
+            from,
+            to,
+            by,
+            ord,
+        } => {
+            print_rel(out, input, PREC_POSTFIX);
+            out.push_str(" TOP ");
+            if matches!(from, ScalarExpr::Lit(Literal::Int(0))) {
+                print_scalar(out, to, PREC_IF);
+            } else {
+                print_scalar(out, from, PREC_IF);
+                out.push_str(" TO ");
+                print_scalar(out, to, PREC_IF);
+            }
+            out.push_str(" BY");
+            brace(out, |out| push_idents(out, by));
+            if let Some(name) = ord {
+                out.push_str(" AS ");
+                push_ident(out, name);
+            }
         }
     }
 }
@@ -983,6 +1007,7 @@ pub(crate) fn is_keyword(name: &str) -> bool {
             | "THEN"
             | "TIMES"
             | "TO"
+            | "TOP"
             | "TRUE"
             | "TUPLE"
             | "TYPE"

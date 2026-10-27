@@ -8,7 +8,10 @@
 //! cursor that still contains a writer returns [`ErrorKind::Unsupported`]. A
 //! stored tuple, a literal row, a join or set
 //! output, an aggregate output, or a group or ungroup output spends one unit of
-//! fuel. Extend, wrap, unwrap, sort, and a `WITH` read do not spend it again.
+//! fuel. Extend, wrap, unwrap, sort, `TOP`, and a `WITH` read do not spend it
+//! again. An ordered `TOP` stops its index scan after the end bound, so the
+//! tail is not read and is not charged. The heap path reads every input tuple
+//! and keeps at most the end bound, up to `sort_memory`, without spilling.
 //! Sort keeps encoded tuples up to `sort_memory`, then writes
 //! `{db}-tmp-{pid}-{seq}` runs and merges them. Dropping the cursor unlinks
 //! those runs. Hash tables count encoded bytes against `hash_memory` and do not
@@ -103,6 +106,7 @@ struct ScanSpec {
     start_inclusive: bool,
     end: Vec<BoundScalar>,
     end_inclusive: bool,
+    stop: Option<BoundScalar>,
 }
 
 enum Node {
@@ -261,6 +265,11 @@ enum Node {
         name: Ident,
         width: usize,
     },
+    Top {
+        input: Box<Node>,
+        spec: TopSpec,
+        state: Box<TopState>,
+    },
     Materialize {
         input: Box<Node>,
         body: Box<Node>,
@@ -391,6 +400,28 @@ struct Run {
 struct Buffered {
     tuple: Tuple,
     bytes: Vec<u8>,
+}
+
+struct TopSpec {
+    from: BoundScalar,
+    to: BoundScalar,
+    by: Vec<u16>,
+    ord: Option<u16>,
+    ordered: bool,
+}
+
+enum TopState {
+    Pending,
+    Stream { pos: u64, from: u64, to: u64 },
+    Rows { rows: Vec<Tuple>, pos: usize },
+    Done,
+}
+
+/// Largest `BY` key first, so the peek is the worst tuple still kept.
+struct TopItem {
+    tuple: Tuple,
+    by: Vec<u16>,
+    bytes: usize,
 }
 
 /// Smallest tuple first. `run` breaks ties so the heap order is total.
@@ -897,6 +928,7 @@ fn inputs(kind: &PhysKind) -> Vec<&PhysOp> {
         | PhysKind::Ungroup { input, .. }
         | PhysKind::Wrap { input, .. }
         | PhysKind::Unwrap { input, .. }
+        | PhysKind::Top { input, .. }
         | PhysKind::IndexNestedLoop { outer: input, .. }
         | PhysKind::IndexSemi { outer: input, .. }
         | PhysKind::IndexAnti { outer: input, .. } => vec![input],
@@ -963,6 +995,7 @@ fn supported(kind: &PhysKind) -> Result<()> {
         | PhysKind::Ungroup { .. }
         | PhysKind::Wrap { .. }
         | PhysKind::Unwrap { .. }
+        | PhysKind::Top { .. }
         | PhysKind::Materialize { .. }
         | PhysKind::WithRead { .. }
         | PhysKind::Literal { .. }
@@ -990,6 +1023,7 @@ fn build(op: &PhysOp) -> Result<Node> {
             start_inclusive,
             end,
             end_inclusive,
+            stop,
         } => Node::Scan {
             spec: ScanSpec {
                 rel: *rel,
@@ -998,6 +1032,7 @@ fn build(op: &PhysOp) -> Result<Node> {
                 start_inclusive: *start_inclusive,
                 end: end.clone(),
                 end_inclusive: *end_inclusive,
+                stop: stop.clone(),
             },
             rows: None,
             pos: 0,
@@ -1171,6 +1206,24 @@ fn build(op: &PhysOp) -> Result<Node> {
                 input: Box::new(build(input)?),
             }
         }
+        PhysKind::Top {
+            input,
+            from,
+            to,
+            by,
+            ord,
+            ordered,
+        } => Node::Top {
+            input: Box::new(build(input)?),
+            spec: TopSpec {
+                from: from.clone(),
+                to: to.clone(),
+                by: by.clone(),
+                ord: *ord,
+                ordered: *ordered,
+            },
+            state: Box::new(TopState::Pending),
+        },
         PhysKind::Materialize { input, body, slot } => Node::Materialize {
             heading: input.heading.clone(),
             slot: *slot,
@@ -1410,6 +1463,7 @@ fn step<S: Storage>(pager: &mut Pager<S>, ctx: &mut Ctx, node: &mut Node) -> Res
             name,
             width,
         } => unwrap_next(pager, ctx, input, *attr, name, *width),
+        Node::Top { input, spec, state } => top_next(pager, ctx, input, spec, state),
         Node::Materialize {
             input,
             body,
@@ -3011,6 +3065,157 @@ impl Ord for HeapItem {
     }
 }
 
+impl PartialEq for TopItem {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == Ordering::Equal
+    }
+}
+
+impl Eq for TopItem {}
+
+impl PartialOrd for TopItem {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for TopItem {
+    fn cmp(&self, other: &Self) -> Ordering {
+        sort_ord(&self.tuple, &other.tuple, &self.by)
+    }
+}
+
+fn top_next<S: Storage>(
+    pager: &mut Pager<S>,
+    ctx: &mut Ctx,
+    input: &mut Node,
+    spec: &TopSpec,
+    state: &mut TopState,
+) -> Result<Option<Tuple>> {
+    if matches!(state, TopState::Pending) {
+        let from = top_limit(ctx, &spec.from)?;
+        let to = top_limit(ctx, &spec.to)?;
+        if from > to {
+            return Err(Error::type_error("TOP bounds must satisfy 0 <= n <= m"));
+        }
+        if to == 0 {
+            *state = TopState::Done;
+        } else if spec.ordered {
+            *state = TopState::Stream { pos: 0, from, to };
+        } else {
+            let rows = assemble_top(pager, ctx, input, spec, from, to)?;
+            *state = TopState::Rows { rows, pos: 0 };
+        }
+    }
+    match state {
+        TopState::Pending => Err(internal("top")),
+        TopState::Done => Ok(None),
+        TopState::Stream { pos, from, to } => loop {
+            if *pos >= *to {
+                return Ok(None);
+            }
+            let Some(tuple) = step(pager, ctx, input)? else {
+                return Ok(None);
+            };
+            *pos = pos.checked_add(1).ok_or_else(|| internal("top"))?;
+            if *pos <= *from {
+                continue;
+            }
+            return with_position(tuple, *pos, spec.ord).map(Some);
+        },
+        TopState::Rows { rows, pos } => {
+            if *pos >= rows.len() {
+                return Ok(None);
+            }
+            let tuple = rows[*pos].clone();
+            *pos += 1;
+            Ok(Some(tuple))
+        }
+    }
+}
+
+fn assemble_top<S: Storage>(
+    pager: &mut Pager<S>,
+    ctx: &mut Ctx,
+    input: &mut Node,
+    spec: &TopSpec,
+    from: u64,
+    to: u64,
+) -> Result<Vec<Tuple>> {
+    if to == 0 {
+        return Ok(Vec::new());
+    }
+    let limit = usize::try_from(to).unwrap_or(usize::MAX);
+    let mut heap = BinaryHeap::<TopItem>::new();
+    let mut used = 0usize;
+    while let Some(tuple) = step(pager, ctx, input)? {
+        check_keys(&tuple, &spec.by)?;
+        if heap.len() == limit {
+            let keep = heap
+                .peek()
+                .is_some_and(|worst| sort_ord(&tuple, &worst.tuple, &spec.by) == Ordering::Less);
+            if !keep {
+                continue;
+            }
+            let popped = heap.pop().ok_or_else(|| internal("top"))?;
+            used = used.saturating_sub(popped.bytes);
+        }
+        let bytes = encode_tuple(&tuple)?.len();
+        let Some(next) = used.checked_add(bytes) else {
+            return Err(sort_exhausted());
+        };
+        if next > ctx.sort_memory {
+            return Err(sort_exhausted());
+        }
+        used = next;
+        heap.push(TopItem {
+            tuple,
+            by: spec.by.clone(),
+            bytes,
+        });
+    }
+    let mut kept: Vec<TopItem> = heap.into_vec();
+    kept.sort_by(|left, right| sort_ord(&left.tuple, &right.tuple, &spec.by));
+    let start = usize::try_from(from).unwrap_or(usize::MAX);
+    if start >= kept.len() {
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::new();
+    for (offset, item) in kept.into_iter().skip(start).enumerate() {
+        let position = from
+            .checked_add(u64::try_from(offset).map_err(|_| internal("top"))?)
+            .and_then(|value| value.checked_add(1))
+            .ok_or_else(|| internal("top"))?;
+        out.push(with_position(item.tuple, position, spec.ord)?);
+    }
+    Ok(out)
+}
+
+fn with_position(tuple: Tuple, position: u64, ord: Option<u16>) -> Result<Tuple> {
+    if ord.is_none() {
+        return Ok(tuple);
+    }
+    let position = i64::try_from(position).map_err(|_| internal("top"))?;
+    let mut values = tuple.values().to_vec();
+    values.push(Value::Int(position));
+    Ok(Tuple::new(values))
+}
+
+fn top_limit(ctx: &mut Ctx, expr: &BoundScalar) -> Result<u64> {
+    match eval_scalar(&mut ctx.types, &ctx.params, expr)? {
+        Value::Int(value) if value >= 0 => u64::try_from(value).map_err(|_| internal("top")),
+        Value::Int(_) => Err(Error::type_error("TOP bounds must satisfy 0 <= n <= m")),
+        _ => Err(Error::type_error("TOP bound must be an integer")),
+    }
+}
+
+fn sort_exhausted() -> Error {
+    Error::new(
+        ErrorKind::Limits(LimitKind::Memory),
+        "sort memory is exhausted",
+    )
+}
+
 fn scan_next<S: Storage>(
     pager: &mut Pager<S>,
     ctx: &mut Ctx,
@@ -3062,20 +3267,40 @@ fn load_scan<S: Storage>(
 ) -> Result<Vec<Tuple>> {
     let start = encode_bounds(ctx, &spec.start)?;
     let end = encode_bounds(ctx, &spec.end)?;
+    let mut remaining = match &spec.stop {
+        Some(bound) => Some(top_limit(ctx, bound)?),
+        None => None,
+    };
+    if remaining == Some(0) {
+        return Ok(Vec::new());
+    }
     let rel = stored(ctx, spec.rel)?;
     let index = index_of(&rel, spec.index)?;
-    let records = btree::scan(pager, index.root)?;
-    let mut rows = Vec::new();
-    for (key, payload) in records {
+    let mut payloads = Vec::new();
+    btree::visit_records(pager, index.root, |key, payload| {
         if !in_bounds(
-            &key,
+            key,
             start.as_deref(),
             spec.start_inclusive,
             end.as_deref(),
             spec.end_inclusive,
         ) {
-            continue;
+            return Ok(true);
         }
+        if remaining == Some(0) {
+            return Ok(false);
+        }
+        payloads.push(payload.to_vec());
+        if let Some(left) = remaining.as_mut() {
+            *left -= 1;
+            if *left == 0 {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    })?;
+    let mut rows = Vec::with_capacity(payloads.len());
+    for payload in payloads {
         rows.push(tuple_from(&rel, index.clustered, pager, &payload)?);
     }
     Ok(rows)

@@ -323,6 +323,40 @@ impl RelBuilder {
         })
     }
 
+    /// `TOP from TO to BY { by }`. `as_name` adds the 1-based position.
+    ///
+    /// Duplicate names in `by`, and an `as_name` that is one of them, are type
+    /// errors. Unknown names are left for bind.
+    pub fn top(self, from: ScalarExpr, to: ScalarExpr, by: &[&str], as_name: Option<&str>) -> Self {
+        self.map(|input| {
+            let by = idents(by.iter().copied())?;
+            let mut seen = BTreeSet::new();
+            for name in &by {
+                if !seen.insert(name.clone()) {
+                    return Err(Error::type_error(format!("duplicate attribute `{name}`")));
+                }
+            }
+            let ord = match as_name {
+                Some(name) => Some(Ident::new(name)?),
+                None => None,
+            };
+            if let Some(name) = &ord
+                && by.iter().any(|item| item == name)
+            {
+                return Err(Error::type_error(format!(
+                    "attribute `{name}` already exists"
+                )));
+            }
+            Ok(RelExpr::Top {
+                input: Box::new(input),
+                from,
+                to,
+                by,
+                ord,
+            })
+        })
+    }
+
     /// `WITH name := self : body`.
     pub fn with(self, name: &str, body: Self) -> Self {
         Self {
@@ -1051,6 +1085,59 @@ impl<'a> CheckedRel<'a> {
     /// `UNWRAP`.
     pub fn unwrap(self, attr: &str) -> Result<Self> {
         self.unpack(attr, false)
+    }
+
+    /// `TOP from TO to BY { by }`. `as_name` appends an `INT` position.
+    ///
+    /// The `BY` list has to name known attributes. Key coverage is checked by bind.
+    pub fn top(
+        self,
+        from: ScalarExpr,
+        to: ScalarExpr,
+        by: &[&str],
+        as_name: Option<&str>,
+    ) -> Result<Self> {
+        let by = idents(by.iter().copied())?;
+        let mut seen = BTreeSet::new();
+        for name in &by {
+            if self.heading.get(name).is_none() {
+                return Err(Error::type_error(format!("unknown attribute `{name}`")));
+            }
+            if !seen.insert(name.clone()) {
+                return Err(Error::type_error(format!("duplicate attribute `{name}`")));
+            }
+        }
+        let ord = match as_name {
+            Some(name) => {
+                let name = Ident::new(name)?;
+                if self.heading.get(&name).is_some() {
+                    return Err(Error::type_error(format!(
+                        "attribute `{name}` already exists"
+                    )));
+                }
+                Some(name)
+            }
+            None => None,
+        };
+        let mut attrs = Vec::new();
+        for attr in self.heading.attrs() {
+            attrs.push((attr.name.clone(), attr.ty.clone()));
+        }
+        if let Some(name) = &ord {
+            attrs.push((name.clone(), TypeRef::named(Ident::builtin("Int"))));
+        }
+        let heading = Heading::try_new(attrs)?;
+        Ok(Self {
+            expr: RelExpr::Top {
+                input: Box::new(self.expr),
+                from,
+                to,
+                by,
+                ord,
+            },
+            heading,
+            ..self
+        })
     }
 
     fn unpack(self, attr: &str, group: bool) -> Result<Self> {

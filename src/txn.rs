@@ -2550,7 +2550,7 @@ mod tests {
             "S EXTEND { n := status } EXTEND { m := n + 1 }",
             "S EXTEND { n := 1, m := status }",
             "SUMMARIZE S BY { id } : { n := COUNT(), total := SUM(status), lo := MIN(status), hi := MAX(status) }",
-            "SUMMARIZE S BY { city } : { n := COUNT(), top := MAX(status), bot := MIN(status) }",
+            "SUMMARIZE S BY { city } : { n := COUNT(), `top` := MAX(status), bot := MIN(status) }",
             "SUMMARIZE S : { n := COUNT(), a := AND(ok), o := OR(ok) }",
             "SUMMARIZE S BY { city } : { lo := MIN(id), hi := MAX(id) }",
             "SUMMARIZE E : { n := COUNT() }",
@@ -4323,6 +4323,19 @@ mod tests {
                     agree(&mut txn, &mut env, "r JOIN (s JOIN t)")
                 );
                 let name = r.heading().attrs()[0].name.as_str();
+                let by = r
+                    .heading()
+                    .attrs()
+                    .iter()
+                    .map(|attr| attr.name.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                agree(&mut txn, &mut env, &format!("r TOP 1 BY {{ {by} }}"));
+                agree(
+                    &mut txn,
+                    &mut env,
+                    &format!("r TOP 1 TO 3 BY {{ {by} }} AS ord"),
+                );
                 let projected = format!("r {{ {name} }}");
                 assert_eq!(
                     agree(&mut txn, &mut env, &projected),

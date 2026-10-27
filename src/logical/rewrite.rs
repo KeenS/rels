@@ -72,6 +72,7 @@ fn push_children<'a>(op: &'a Op, stack: &mut Vec<&'a Op>) {
         | OpKind::Ungroup { input, .. }
         | OpKind::Wrap { input, .. }
         | OpKind::Unwrap { input, .. }
+        | OpKind::Top { input, .. }
         | OpKind::DeltaInsert { input, .. }
         | OpKind::DeltaUnion { input, .. }
         | OpKind::DeltaMinus { input, .. }
@@ -237,6 +238,26 @@ fn rewrite_op(op: &Op) -> Result<Op> {
                 kind: OpKind::Group {
                     input: Box::new(input),
                     cols: cols.clone(),
+                },
+            }))
+        }
+        OpKind::Top {
+            input,
+            from,
+            to,
+            by,
+            ord,
+        } => {
+            let input = rewrite_op(input)?;
+            Ok(stamp(Op {
+                heading: op.heading.clone(),
+                keys: None,
+                kind: OpKind::Top {
+                    input: Box::new(input),
+                    from: fold_scalar(from),
+                    to: fold_scalar(to),
+                    by: by.clone(),
+                    ord: *ord,
                 },
             }))
         }
@@ -1178,6 +1199,19 @@ fn fold_bound_kind(kind: &BoundKind) -> BoundKind {
             input: Box::new(fold_bound(input)),
             cols: cols.clone(),
         },
+        BoundKind::Top {
+            input,
+            from,
+            to,
+            by,
+            ord,
+        } => BoundKind::Top {
+            input: Box::new(fold_bound(input)),
+            from: fold_scalar(from),
+            to: fold_scalar(to),
+            by: by.clone(),
+            ord: *ord,
+        },
         BoundKind::Ungroup { input, attr } => BoundKind::Ungroup {
             input: Box::new(fold_bound(input)),
             attr: *attr,
@@ -1589,6 +1623,9 @@ fn bound_can_fail(bound: &Bound) -> bool {
         | BoundKind::Rename { input }
         | BoundKind::Group { input, .. }
         | BoundKind::Wrap { input, .. } => bound_can_fail(input),
+        BoundKind::Top {
+            input, from, to, ..
+        } => bound_can_fail(input) || scalar_can_fail(from) || scalar_can_fail(to),
         BoundKind::Ungroup { .. } | BoundKind::Unwrap { .. } => true,
         BoundKind::Restrict { input, pred } => bound_can_fail(input) || bool_can_fail(pred),
         BoundKind::Extend { input, items } => {
@@ -1627,6 +1664,9 @@ fn rel_can_fail(op: &Op) -> bool {
         | OpKind::Rename { input }
         | OpKind::Group { input, .. }
         | OpKind::Wrap { input, .. } => rel_can_fail(input),
+        OpKind::Top {
+            input, from, to, ..
+        } => rel_can_fail(input) || scalar_can_fail(from) || scalar_can_fail(to),
         OpKind::Ungroup { .. } | OpKind::Unwrap { .. } => true,
         OpKind::Restrict { input, pred } => rel_can_fail(input) || bool_can_fail(pred),
         OpKind::Extend { input, items } => rel_can_fail(input) || items.iter().any(scalar_can_fail),
@@ -1736,6 +1776,9 @@ mod tests {
             | OpKind::Ungroup { input, .. }
             | OpKind::Wrap { input, .. }
             | OpKind::Unwrap { input, .. } => has_div(input),
+            OpKind::Top {
+                input, from, to, ..
+            } => has_div(input) || scalar_div(from) || scalar_div(to),
             OpKind::Join { left, right, .. }
             | OpKind::Times { left, right }
             | OpKind::Matching { left, right, .. }

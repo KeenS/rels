@@ -380,6 +380,15 @@ rels> Place { country } INTERSECT Stay { country };
 RELATION { country Text } { TUPLE { country "France" } }
 ```
 
+`TOP n BY { attrs }` keeps the first `n` tuples of the order those attributes determine. `TOP n TO m` skips `n` and stops before `m`. The result is still a set. `AS ord` records the 1-based position in that full order.
+
+```shell
+rels> Place TOP 2 BY { name };
+RELATION { name Text, country Text } { TUPLE { name "London", country "UK" }, TUPLE { name "Lyon", country "France" } }
+rels> Place TOP 1 TO 3 BY { name } AS ord;
+RELATION { name Text, country Text, ord Int } { TUPLE { name "Lyon", country "France", ord 2 }, TUPLE { name "Paris", country "France", ord 3 } }
+```
+
 ## Several writes at once
 
 A write statement can list several arms, separated by commas, and one semicolon. Every arm reads the database from before the statement. No target is repeated. Constraints run after every arm is installed.
@@ -556,7 +565,9 @@ RELATION { kind Text, detail Text } { }
 | `SELECT DISTINCT` | Projection, which is already a set |
 | `WHERE a IN (SELECT ...)` | `MATCHING` |
 | `GROUP BY` | `SUMMARIZE ... BY { ... }` |
-| `ORDER BY`, `LIMIT`, `OFFSET` | Not in the language. A host may sort with `RelationValue::sorted` |
+| `ORDER BY` | Not an operator. A result is a set. A host may sort with `RelationValue::sorted` |
+| `LIMIT n` | `TOP n BY { attrs }` |
+| `OFFSET k LIMIT n` | `TOP k TO (k + n) BY { attrs }` |
 | Implicit cast | `CAST`, or a selector |
 | `a = b` for two tables | `(a) EQ (b)`. Bare `a = b` compares attributes |
 

@@ -1758,6 +1758,17 @@ fn walk_expr(expr: &RelExpr, visit: &mut dyn for<'a> FnMut(Site<'a>)) {
             as_name: _,
         }
         | RelExpr::Unwrap { input, attr: _ } => walk_expr(input, visit),
+        RelExpr::Top {
+            input,
+            from,
+            to,
+            by: _,
+            ord: _,
+        } => {
+            walk_expr(input, visit);
+            walk_scalar(from, visit);
+            walk_scalar(to, visit);
+        }
     }
 }
 
@@ -1936,6 +1947,13 @@ fn op_mentions(op: &Op, rel: RelId) -> bool {
         | OpKind::Ungroup { input, attr: _ }
         | OpKind::Wrap { input, cols: _ }
         | OpKind::Unwrap { input, attr: _ } => op_mentions(input, rel),
+        OpKind::Top {
+            input,
+            from,
+            to,
+            by: _,
+            ord: _,
+        } => op_mentions(input, rel) || scalar_mentions(from, rel) || scalar_mentions(to, rel),
         OpKind::DeltaInsert { rel: id, input }
         | OpKind::DeltaUnion { rel: id, input }
         | OpKind::DeltaMinus { rel: id, input }
@@ -2021,6 +2039,13 @@ fn bound_mentions(bound: &Bound, rel: RelId) -> bool {
         | BoundKind::Ungroup { input, attr: _ }
         | BoundKind::Wrap { input, cols: _ }
         | BoundKind::Unwrap { input, attr: _ } => bound_mentions(input, rel),
+        BoundKind::Top {
+            input,
+            from,
+            to,
+            by: _,
+            ord: _,
+        } => bound_mentions(input, rel) || scalar_mentions(from, rel) || scalar_mentions(to, rel),
         BoundKind::Insert { rel: id, input } | BoundKind::Assign { rel: id, input } => {
             *id == rel || bound_mentions(input, rel)
         }

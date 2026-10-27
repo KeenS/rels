@@ -47,6 +47,7 @@ pub(crate) fn infer_keys(kind: &BoundKind) -> Option<Vec<Vec<u16>>> {
             Some(group_key(grouped))
         }
         BoundKind::Wrap { input, cols } => wrap_keys(&input.keys, &input.heading, cols),
+        BoundKind::Top { input, ord, .. } => top_keys(&input.heading, &input.keys, *ord),
     }
 }
 
@@ -89,6 +90,7 @@ pub(crate) fn infer_op(op: &Op) -> Option<Vec<Vec<u16>>> {
             Some(group_key(grouped))
         }
         OpKind::Wrap { input, cols } => wrap_keys(&input.keys, &input.heading, cols),
+        OpKind::Top { input, ord, .. } => top_keys(&input.heading, &input.keys, *ord),
     }
 }
 
@@ -218,6 +220,21 @@ fn non_empty(keys: Vec<Vec<u16>>) -> Option<Vec<Vec<u16>>> {
     } else {
         Some(canon(keys))
     }
+}
+
+fn top_keys(
+    heading: &Heading,
+    keys: &Option<Vec<Vec<u16>>>,
+    ord: Option<u16>,
+) -> Option<Vec<Vec<u16>>> {
+    let mut out = match keys {
+        Some(keys) if !keys.is_empty() => keys.clone(),
+        _ => vec![heading.attrs().iter().map(|attr| attr.ordinal).collect()],
+    };
+    if let Some(ord) = ord {
+        out.push(vec![ord]);
+    }
+    Some(canon(out))
 }
 
 fn group_key(width: usize) -> Vec<Vec<u16>> {

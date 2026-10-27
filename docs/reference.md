@@ -26,7 +26,7 @@ There is no decimal literal.
 
 ### Keywords
 
-`ALL`, `AND`, `AS`, `BOOL`, `BUT`, `BY`, `BYTES`, `CASE`, `CAST`, `CHECK`, `CONSTRAINT`, `COUNT`, `DATABASE`, `DEC`, `DELETE`, `DISTINCT`, `DROP`, `ELSE`, `END`, `EQ`, `EXISTS`, `EXPLAIN`, `EXTEND`, `FALSE`, `GROUP`, `IF`, `INDEX`, `INSERT`, `INT`, `INTERSECT`, `IS`, `JOIN`, `KEY`, `MATCHING`, `MAX`, `MIN`, `MINUS`, `NE`, `NOT`, `ON`, `OR`, `POSSREP`, `RELATION`, `RENAME`, `SET`, `SORT`, `SUBSET`, `SUBSET_OF`, `SUM`, `SUMMARIZE`, `SUPERSET`, `SUPERSET_OF`, `SYS`, `TABLE_DEE`, `TABLE_DUM`, `TEXT`, `THE`, `THEN`, `TIMES`, `TO`, `TRUE`, `TUPLE`, `TYPE`, `UNGROUP`, `UNION`, `UNWRAP`, `UPDATE`, `USER_VERSION`, `VIEW`, `WHEN`, `WHERE`, `WITH`, `WRAP`.
+`ALL`, `AND`, `AS`, `BOOL`, `BUT`, `BY`, `BYTES`, `CASE`, `CAST`, `CHECK`, `CONSTRAINT`, `COUNT`, `DATABASE`, `DEC`, `DELETE`, `DISTINCT`, `DROP`, `ELSE`, `END`, `EQ`, `EXISTS`, `EXPLAIN`, `EXTEND`, `FALSE`, `GROUP`, `IF`, `INDEX`, `INSERT`, `INT`, `INTERSECT`, `IS`, `JOIN`, `KEY`, `MATCHING`, `MAX`, `MIN`, `MINUS`, `NE`, `NOT`, `ON`, `OR`, `POSSREP`, `RELATION`, `RENAME`, `SET`, `SORT`, `SUBSET`, `SUBSET_OF`, `SUM`, `SUMMARIZE`, `SUPERSET`, `SUPERSET_OF`, `SYS`, `TABLE_DEE`, `TABLE_DUM`, `TEXT`, `THE`, `THEN`, `TIMES`, `TO`, `TOP`, `TRUE`, `TUPLE`, `TYPE`, `UNGROUP`, `UNION`, `UNWRAP`, `UPDATE`, `USER_VERSION`, `VIEW`, `WHEN`, `WHERE`, `WITH`, `WRAP`.
 
 ## Grammar
 
@@ -87,6 +87,7 @@ postfix_tail   := "WHERE" bool_expr
                 | "UNGROUP" ident
                 | "WRAP" "{" attr_list "}" "AS" ident
                 | "UNWRAP" ident
+                | "TOP" scalar [ "TO" scalar ] "BY" "{" attr_list "}" [ "AS" ident ]
 primary        := name | "TABLE_DEE" | "TABLE_DUM"
                 | "RELATION" heading "{" [ tuple ("," tuple)* ] "}"
                 | "RELATION" "{" tuple ("," tuple)* "}"
@@ -149,7 +150,7 @@ The `=` / `<>` choice is made from tokens, before the catalog is consulted:
 1. `EQ`, `NE`, `SUBSET_OF`, `SUBSET`, `SUPERSET_OF`, and `SUPERSET` are relation comparisons. The printer spells equality `EQ` and inequality `NE`.
 2. `<`, `<=`, `>`, and `>=` are scalar comparisons. A bare name in scalar position is an attribute.
 3. `=` and `<>` are scalar comparisons when the left side is a scalar form: a bare name, `ident.ident`, a literal, a parameter, `IF`, `CASE`, a constructor, `CAST`, a selector, `THE`, a parenthesized scalar, or arithmetic. `status = city` compares two attributes. `(S) = (SP)` is the same rule. It is not relation equality.
-4. `=` and `<>` are relation comparisons when the left side has already consumed a relation-only token (`TABLE_DEE`, `TABLE_DUM`, `RELATION`, `WITH`, `SUMMARIZE`, `JOIN`, `TIMES`, `MATCHING`, `UNION`, `MINUS`, `INTERSECT`, `WHERE`, `{`, `RENAME`, `EXTEND`, `GROUP`, `UNGROUP`, `WRAP`, `UNWRAP`). `(S WHERE city = "London") = (S WHERE city = "Paris")` compares relations. The printer still emits `EQ`.
+4. `=` and `<>` are relation comparisons when the left side has already consumed a relation-only token (`TABLE_DEE`, `TABLE_DUM`, `RELATION`, `WITH`, `SUMMARIZE`, `JOIN`, `TIMES`, `MATCHING`, `UNION`, `MINUS`, `INTERSECT`, `WHERE`, `{`, `RENAME`, `EXTEND`, `GROUP`, `UNGROUP`, `WRAP`, `UNWRAP`, `TOP`). `(S WHERE city = "London") = (S WHERE city = "Paris")` compares relations. The printer still emits `EQ`.
 
 `ident` followed by `<...>::` is a generic constructor. `ident` followed by `<` without a closing `>` before `::` is an attribute and a comparison, so `status < 10` stays a comparison. In a type position, `<` always opens type arguments.
 
@@ -159,7 +160,7 @@ Precedence, tightest first:
 | --- | --- |
 | Scalar | unary `-`, then `*` `/`, then `+` `-`, then `\|\|`, then `IF` |
 | Boolean | `NOT`, then `AND`, then `OR` |
-| Relation | postfix (`WHERE`, project, `RENAME`, `EXTEND`, `GROUP`, `UNGROUP`, `WRAP`, `UNWRAP`), then `JOIN` `TIMES` `MATCHING` `NOT MATCHING`, then `UNION` `INTERSECT` `MINUS`, and `WITH` around that |
+| Relation | postfix (`WHERE`, project, `RENAME`, `EXTEND`, `GROUP`, `UNGROUP`, `WRAP`, `UNWRAP`, `TOP`), then `JOIN` `TIMES` `MATCHING` `NOT MATCHING`, then `UNION` `INTERSECT` `MINUS`, and `WITH` around that |
 
 `a || b + c` is `a || (b + c)`. Comparisons do not associate: chain them with `AND`. Postfix binds to one primary, so `S WHERE a = 1 UNION S WHERE b = 2` is `(S WHERE a = 1) UNION (S WHERE b = 2)`.
 
@@ -293,7 +294,10 @@ A relation literal `RELATION { TUPLE { ... }, ... }` infers the heading from the
 | `UNGROUP a` | The outer attributes, with `a`'s heading inserted where `a` was | One tuple per inner tuple. An empty inner relation drops the outer tuple. A name in both headings is a type error |
 | `WRAP { cols } AS a` | The input with those attributes removed, then `a` of type `TUPLE` | One output tuple per input tuple |
 | `UNWRAP a` | The nested attributes inserted where `a` was | A name collision is a type error |
+| `TOP n [TO m] BY { attrs } [AS ord]` | The input, plus `ord INT` when `AS` is present | Positions `n + 1` through `m`. `TOP n` means `TOP 0 TO n` |
 | `WITH name := expr : body` | The body | Non-recursive. A repeated use is computed once. The value is computed even when the body does not read it |
+
+`TOP` keeps a positional slice and the result is still a set. `TOP n BY { attrs }` keeps at most `n` tuples. `TOP n TO m` skips `n` and stops before `m`. A bound past the end keeps the tuples that exist, and an empty input stays empty. `n` and `m` are `INT` scalars. They cannot see the input, and they have to satisfy `0 <= n <= m`. `BY` has to contain some key, or every attribute. An empty key is contained in any `BY` list. `AS ord` stores the 1-based position in the full order of the input, so the first tuple of `TOP 10 TO 20` has position 11. Without `AS`, the heading does not change. An index whose order starts with `BY` is walked up to `m` and does not read the tail. Otherwise the engine keeps the `m` smallest tuples.
 
 Join attributes keep the left attribute's slot. Disjoint `JOIN` is a Cartesian product. `TIMES` exists so a shared name from a typo is an error instead.
 
@@ -449,7 +453,7 @@ A prepared plan stores relation ids, ordinals, the schema version, and the param
 RELATION { step INT, kind TEXT, operator TEXT, detail TEXT, est_rows INT }
 ```
 
-`step` is a preorder number. `kind` is `logical` or `physical`. The operator name for a unique-key point is `IndexLookup`. A non-unique equality range is `IndexScan`. A projection that reads a distinct index is `DistinctScan`. Grouped `COUNT()` on that index is `DistinctCount`. A probe of it is `DistinctProbe`, and a union that scans it is `DistinctUnion`. `EXPLAIN` does not run the query.
+`step` is a preorder number. `kind` is `logical` or `physical`. The operator name for a unique-key point is `IndexLookup`. A non-unique equality range is `IndexScan`. A projection that reads a distinct index is `DistinctScan`. Grouped `COUNT()` on that index is `DistinctCount`. A probe of it is `DistinctProbe`, and a union that scans it is `DistinctUnion`. A positional slice is `Top`. `EXPLAIN` does not run the query.
 
 `CHECK DATABASE` returns `{ kind TEXT, detail TEXT }` and is empty when the check finds nothing. Kinds include structural faults, `sequential inclusion`, and `low fanout`. A distinct index whose counts disagree with its relation is a structural fault. A low-fanout detail looks like `{index} page {id}: ...`. A root page is exempt, and a page with a single cell is exempt. `CHECK` does not repair the file. It is allowed on a read-only open that has no leftover log. `EXPLAIN CHECK DATABASE` is rejected.
 
@@ -505,7 +509,7 @@ Built-in type ids below 100 are reserved. `Option` is type id 10.
 | `NeedsRecovery` | A read-only open found a non-empty log |
 | `Corruption` | The file is not a readable database image |
 
-Fuel is charged once per produced tuple of a stored scan, a literal, a join, a set operator, an aggregate, or a group or ungroup. Extend, wrap, unwrap, sort, and a `WITH` read do not charge it again.
+Fuel is charged once per produced tuple of a stored scan, a literal, a join, a set operator, an aggregate, or a group or ungroup. Extend, wrap, unwrap, sort, `TOP`, and a `WITH` read do not charge it again. A `TOP` reads the tuples it ranks. An ordered index stops after the end bound, so the tail is not charged.
 
 ## Running it
 

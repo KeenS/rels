@@ -226,6 +226,14 @@ pub(crate) enum BoundKind {
         input: Box<Bound>,
         attr: u16,
     },
+    /// Positions `from + 1` through `to` of the order `by`. `ord` is the new attribute.
+    Top {
+        input: Box<Bound>,
+        from: BoundScalar,
+        to: BoundScalar,
+        by: Vec<u16>,
+        ord: Option<u16>,
+    },
     Insert {
         rel: RelId,
         input: Box<Bound>,
@@ -331,6 +339,14 @@ pub(crate) enum OpKind {
     Unwrap {
         input: Box<Op>,
         attr: u16,
+    },
+    /// Positions `from + 1` through `to` of the order `by`. `ord` is the new attribute.
+    Top {
+        input: Box<Op>,
+        from: BoundScalar,
+        to: BoundScalar,
+        by: Vec<u16>,
+        ord: Option<u16>,
     },
     DeltaInsert {
         rel: RelId,
@@ -482,6 +498,13 @@ mod tests {
                 input: leaf(),
                 attr: 0,
             }),
+            empty_op(OpKind::Top {
+                input: leaf(),
+                from: crate::logical::BoundScalar::Lit(crate::value::Value::Int(0)),
+                to: crate::logical::BoundScalar::Lit(crate::value::Value::Int(0)),
+                by: Vec::new(),
+                ord: None,
+            }),
             empty_op(OpKind::DeltaInsert {
                 rel: RelId(1),
                 input: leaf(),
@@ -509,6 +532,6 @@ mod tests {
             }),
             empty_op(OpKind::MultiWrite { arms: Vec::new() }),
         ];
-        assert_eq!(ops.len(), 29);
+        assert_eq!(ops.len(), 30);
     }
 }
