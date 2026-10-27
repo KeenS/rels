@@ -357,6 +357,29 @@ rels> EXPLAIN S WHERE sno = Sno("S1");
 …
 ```
 
+`DISTINCT BY "HASH"` stores each value of the listed attributes once, with a count of the tuples that share it. A projection of those attributes reads that index. So does an intersection of two such projections. The index is an access path. Dropping it removes the counts.
+
+```shell
+rels> RELATION Place { name TEXT, country TEXT } { KEY { name } };
+rels> INSERT Place RELATION {
+...>   TUPLE { name "London", country "UK" },
+...>   TUPLE { name "Paris", country "France" },
+...>   TUPLE { name "Lyon", country "France" }
+...> };
+rels> INDEX place_country ON Place { country } DISTINCT BY "HASH";
+rels> Place { country };
+RELATION { country Text } { TUPLE { country "France" }, TUPLE { country "UK" } }
+rels> EXPLAIN Place { country };
+…
+rels> RELATION Stay { name TEXT, country TEXT } { KEY { name } };
+rels> INSERT Stay RELATION {
+...>   TUPLE { name "Anne", country "France" },
+...>   TUPLE { name "Bo", country "Spain" }
+...> };
+rels> Place { country } INTERSECT Stay { country };
+RELATION { country Text } { TUPLE { country "France" } }
+```
+
 ## Several writes at once
 
 A write statement can list several arms, separated by commas, and one semicolon. Every arm reads the database from before the statement. No target is repeated. Constraints run after every arm is installed.
@@ -515,7 +538,7 @@ RELATION { sname Text } { TUPLE { sname "Smith" } }
 (S WHERE status >= $1 AND city = :city) { sno, sname }
 ```
 
-`CHECK DATABASE` returns `{ kind TEXT, detail TEXT }`. An empty result means the check found nothing. It reports structural faults, an inclusion that has to scan, and a thin index. It does not evaluate a general boolean constraint, and it does not repair anything. `shipper` starts from `S.sno`, which is the clustered key, so the inclusion has a leading index.
+`CHECK DATABASE` returns `{ kind TEXT, detail TEXT }`. An empty result means the check found nothing. It reports structural faults, an inclusion that has to scan, and a thin index. A distinct index whose counts disagree with its relation is a structural fault. It does not evaluate a general boolean constraint, and it does not repair anything. `shipper` starts from `S.sno`, which is the clustered key, so the inclusion has a leading index.
 
 ```shell
 rels> CHECK DATABASE;

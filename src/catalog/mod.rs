@@ -15,6 +15,6 @@ pub(crate) use ddl::load_snapshot;
 pub(crate) use ddl::load_type_env;
 pub(crate) use layout::{layout_of, spell_type};
 pub(crate) use mutate::{
-    IndexSpec, create_base, delete_key, get_key, insert_tuple, probe_index, replace_relation,
-    scan_rel, update_tuple,
+    IndexSpec, create_base, delete_key, distinct_mismatch, get_key, insert_tuple, probe_index,
+    replace_relation, scan_rel, update_tuple,
 };

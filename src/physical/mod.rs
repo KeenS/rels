@@ -16,7 +16,7 @@ mod cost;
 
 use std::collections::{BTreeSet, HashMap};
 
-use crate::ast::CmpOp;
+use crate::ast::{AggFunc, CmpOp};
 use crate::error::{Error, ErrorKind, Result};
 use crate::logical::{AttrRef, BoundAgg, BoundBool, BoundScalar, Op, OpKind, RelId};
 use crate::value::{Heading, Ident, RelationValue, Tuple, TypeRef, Value};
@@ -37,6 +37,10 @@ pub(crate) struct IndexStat {
     pub(crate) attrs: Vec<u16>,
     pub(crate) unique: bool,
     pub(crate) clustered: bool,
+    /// One cell per distinct key, with a stored count.
+    pub(crate) distinct: bool,
+    /// Distinct keys. Zero when `distinct` is false.
+    pub(crate) groups: u64,
     pub(crate) height: u32,
     pub(crate) overflow: u64,
 }
@@ -176,6 +180,42 @@ pub(crate) enum PhysKind {
         left: Box<PhysOp>,
         right: Box<PhysOp>,
     },
+    /// Groups of a distinct index, in the projection's column order.
+    DistinctScan {
+        rel: RelId,
+        index: u32,
+        /// Index-attribute position for each output column.
+        from: Vec<u16>,
+    },
+    /// Stored `COUNT()` groups. Every aggregate is `COUNT()`.
+    DistinctCount {
+        rel: RelId,
+        index: u32,
+        /// Index-attribute position for each group column.
+        from: Vec<u16>,
+        /// Number of `COUNT()` results, each the stored count.
+        aggs: usize,
+    },
+    /// Probe a distinct index. Semi-join and the set operators share it.
+    DistinctProbe {
+        outer: Box<PhysOp>,
+        rel: RelId,
+        index: u32,
+        /// Outer ordinals in index-attribute order.
+        key: Vec<u16>,
+        /// `true` keeps a present key. `false` keeps an absent key.
+        emit_when_present: bool,
+    },
+    /// Union that scans the larger distinct index and remembers the other side.
+    DistinctUnion {
+        kept: Box<PhysOp>,
+        rel: RelId,
+        index: u32,
+        /// Kept-tuple ordinals in index-attribute order.
+        key: Vec<u16>,
+        /// Index-attribute position for each output column.
+        from: Vec<u16>,
+    },
     HashAggregate {
         input: Box<PhysOp>,
         group: Vec<u16>,
@@ -307,7 +347,7 @@ impl Planner<'_> {
             OpKind::WithRef { slot } => self.plan_ref(heading, *slot),
             OpKind::Project { input, keep } => {
                 let child = self.plan_op(input)?;
-                Ok(plan_project(heading, &op.keys, child, keep))
+                Ok(self.plan_project(heading, &op.keys, child, keep))
             }
             OpKind::Restrict { input, pred } => self.plan_restrict(heading, input, &op.keys, pred),
             OpKind::Rename { input } => {
@@ -353,7 +393,7 @@ impl Planner<'_> {
             }
             OpKind::Summarize { input, group, aggs } => {
                 let child = self.plan_op(input)?;
-                Ok(plan_summarize(heading, child, group, aggs))
+                Ok(self.plan_summarize(heading, child, group, aggs))
             }
             OpKind::Group { input, cols } => {
                 let child = self.plan_op(input)?;
@@ -632,6 +672,9 @@ impl Planner<'_> {
             SetOp::Minus => left.est_rows,
             SetOp::Intersect => left.est_rows.min(right.est_rows),
         };
+        if let Some(kind) = distinct_set(&left, &right, kind, self.catalog) {
+            return Ok(node(heading, Order::None, est, kind));
+        }
         let kind = match kind {
             SetOp::Union => PhysKind::HashUnion {
                 left: Box::new(left),
@@ -661,6 +704,9 @@ impl Planner<'_> {
         let right_plan = self.plan_op(right)?;
         let est = left_plan.est_rows;
         let order = left_plan.order.clone();
+        if let Some(kind) = distinct_semi(&left_plan, &right_plan, on, anti, self.catalog) {
+            return Ok(node(heading, order, est, kind));
+        }
         if let Some(side) = self.inl_side(&right_plan, &left_plan, on, true) {
             let hash_cost = cost::hash_join(left_plan.est_rows, right_plan.est_rows);
             if side.cost < hash_cost {
@@ -974,13 +1020,38 @@ fn plan_literal(heading: Heading, rows: &[Vec<BoundScalar>]) -> PhysOp {
     )
 }
 
-fn plan_project(
-    heading: Heading,
-    keys: &Option<Vec<Vec<u16>>>,
-    child: PhysOp,
-    keep: &[u16],
-) -> PhysOp {
-    let need_distinct = needs_distinct(keys);
+impl Planner<'_> {
+    fn plan_project(
+        &self,
+        heading: Heading,
+        keys: &Option<Vec<Vec<u16>>>,
+        child: PhysOp,
+        keep: &[u16],
+    ) -> PhysOp {
+        let need_distinct = needs_distinct(keys);
+        if need_distinct
+            && let Some(scan) = distinct_scan(self.catalog, heading.clone(), &child, keep)
+        {
+            return scan;
+        }
+        plan_project_hash(heading, need_distinct, child, keep)
+    }
+
+    fn plan_summarize(
+        &self,
+        heading: Heading,
+        child: PhysOp,
+        group: &[u16],
+        aggs: &[BoundAgg],
+    ) -> PhysOp {
+        if let Some(scan) = distinct_count(self.catalog, &heading, &child, group, aggs) {
+            return scan;
+        }
+        plan_summarize_hash(heading, child, group, aggs)
+    }
+}
+
+fn plan_project_hash(heading: Heading, need_distinct: bool, child: PhysOp, keep: &[u16]) -> PhysOp {
     let est = if need_distinct {
         cost::distinct(child.est_rows)
     } else {
@@ -1003,7 +1074,12 @@ fn plan_project(
     )
 }
 
-fn plan_summarize(heading: Heading, child: PhysOp, group: &[u16], aggs: &[BoundAgg]) -> PhysOp {
+fn plan_summarize_hash(
+    heading: Heading,
+    child: PhysOp,
+    group: &[u16],
+    aggs: &[BoundAgg],
+) -> PhysOp {
     let est = if group.is_empty() {
         1
     } else if child.est_rows == 0 {
@@ -1101,6 +1177,9 @@ fn better(new: &Candidate, old: &Candidate) -> bool {
 }
 
 fn score_index(index: &IndexStat, pieces: &[(&BoundBool, Piece)]) -> Option<Candidate> {
+    if index.distinct {
+        return None;
+    }
     let mut eqs = Vec::new();
     let mut lower = None;
     let mut upper = None;
@@ -1404,6 +1483,276 @@ fn needs_distinct(keys: &Option<Vec<Vec<u16>>>) -> bool {
     !keys.as_ref().is_some_and(|keys| !keys.is_empty())
 }
 
+struct BaseCols {
+    rel: RelId,
+    ords: Vec<u16>,
+}
+
+fn base_columns(op: &PhysOp, catalog: &PhysCatalog) -> Option<BaseCols> {
+    match &op.kind {
+        PhysKind::DistinctScan { rel, index, from } => {
+            let found = catalog
+                .rels
+                .get(rel)?
+                .indexes
+                .iter()
+                .find(|item| item.id == *index && item.distinct)?;
+            let mut ords = Vec::with_capacity(from.len());
+            for pos in from {
+                ords.push(*found.attrs.get(usize::from(*pos))?);
+            }
+            Some(BaseCols { rel: *rel, ords })
+        }
+        PhysKind::Project { input, keep, .. } => {
+            let inner = base_columns(input, catalog)?;
+            let mut ords = Vec::with_capacity(keep.len());
+            for ord in keep {
+                ords.push(*inner.ords.get(usize::from(*ord))?);
+            }
+            Some(BaseCols {
+                rel: inner.rel,
+                ords,
+            })
+        }
+        PhysKind::IndexScan {
+            rel,
+            index,
+            start,
+            end,
+            ..
+        } if start.is_empty() && end.is_empty() => {
+            let found = catalog
+                .rels
+                .get(rel)?
+                .indexes
+                .iter()
+                .find(|item| item.id == *index)?;
+            if !found.clustered || found.distinct {
+                return None;
+            }
+            let ords = (0..op.heading.len())
+                .map(|ord| u16::try_from(ord).ok())
+                .collect::<Option<Vec<_>>>()?;
+            Some(BaseCols { rel: *rel, ords })
+        }
+        _ => None,
+    }
+}
+
+struct DistinctHit {
+    rel: RelId,
+    index: u32,
+    groups: u64,
+    key: Vec<u16>,
+    from: Vec<u16>,
+}
+
+fn distinct_hit(op: &PhysOp, catalog: &PhysCatalog) -> Option<DistinctHit> {
+    let PhysKind::DistinctScan { rel, index, from } = &op.kind else {
+        return None;
+    };
+    let found = catalog
+        .rels
+        .get(rel)?
+        .indexes
+        .iter()
+        .find(|item| item.id == *index && item.distinct)?;
+    let mut key = Vec::with_capacity(found.attrs.len());
+    for pos in 0..found.attrs.len() {
+        let pos = u16::try_from(pos).ok()?;
+        let output = from.iter().position(|item| *item == pos)?;
+        key.push(u16::try_from(output).ok()?);
+    }
+    Some(DistinctHit {
+        rel: *rel,
+        index: *index,
+        groups: found.groups,
+        key,
+        from: from.clone(),
+    })
+}
+
+fn same_attrs(index: &[u16], ords: &[u16]) -> bool {
+    index.len() == ords.len()
+        && index.iter().all(|attr| ords.contains(attr))
+        && ords.iter().all(|attr| index.contains(attr))
+}
+
+fn distinct_scan(
+    catalog: &PhysCatalog,
+    heading: Heading,
+    child: &PhysOp,
+    keep: &[u16],
+) -> Option<PhysOp> {
+    let inner = base_columns(child, catalog)?;
+    let mut ords = Vec::with_capacity(keep.len());
+    for ord in keep {
+        ords.push(*inner.ords.get(usize::from(*ord))?);
+    }
+    let index = catalog
+        .rels
+        .get(&inner.rel)?
+        .indexes
+        .iter()
+        .find(|index| index.distinct && same_attrs(&index.attrs, &ords))?;
+    let mut from = Vec::with_capacity(ords.len());
+    for ord in &ords {
+        let pos = index.attrs.iter().position(|attr| attr == ord)?;
+        from.push(u16::try_from(pos).ok()?);
+    }
+    Some(node(
+        heading,
+        Order::None,
+        index.groups,
+        PhysKind::DistinctScan {
+            rel: inner.rel,
+            index: index.id,
+            from,
+        },
+    ))
+}
+
+fn distinct_count(
+    catalog: &PhysCatalog,
+    heading: &Heading,
+    child: &PhysOp,
+    group: &[u16],
+    aggs: &[BoundAgg],
+) -> Option<PhysOp> {
+    if group.is_empty() || child.est_rows == 0 || aggs.is_empty() {
+        return None;
+    }
+    if aggs
+        .iter()
+        .any(|agg| agg.func != AggFunc::Count || agg.arg.is_some())
+    {
+        return None;
+    }
+    let base = base_columns(child, catalog)?;
+    let mut ords = Vec::with_capacity(group.len());
+    for ord in group {
+        ords.push(*base.ords.get(usize::from(*ord))?);
+    }
+    let index = catalog
+        .rels
+        .get(&base.rel)?
+        .indexes
+        .iter()
+        .find(|index| index.distinct && same_attrs(&index.attrs, &ords))?;
+    let mut from = Vec::with_capacity(ords.len());
+    for ord in &ords {
+        let pos = index.attrs.iter().position(|attr| attr == ord)?;
+        from.push(u16::try_from(pos).ok()?);
+    }
+    Some(node(
+        heading.clone(),
+        Order::None,
+        index.groups,
+        PhysKind::DistinctCount {
+            rel: base.rel,
+            index: index.id,
+            from,
+            aggs: aggs.len(),
+        },
+    ))
+}
+
+fn distinct_set(
+    left: &PhysOp,
+    right: &PhysOp,
+    kind: SetOp,
+    catalog: &PhysCatalog,
+) -> Option<PhysKind> {
+    let left_hit = distinct_hit(left, catalog);
+    let right_hit = distinct_hit(right, catalog);
+    match kind {
+        SetOp::Union => {
+            let left_est = left_hit
+                .as_ref()
+                .map(|hit| hit.groups)
+                .unwrap_or(left.est_rows);
+            let right_est = right_hit
+                .as_ref()
+                .map(|hit| hit.groups)
+                .unwrap_or(right.est_rows);
+            if let Some(hit) = right_hit.filter(|hit| hit.groups >= left_est) {
+                return Some(PhysKind::DistinctUnion {
+                    kept: Box::new(left.clone()),
+                    rel: hit.rel,
+                    index: hit.index,
+                    key: hit.key,
+                    from: hit.from,
+                });
+            }
+            let hit = left_hit.filter(|hit| hit.groups >= right_est)?;
+            Some(PhysKind::DistinctUnion {
+                kept: Box::new(right.clone()),
+                rel: hit.rel,
+                index: hit.index,
+                key: hit.key,
+                from: hit.from,
+            })
+        }
+        SetOp::Minus => {
+            let hit = right_hit?;
+            Some(probe(left, hit, false))
+        }
+        SetOp::Intersect => {
+            if let Some(hit) = right_hit {
+                return Some(probe(left, hit, true));
+            }
+            Some(probe(right, left_hit?, true))
+        }
+    }
+}
+
+fn probe(outer: &PhysOp, hit: DistinctHit, emit_when_present: bool) -> PhysKind {
+    PhysKind::DistinctProbe {
+        outer: Box::new(outer.clone()),
+        rel: hit.rel,
+        index: hit.index,
+        key: hit.key,
+        emit_when_present,
+    }
+}
+
+fn distinct_semi(
+    left: &PhysOp,
+    right: &PhysOp,
+    on: &[(u16, u16)],
+    anti: bool,
+    catalog: &PhysCatalog,
+) -> Option<PhysKind> {
+    if on.is_empty() {
+        return None;
+    }
+    let base = base_columns(right, catalog)?;
+    let mut ords = Vec::with_capacity(on.len());
+    for (_, ord) in on {
+        ords.push(*base.ords.get(usize::from(*ord))?);
+    }
+    let index = catalog
+        .rels
+        .get(&base.rel)?
+        .indexes
+        .iter()
+        .find(|index| index.distinct && same_attrs(&index.attrs, &ords))?;
+    let mut key = Vec::with_capacity(index.attrs.len());
+    for attr in &index.attrs {
+        let pair = on
+            .iter()
+            .find(|(_, ord)| base.ords.get(usize::from(*ord)).copied() == Some(*attr))?;
+        key.push(pair.0);
+    }
+    Some(PhysKind::DistinctProbe {
+        outer: Box::new(left.clone()),
+        rel: base.rel,
+        index: index.id,
+        key,
+        emit_when_present: !anti,
+    })
+}
+
 fn base_rel(op: &Op) -> Option<RelId> {
     match &op.kind {
         OpKind::Get { rel } => Some(*rel),
@@ -1435,6 +1784,9 @@ fn plain_scan<'a>(op: &PhysOp, catalog: &'a PhysCatalog) -> Option<(RelId, &'a I
     }
     let stat = catalog.rels.get(rel)?;
     let found = stat.indexes.iter().find(|item| item.id == *index)?;
+    if found.distinct {
+        return None;
+    }
     Some((*rel, found))
 }
 
@@ -1892,6 +2244,9 @@ fn children(op: &PhysOp) -> Vec<&PhysOp> {
         | PhysKind::HashUnion { left, right }
         | PhysKind::HashMinus { left, right }
         | PhysKind::HashIntersect { left, right } => vec![left, right],
+        PhysKind::DistinctProbe { outer, .. } | PhysKind::DistinctUnion { kept: outer, .. } => {
+            vec![outer]
+        }
         PhysKind::HashSemi { outer, inner, .. } | PhysKind::HashAnti { outer, inner, .. } => {
             vec![outer, inner]
         }
@@ -1899,6 +2254,8 @@ fn children(op: &PhysOp) -> Vec<&PhysOp> {
         PhysKind::MultiWrite { arms } => arms.iter().collect(),
         PhysKind::IndexScan { .. }
         | PhysKind::IndexLookup { .. }
+        | PhysKind::DistinctScan { .. }
+        | PhysKind::DistinctCount { .. }
         | PhysKind::Literal { .. }
         | PhysKind::Empty
         | PhysKind::WithRead { .. } => Vec::new(),
@@ -1924,6 +2281,10 @@ fn kind_name(kind: &PhysKind) -> &'static str {
         PhysKind::HashUnion { .. } => "HashUnion",
         PhysKind::HashMinus { .. } => "HashMinus",
         PhysKind::HashIntersect { .. } => "HashIntersect",
+        PhysKind::DistinctScan { .. } => "DistinctScan",
+        PhysKind::DistinctCount { .. } => "DistinctCount",
+        PhysKind::DistinctProbe { .. } => "DistinctProbe",
+        PhysKind::DistinctUnion { .. } => "DistinctUnion",
         PhysKind::HashAggregate { .. } => "HashAggregate",
         PhysKind::StreamAggregate { .. } => "StreamAggregate",
         PhysKind::Sort { .. } => "Sort",
@@ -2022,6 +2383,25 @@ fn detail(op: &PhysOp) -> String {
         PhysKind::HashUnion { .. }
         | PhysKind::HashMinus { .. }
         | PhysKind::HashIntersect { .. } => String::new(),
+        PhysKind::DistinctScan { rel, index, .. } | PhysKind::DistinctUnion { rel, index, .. } => {
+            format!("rel {} index {index}", rel.0)
+        }
+        PhysKind::DistinctCount {
+            rel,
+            index,
+            from,
+            aggs,
+        } => format!(
+            "rel {} index {index} group {} aggs {aggs}",
+            rel.0,
+            from.len()
+        ),
+        PhysKind::DistinctProbe {
+            rel,
+            index,
+            emit_when_present,
+            ..
+        } => format!("rel {} index {index} present {emit_when_present}", rel.0),
         PhysKind::HashAggregate { group, aggs, .. }
         | PhysKind::StreamAggregate { group, aggs, .. } => {
             format!("group {} aggs {}", group.len(), aggs.len())
@@ -2125,6 +2505,8 @@ mod tests {
             attrs: attrs.to_vec(),
             unique,
             clustered,
+            distinct: false,
+            groups: 0,
             height,
             overflow: 0,
         }
@@ -2298,6 +2680,8 @@ mod tests {
             attrs: vec![1, 0],
             unique: true,
             clustered: false,
+            distinct: false,
+            groups: 0,
             height: 2,
             overflow: 3,
         });

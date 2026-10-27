@@ -26,7 +26,7 @@ There is no decimal literal.
 
 ### Keywords
 
-`ALL`, `AND`, `AS`, `BOOL`, `BUT`, `BY`, `BYTES`, `CASE`, `CAST`, `CHECK`, `CONSTRAINT`, `COUNT`, `DATABASE`, `DEC`, `DELETE`, `DROP`, `ELSE`, `END`, `EQ`, `EXISTS`, `EXPLAIN`, `EXTEND`, `FALSE`, `GROUP`, `IF`, `INDEX`, `INSERT`, `INT`, `INTERSECT`, `IS`, `JOIN`, `KEY`, `MATCHING`, `MAX`, `MIN`, `MINUS`, `NE`, `NOT`, `ON`, `OR`, `POSSREP`, `RELATION`, `RENAME`, `SET`, `SUBSET`, `SUBSET_OF`, `SUM`, `SUMMARIZE`, `SUPERSET`, `SUPERSET_OF`, `SYS`, `TABLE_DEE`, `TABLE_DUM`, `TEXT`, `THE`, `THEN`, `TIMES`, `TO`, `TRUE`, `TUPLE`, `TYPE`, `UNGROUP`, `UNION`, `UNWRAP`, `UPDATE`, `USER_VERSION`, `VIEW`, `WHEN`, `WHERE`, `WITH`, `WRAP`.
+`ALL`, `AND`, `AS`, `BOOL`, `BUT`, `BY`, `BYTES`, `CASE`, `CAST`, `CHECK`, `CONSTRAINT`, `COUNT`, `DATABASE`, `DEC`, `DELETE`, `DISTINCT`, `DROP`, `ELSE`, `END`, `EQ`, `EXISTS`, `EXPLAIN`, `EXTEND`, `FALSE`, `GROUP`, `IF`, `INDEX`, `INSERT`, `INT`, `INTERSECT`, `IS`, `JOIN`, `KEY`, `MATCHING`, `MAX`, `MIN`, `MINUS`, `NE`, `NOT`, `ON`, `OR`, `POSSREP`, `RELATION`, `RENAME`, `SET`, `SORT`, `SUBSET`, `SUBSET_OF`, `SUM`, `SUMMARIZE`, `SUPERSET`, `SUPERSET_OF`, `SYS`, `TABLE_DEE`, `TABLE_DUM`, `TEXT`, `THE`, `THEN`, `TIMES`, `TO`, `TRUE`, `TUPLE`, `TYPE`, `UNGROUP`, `UNION`, `UNWRAP`, `UPDATE`, `USER_VERSION`, `VIEW`, `WHEN`, `WHERE`, `WITH`, `WRAP`.
 
 ## Grammar
 
@@ -54,7 +54,8 @@ rel_def        := "RELATION" name "{" attr ("," attr)* "}" "{" key ("," key)* "}
 attr           := ident type_ref
 key            := "KEY" "{" ident ("," ident)* "}"
 view_def       := "VIEW" name "AS" rel_expr
-index_def      := "INDEX" ident "ON" name "{" ident ("," ident)* "}"
+index_def      := "INDEX" ident "ON" name "{" ident ("," ident)* "}" [index_clause]
+index_clause   := ["DISTINCT" | "SORT"] "BY" text
 constraint_def := "CONSTRAINT" ident bool_expr
 drop           := "DROP" ("RELATION" | "VIEW" | "INDEX" | "CONSTRAINT" | "TYPE") name
 rename         := "RENAME" "RELATION" name "TO" name
@@ -309,7 +310,7 @@ Recursive `WITH` does not parse. A recursive view is a type error. View inlining
 | `TYPE` | Defines a possrep or a sum. Bumps the schema version |
 | `RELATION` | Creates a base relation and its keys. The first `KEY` is the clustered index. Each further `KEY` is a unique secondary index. Key names in the catalog are `key_0`, `key_1`, … |
 | `VIEW name AS expr` | Stores the expression and inlines it on use |
-| `INDEX name ON rel { attrs }` | Creates a non-unique secondary index and fills it from the tuples already stored |
+| `INDEX name ON rel { attrs }` | Creates a non-unique secondary index and fills it from the tuples already stored. `DISTINCT BY "HASH"` stores a count per group |
 | `CONSTRAINT name pred` | Stores the predicate. See Constraints |
 | `DROP RELATION` / `VIEW` / `INDEX` / `CONSTRAINT` / `TYPE` | Removes that object |
 | `RENAME RELATION a TO b` | Renames a base relation |
@@ -405,9 +406,21 @@ INSERT Left RELATION { TUPLE { id 2 } };
 
 `Left EQ Right` is false after the first insert, and it is not an inclusion, so it is stored and the later insert still succeeds. Do not use a general `CONSTRAINT` as a guarantee in this version.
 
-An index is a physical access path. Dropping it changes the plan. Creating it fills the tree from the clustered tuples before the statement returns. Equality on a leading prefix can use the index. A selector of a literal or of a parameter, such as `sno = Sno("S1")` or `sno = Sno($1)`, is a bound and can be a lookup. `IS` stays a filter over a scan.
+An index is a physical access path. Dropping it changes the plan. Creating it fills the index from the tuples already stored before the statement returns. Equality on a leading prefix can use an ordinary index. A selector of a literal or of a parameter, such as `sno = Sno("S1")` or `sno = Sno($1)`, is a bound and can be a lookup. `IS` stays a filter over a scan.
 
-The clustered index is unique on the first `KEY`. Its name is `{relation}_key_0`. Further keys are unique secondary indexes named `key_1` and so on. A user `INDEX` is non-unique. Its key in the tree is the listed attributes followed by the clustered key.
+The clustered index is unique on the first `KEY`. Its name is `{relation}_key_0`. Further keys are unique secondary indexes named `key_1` and so on. A user `INDEX` with no clause is non-unique. Its key in the tree is the listed attributes followed by the clustered key.
+
+```text
+INDEX name ON rel { attrs } [DISTINCT | SORT] BY "method"
+```
+
+`DISTINCT` and `SORT` are keywords. The method is a text literal. `HASH` and `BTREE` are not keywords. `"hash"` and `"HASH"` are the same method. The printer writes the method in uppercase.
+
+`DISTINCT BY "HASH"` stores one group for each distinct value of the listed attributes, and how many stored tuples share it. The attributes are known, none is repeated, and the list does not contain every attribute of a declared key. A projection onto exactly those attributes reads the groups. `SUMMARIZE` reads them when `BY` lists exactly those attributes and every aggregate is `COUNT()`. `UNION`, `INTERSECT`, `MINUS`, `MATCHING`, and `NOT MATCHING` can probe the groups when one side is that projection. `WHERE` keeps using the clustered index or an ordinary secondary index. `DROP INDEX` frees the groups.
+
+`SORT BY "BTREE"` parses. This version returns `sort index is not implemented` and creates nothing. `DISTINCT BY "BTREE"` and `SORT BY "HASH"` are type errors. `BY "HASH"`, `BY "BTREE"`, and any other method, including `"B+TREE"`, return `index representation` and create nothing. A property with no `BY`, or `BY` without a text literal, is a parse error. A bare `HASH` token is a parse error.
+
+A distinct index whose stored counts disagree with the base tuples is a `CHECK DATABASE` row with `kind = "structural"`.
 
 A key has at most 8 attributes. The encoded key is at most 1024 bytes.
 
@@ -436,9 +449,9 @@ A prepared plan stores relation ids, ordinals, the schema version, and the param
 RELATION { step INT, kind TEXT, operator TEXT, detail TEXT, est_rows INT }
 ```
 
-`step` is a preorder number. `kind` is `logical` or `physical`. The operator name for a unique-key point is `IndexLookup`. A non-unique equality range is `IndexScan`. `EXPLAIN` does not run the query.
+`step` is a preorder number. `kind` is `logical` or `physical`. The operator name for a unique-key point is `IndexLookup`. A non-unique equality range is `IndexScan`. A projection that reads a distinct index is `DistinctScan`. Grouped `COUNT()` on that index is `DistinctCount`. A probe of it is `DistinctProbe`, and a union that scans it is `DistinctUnion`. `EXPLAIN` does not run the query.
 
-`CHECK DATABASE` returns `{ kind TEXT, detail TEXT }` and is empty when the check finds nothing. Kinds include structural faults, `sequential inclusion`, and `low fanout`. A low-fanout detail looks like `{index} page {id}: ...`. A root page is exempt, and a page with a single cell is exempt. `CHECK` does not repair the file. It is allowed on a read-only open that has no leftover log. `EXPLAIN CHECK DATABASE` is rejected.
+`CHECK DATABASE` returns `{ kind TEXT, detail TEXT }` and is empty when the check finds nothing. Kinds include structural faults, `sequential inclusion`, and `low fanout`. A distinct index whose counts disagree with its relation is a structural fault. A low-fanout detail looks like `{index} page {id}: ...`. A root page is exempt, and a page with a single cell is exempt. `CHECK` does not repair the file. It is allowed on a read-only open that has no leftover log. `EXPLAIN CHECK DATABASE` is rejected.
 
 ## Catalog
 

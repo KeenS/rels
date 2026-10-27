@@ -5,12 +5,13 @@
 //! replaces one entry. The secondary payload is the clustered key bytes. Cardinality
 //! stays on the root page; `sys.Relations` has no `tuple_count` column.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::error::{ConstraintKind, Error, ErrorKind, LimitKind, Result};
 use crate::limits::{MAX_CATALOG_OBJECTS, MAX_KEY_ATTRIBUTES};
 use crate::storage::btree::{self, scan_prefix};
 use crate::storage::codec::{Layout, decode_tuple, encode_tuple, encode_tuple_key, fits};
+use crate::storage::hash;
 use crate::storage::pager::Pager;
 use crate::storage::vfs::Storage;
 use crate::value::{Heading, Ident, Tuple, Value};
@@ -46,6 +47,7 @@ struct Index {
     root: u32,
     unique: bool,
     clustered: bool,
+    distinct: bool,
     attrs: Vec<String>,
 }
 
@@ -177,7 +179,7 @@ pub(crate) fn backfill_index<S: Storage>(pager: &mut Pager<S>, index_name: &str)
     let rel_name = relation_of_index(pager, index_name)?;
     let tuples = scan_rel(pager, &rel_name)?;
     let mut rel = load_relation(pager, &rel_name)?;
-    let (attrs, unique) = {
+    let (attrs, unique, distinct) = {
         let index = rel
             .indexes
             .iter()
@@ -186,15 +188,21 @@ pub(crate) fn backfill_index<S: Storage>(pager: &mut Pager<S>, index_name: &str)
         if index.clustered {
             return Err(internal("catalog index"));
         }
-        (index.attrs.clone(), index.unique)
+        (index.attrs.clone(), index.unique, index.distinct)
     };
     for tuple in &tuples {
         let slots = tuple.values();
-        let key = encode_tuple_key(&secondary_key(&rel, &attrs, unique, slots)?)?;
-        let clustered = encode_tuple_key(&clustered_values(&rel, slots)?)?;
-        let root = index_root(&rel, index_name)?;
-        let new_root = btree::insert_unique(pager, root, &key, &clustered)?;
-        persist_root(pager, &mut rel, index_name, new_root)?;
+        if distinct {
+            let key = encode_tuple_key(&values_named(&rel, &attrs, slots)?)?;
+            let root = index_root(&rel, index_name)?;
+            hash::insert(pager, root, &key)?;
+        } else {
+            let key = encode_tuple_key(&secondary_key(&rel, &attrs, unique, slots)?)?;
+            let clustered = encode_tuple_key(&clustered_values(&rel, slots)?)?;
+            let root = index_root(&rel, index_name)?;
+            let new_root = btree::insert_unique(pager, root, &key, &clustered)?;
+            persist_root(pager, &mut rel, index_name, new_root)?;
+        }
     }
     Ok(())
 }
@@ -240,12 +248,17 @@ pub(crate) fn replace_relation<S: Storage>(
     let clustered_name = clustered_index_name(&rel)?.to_owned();
     let mut clustered_root = btree::create(pager)?;
     let mut secondaries = Vec::new();
-    for (index_name, attrs, unique) in secondary_specs(&rel) {
-        secondaries.push((index_name, btree::create(pager)?, attrs, unique));
+    for (index_name, attrs, unique, distinct) in secondary_specs(&rel) {
+        let root = if distinct {
+            hash::create(pager)?
+        } else {
+            btree::create(pager)?
+        };
+        secondaries.push((index_name, root, attrs, unique, distinct));
     }
     let old_clustered = rel.root;
     let mut old_secondaries = Vec::with_capacity(secondaries.len());
-    for (index_name, _, _, _) in &secondaries {
+    for (index_name, _, _, _, _) in &secondaries {
         old_secondaries.push(index_root(&rel, index_name)?);
     }
     for tuple in tuples {
@@ -253,13 +266,18 @@ pub(crate) fn replace_relation<S: Storage>(
         let clustered = encode_tuple_key(&clustered_values(&rel, slots)?)?;
         let payload = encode_tuple(tuple)?;
         clustered_root = btree::insert_unique(pager, clustered_root, &clustered, &payload)?;
-        for (_index_name, root, attrs, unique) in &mut secondaries {
-            let key = encode_tuple_key(&secondary_key(&rel, attrs, *unique, slots)?)?;
-            *root = btree::insert_unique(pager, *root, &key, &clustered)?;
+        for (_index_name, root, attrs, unique, distinct) in &mut secondaries {
+            if *distinct {
+                let key = encode_tuple_key(&values_named(&rel, attrs, slots)?)?;
+                hash::insert(pager, *root, &key)?;
+            } else {
+                let key = encode_tuple_key(&secondary_key(&rel, attrs, *unique, slots)?)?;
+                *root = btree::insert_unique(pager, *root, &key, &clustered)?;
+            }
         }
     }
     persist_root(pager, &mut rel, &clustered_name, clustered_root)?;
-    for (index_name, root, _, _) in &secondaries {
+    for (index_name, root, _, _, _) in &secondaries {
         persist_root(pager, &mut rel, index_name, *root)?;
     }
     btree::destroy(pager, old_clustered)?;
@@ -321,14 +339,24 @@ pub(crate) fn probe_index<S: Storage>(
 ) -> Result<Vec<Tuple>> {
     let rel_name = relation_of_index(pager, index_name)?;
     let rel = load_relation(pager, &rel_name)?;
-    let (clustered_index, index_root, attr_names) = {
+    let (clustered_index, distinct, index_root, attr_names) = {
         let index = rel
             .indexes
             .iter()
             .find(|index| index.name == index_name)
             .ok_or_else(|| internal("catalog index"))?;
-        (index.clustered, index.root, index.attrs.clone())
+        (
+            index.clustered,
+            index.distinct,
+            index.root,
+            index.attrs.clone(),
+        )
     };
+    if distinct {
+        return Err(Error::type_error(format!(
+            "index `{index_name}` is distinct"
+        )));
+    }
     if prefix.is_empty() || prefix.len() > attr_names.len() {
         return Err(Error::type_error(
             "index probe needs a non-empty prefix of the index attributes",
@@ -367,11 +395,16 @@ fn insert_new<S: Storage>(pager: &mut Pager<S>, rel: &mut Relation, tuple: &Tupl
     let root = btree::insert_unique(pager, rel.root, &clustered, &payload)?;
     persist_root(pager, rel, &clustered_name, root)?;
     let specs = secondary_specs(rel);
-    for (name, attrs, unique) in specs {
-        let key = encode_tuple_key(&secondary_key(rel, &attrs, unique, slots)?)?;
+    for (name, attrs, unique, distinct) in specs {
         let root = index_root(rel, &name)?;
-        let new_root = btree::insert_unique(pager, root, &key, &clustered)?;
-        persist_root(pager, rel, &name, new_root)?;
+        if distinct {
+            let key = encode_tuple_key(&values_named(rel, &attrs, slots)?)?;
+            hash::insert(pager, root, &key)?;
+        } else {
+            let key = encode_tuple_key(&secondary_key(rel, &attrs, unique, slots)?)?;
+            let new_root = btree::insert_unique(pager, root, &key, &clustered)?;
+            persist_root(pager, rel, &name, new_root)?;
+        }
     }
     Ok(())
 }
@@ -385,14 +418,22 @@ fn delete_existing<S: Storage>(
     let clustered = encode_tuple_key(&clustered_values(rel, slots)?)?;
     let specs = secondary_specs(rel);
     let mut secondaries = Vec::with_capacity(specs.len());
-    for (name, attrs, unique) in specs {
-        let key = encode_tuple_key(&secondary_key(rel, &attrs, unique, slots)?)?;
-        secondaries.push((name, key));
+    for (name, attrs, unique, distinct) in specs {
+        let values = if distinct {
+            values_named(rel, &attrs, slots)?
+        } else {
+            secondary_key(rel, &attrs, unique, slots)?
+        };
+        secondaries.push((name, encode_tuple_key(&values)?, distinct));
     }
-    for (name, key) in secondaries {
+    for (name, key, distinct) in secondaries {
         let root = index_root(rel, &name)?;
-        let new_root = btree::remove(pager, root, &key)?;
-        persist_root(pager, rel, &name, new_root)?;
+        if distinct {
+            hash::remove(pager, root, &key)?;
+        } else {
+            let new_root = btree::remove(pager, root, &key)?;
+            persist_root(pager, rel, &name, new_root)?;
+        }
     }
     let clustered_name = clustered_index_name(rel)?.to_owned();
     let root = btree::remove(pager, rel.root, &clustered)?;
@@ -822,12 +863,16 @@ fn load_relation<S: Storage>(pager: &mut Pager<S>, name: &str) -> Result<Relatio
         if indexes.iter().any(|index: &Index| index.name == index_name) {
             return Err(corrupt("catalog index"));
         }
+        let root = root_field(&row, 3)?;
+        let clustered = bool_field(&row, 5)?;
+        let distinct = !clustered && hash::is_distinct(pager, root)?;
         indexes.push(Index {
             name: index_name,
             index_id: int_field(&row, 1)?,
-            root: root_field(&row, 3)?,
+            root,
             unique: bool_field(&row, 4)?,
-            clustered: bool_field(&row, 5)?,
+            clustered,
+            distinct,
             attrs: Vec::new(),
         });
     }
@@ -918,11 +963,18 @@ fn clustered_values(rel: &Relation, tuple: &[Value]) -> Result<Vec<Value>> {
     values_named(rel, &key.attrs, tuple)
 }
 
-fn secondary_specs(rel: &Relation) -> Vec<(String, Vec<String>, bool)> {
+fn secondary_specs(rel: &Relation) -> Vec<(String, Vec<String>, bool, bool)> {
     rel.indexes
         .iter()
         .filter(|index| !index.clustered)
-        .map(|index| (index.name.clone(), index.attrs.clone(), index.unique))
+        .map(|index| {
+            (
+                index.name.clone(),
+                index.attrs.clone(),
+                index.unique,
+                index.distinct,
+            )
+        })
         .collect()
 }
 
@@ -937,6 +989,52 @@ fn secondary_key(
         values.extend(clustered_values(rel, tuple)?);
     }
     Ok(values)
+}
+
+/// `None` when `name` is not a distinct index, or the counts match the base relation.
+pub(crate) fn distinct_mismatch<S: Storage>(
+    pager: &mut Pager<S>,
+    name: &str,
+) -> Result<Option<String>> {
+    let mut found = None;
+    for row in catalog_rows(pager, "sys.Indexes")? {
+        if text_field(&row, 0)? == name {
+            found = Some((root_field(&row, 3)?, text_field(&row, 2)?));
+            break;
+        }
+    }
+    let Some((root, rel_name)) = found else {
+        return Ok(None);
+    };
+    if !hash::is_distinct(pager, root)? {
+        return Ok(None);
+    }
+    let rel = load_relation(pager, &rel_name)?;
+    let attrs = rel
+        .indexes
+        .iter()
+        .find(|index| index.name == name)
+        .map(|index| index.attrs.clone())
+        .ok_or_else(|| internal("catalog index"))?;
+    let mut expected = BTreeMap::new();
+    for tuple in scan_rel(pager, &rel_name)? {
+        let key = encode_tuple_key(&values_named(&rel, &attrs, tuple.values())?)?;
+        let count = expected.entry(key).or_insert(0u64);
+        *count = count
+            .checked_add(1)
+            .ok_or_else(|| Error::new(ErrorKind::Arithmetic, "distinct count overflowed"))?;
+    }
+    let mut actual = BTreeMap::new();
+    for (key, count) in hash::groups(pager, root)? {
+        actual.insert(key, count);
+    }
+    if actual == expected {
+        Ok(None)
+    } else {
+        Ok(Some(format!(
+            "{name}: distinct count does not match the relation"
+        )))
+    }
 }
 
 fn values_named(rel: &Relation, names: &[String], tuple: &[Value]) -> Result<Vec<Value>> {

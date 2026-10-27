@@ -27,7 +27,7 @@ pub enum Statement {
         /// Defining expression.
         query: RelExpr,
     },
-    /// `INDEX name ON rel { attrs }`.
+    /// `INDEX name ON rel { attrs }` with an optional property and representation.
     IndexDef {
         /// Index name.
         name: Ident,
@@ -35,6 +35,8 @@ pub enum Statement {
         rel: Ident,
         /// Key attributes, in index order.
         attrs: Vec<Ident>,
+        /// Absent means the secondary B+tree. `BY` names a representation.
+        clause: IndexClause,
     },
     /// `CONSTRAINT name pred`.
     ConstraintDef {
@@ -67,6 +69,29 @@ pub enum Statement {
     Writes(Vec<Write>),
     /// A relation expression used as a query, not as a script statement in the grammar.
     Expr(RelExpr),
+}
+
+/// Property written before `BY` on an index.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IndexProperty {
+    /// One cell per distinct value of the index attributes.
+    Distinct,
+    /// Key order. Parsed, and not stored in this version.
+    Sort,
+}
+
+/// Optional tail of [`Statement::IndexDef`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum IndexClause {
+    /// No `BY` clause. The index is the secondary B+tree.
+    Default,
+    /// `[DISTINCT | SORT] BY "method"`. `method` is the literal as written.
+    Named {
+        /// `None` is `BY` with no property keyword.
+        property: Option<IndexProperty>,
+        /// Representation name, unchanged from the source literal.
+        method: String,
+    },
 }
 
 /// `DROP` target.

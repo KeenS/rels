@@ -175,6 +175,17 @@ pub(crate) fn encode_tuple_key(values: &[Value]) -> Result<Vec<u8>> {
     Ok(out)
 }
 
+/// Inverse of [`encode_tuple_key`]. `columns` are the slots in key order.
+pub(crate) fn decode_tuple_key(bytes: &[u8], columns: &[Layout]) -> Result<Vec<Value>> {
+    let mut cursor = KeyCursor { bytes, pos: 0 };
+    let depth = deepen(0)?;
+    let values = read_slots(&mut cursor, columns, depth)?;
+    if cursor.pos != cursor.bytes.len() {
+        return Err(corrupt("key has trailing bytes"));
+    }
+    Ok(values)
+}
+
 fn write_value(buf: &mut Buf, value: &Value, parent: u32) -> Result<()> {
     match value {
         Value::Bool(value) => {
@@ -502,6 +513,164 @@ fn write_slots_key(out: &mut Vec<u8>, values: &[Value], depth: u32) -> Result<()
         write_key(out, value, depth)?;
     }
     Ok(())
+}
+
+struct KeyCursor<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl KeyCursor<'_> {
+    fn rest(&self) -> Result<&[u8]> {
+        self.bytes
+            .get(self.pos..)
+            .ok_or_else(|| corrupt("key is truncated"))
+    }
+
+    fn u8(&mut self) -> Result<u8> {
+        let byte = self
+            .rest()?
+            .first()
+            .copied()
+            .ok_or_else(|| corrupt("key is truncated"))?;
+        self.pos += 1;
+        Ok(byte)
+    }
+
+    fn take(&mut self, len: usize) -> Result<&[u8]> {
+        let end = self
+            .pos
+            .checked_add(len)
+            .ok_or_else(|| corrupt("key is truncated"))?;
+        let bytes = self
+            .bytes
+            .get(self.pos..end)
+            .ok_or_else(|| corrupt("key is truncated"))?;
+        self.pos = end;
+        Ok(bytes)
+    }
+}
+
+fn read_slots(cursor: &mut KeyCursor<'_>, columns: &[Layout], depth: u32) -> Result<Vec<Value>> {
+    let mut values = Vec::with_capacity(columns.len());
+    for column in columns {
+        values.push(read_key(cursor, column, depth)?);
+    }
+    Ok(values)
+}
+
+fn read_key(cursor: &mut KeyCursor<'_>, layout: &Layout, parent: u32) -> Result<Value> {
+    match layout {
+        Layout::Bool => {
+            check_here(parent)?;
+            match cursor.u8()? {
+                0 => Ok(Value::Bool(false)),
+                1 => Ok(Value::Bool(true)),
+                _ => Err(corrupt("boolean key is not 0 or 1")),
+            }
+        }
+        Layout::Int => {
+            check_here(parent)?;
+            let bytes: [u8; 8] = cursor
+                .take(8)?
+                .try_into()
+                .map_err(|_| corrupt("integer key is short"))?;
+            Ok(Value::Int(unflip_i64(bytes)))
+        }
+        Layout::Dec { precision, scale } => {
+            check_here(parent)?;
+            let bytes: [u8; 16] = cursor
+                .take(16)?
+                .try_into()
+                .map_err(|_| corrupt("decimal key is short"))?;
+            Ok(Value::Dec {
+                minor: unflip_i128(bytes),
+                precision: *precision,
+                scale: *scale,
+            })
+        }
+        Layout::Text => {
+            check_here(parent)?;
+            let bytes = read_terminated(cursor)?;
+            let text = String::from_utf8(bytes).map_err(|_| corrupt("text key is not utf-8"))?;
+            Ok(Value::Text(text))
+        }
+        Layout::Bytes => {
+            check_here(parent)?;
+            Ok(Value::Bytes(read_terminated(cursor)?))
+        }
+        Layout::Nominal { type_id, rep } => {
+            check_here(parent)?;
+            Ok(Value::Nominal {
+                type_id: *type_id,
+                rep: Box::new(read_key(cursor, rep, parent)?),
+            })
+        }
+        Layout::Tuple(columns) => {
+            let depth = deepen(parent)?;
+            Ok(Value::Tuple(Tuple::new(read_slots(
+                cursor, columns, depth,
+            )?)))
+        }
+        Layout::Relation { heading, columns } => {
+            let depth = deepen(parent)?;
+            let mut tuples = Vec::new();
+            loop {
+                match cursor.u8()? {
+                    REL_END => break,
+                    REL_START => tuples.push(Tuple::new(read_slots(cursor, columns, depth)?)),
+                    _ => return Err(corrupt("relation key marker is unknown")),
+                }
+            }
+            Ok(Value::Relation(RelationValue::try_new(
+                heading.clone(),
+                tuples,
+            )?))
+        }
+        Layout::Sum { type_id, variants } => {
+            let depth = deepen(parent)?;
+            let bytes: [u8; 4] = cursor
+                .take(4)?
+                .try_into()
+                .map_err(|_| corrupt("sum key is short"))?;
+            let variant_ord = u32::from_be_bytes(bytes);
+            let Some(columns) = variants.get(variant_ord as usize) else {
+                return Err(corrupt("sum key variant is outside the type"));
+            };
+            let fields = read_slots(cursor, columns, depth)?;
+            Ok(Value::Sum {
+                type_id: *type_id,
+                variant_ord,
+                fields: fields.into(),
+            })
+        }
+    }
+}
+
+fn read_terminated(cursor: &mut KeyCursor<'_>) -> Result<Vec<u8>> {
+    let mut out = Vec::new();
+    loop {
+        let lead = cursor.u8()?;
+        if lead != 0 {
+            out.push(lead);
+            continue;
+        }
+        match cursor.u8()? {
+            0 => return Ok(out),
+            0xFF => out.push(0),
+            _ => return Err(corrupt("terminated key has a bad escape")),
+        }
+    }
+}
+
+fn unflip_i64(bytes: [u8; 8]) -> i64 {
+    let bits = u64::from_be_bytes(bytes) ^ (1u64 << 63);
+    i64::from_le_bytes(bits.to_le_bytes())
+}
+
+fn unflip_i128(bytes: [u8; 16]) -> i128 {
+    let bits = u128::from_be_bytes(bytes) ^ (1u128 << 127);
+    i128::from_le_bytes(bits.to_le_bytes())
 }
 
 /// `0x00` becomes `0x00 0xFF`. The value ends with `0x00 0x00`, which cannot occur unescaped.

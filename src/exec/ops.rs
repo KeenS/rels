@@ -32,8 +32,8 @@ use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 
 use crate::ast::{RelCmpOp, RelExpr, Statement, Write as AstWrite};
 use crate::catalog::{
-    catalog_rows, delete_key, get_key, insert_tuple, layout_of, load_snapshot, probe_index,
-    replace_relation, scan_rel, spell_type,
+    catalog_rows, delete_key, distinct_mismatch, get_key, insert_tuple, layout_of, load_snapshot,
+    probe_index, replace_relation, scan_rel, spell_type,
 };
 use crate::error::{ConstraintKind, Error, ErrorKind, LimitKind, Result};
 use crate::limits::{MAX_TUPLE_BYTES, MAX_VALUE_NESTING};
@@ -44,7 +44,10 @@ use crate::logical::{
 };
 use crate::physical::{self, IndexStat, Order, PhysCatalog, PhysKind, PhysOp, RelStat};
 use crate::storage::btree::{self, tuple_count};
-use crate::storage::codec::{Layout, decode_tuple, encode_tuple, encode_tuple_key};
+use crate::storage::codec::{
+    Layout, decode_tuple, decode_tuple_key, encode_tuple, encode_tuple_key,
+};
+use crate::storage::hash;
 use crate::storage::pager::Pager;
 use crate::storage::vfs::{self, Storage};
 use crate::value::{Heading, Ident, RelationValue, Tuple, TypeRef, Value};
@@ -180,6 +183,36 @@ enum Node {
         key: Vec<BoundScalar>,
         lookup: bool,
         anti: bool,
+    },
+    DistinctScan {
+        rel: RelId,
+        index: u32,
+        from: Vec<u16>,
+        rows: Option<Vec<Tuple>>,
+        pos: usize,
+    },
+    DistinctCount {
+        rel: RelId,
+        index: u32,
+        from: Vec<u16>,
+        aggs: usize,
+        rows: Option<Vec<Tuple>>,
+        pos: usize,
+    },
+    DistinctProbe {
+        outer: Box<Node>,
+        rel: RelId,
+        index: u32,
+        key: Vec<u16>,
+        emit_when_present: bool,
+    },
+    DistinctUnion {
+        kept: Box<Node>,
+        rel: RelId,
+        index: u32,
+        key: Vec<u16>,
+        from: Vec<u16>,
+        state: Box<DistinctUnionState>,
     },
     HashSet {
         left: Box<Node>,
@@ -732,11 +765,19 @@ fn phys_catalog<S: Storage>(pager: &mut Pager<S>, snap: &CatalogSnapshot) -> Res
         let rel = exec_rel(pager, name.as_str(), &stored.heading)?;
         let mut indexes = Vec::with_capacity(rel.indexes.len());
         for index in &rel.indexes {
+            let distinct = hash::is_distinct(pager, index.root)?;
+            let groups = if distinct {
+                hash::group_count(pager, index.root)?
+            } else {
+                0
+            };
             indexes.push(IndexStat {
                 id: index.id,
                 attrs: index.attrs.clone(),
                 unique: index.unique,
                 clustered: index.clustered,
+                distinct,
+                groups,
                 height: 1,
                 overflow: 0,
             });
@@ -884,6 +925,9 @@ fn inputs(kind: &PhysKind) -> Vec<&PhysOp> {
         PhysKind::HashSemi { outer, inner, .. } | PhysKind::HashAnti { outer, inner, .. } => {
             vec![outer, inner]
         }
+        PhysKind::DistinctProbe { outer, .. } | PhysKind::DistinctUnion { kept: outer, .. } => {
+            vec![outer]
+        }
         PhysKind::Materialize { input, body, .. } => vec![input, body],
         _ => Vec::new(),
     }
@@ -908,6 +952,10 @@ fn supported(kind: &PhysKind) -> Result<()> {
         | PhysKind::HashUnion { .. }
         | PhysKind::HashMinus { .. }
         | PhysKind::HashIntersect { .. }
+        | PhysKind::DistinctScan { .. }
+        | PhysKind::DistinctCount { .. }
+        | PhysKind::DistinctProbe { .. }
+        | PhysKind::DistinctUnion { .. }
         | PhysKind::Extend { .. }
         | PhysKind::HashAggregate { .. }
         | PhysKind::StreamAggregate { .. }
@@ -1139,6 +1187,53 @@ fn build(op: &PhysOp) -> Result<Node> {
             pos: 0,
         },
         PhysKind::Empty => Node::Empty,
+        PhysKind::DistinctScan { rel, index, from } => Node::DistinctScan {
+            rel: *rel,
+            index: *index,
+            from: from.clone(),
+            rows: None,
+            pos: 0,
+        },
+        PhysKind::DistinctCount {
+            rel,
+            index,
+            from,
+            aggs,
+        } => Node::DistinctCount {
+            rel: *rel,
+            index: *index,
+            from: from.clone(),
+            aggs: *aggs,
+            rows: None,
+            pos: 0,
+        },
+        PhysKind::DistinctProbe {
+            outer,
+            rel,
+            index,
+            key,
+            emit_when_present,
+        } => Node::DistinctProbe {
+            outer: Box::new(build(outer)?),
+            rel: *rel,
+            index: *index,
+            key: key.clone(),
+            emit_when_present: *emit_when_present,
+        },
+        PhysKind::DistinctUnion {
+            kept,
+            rel,
+            index,
+            key,
+            from,
+        } => Node::DistinctUnion {
+            kept: Box::new(build(kept)?),
+            rel: *rel,
+            index: *index,
+            key: key.clone(),
+            from: from.clone(),
+            state: Box::new(DistinctUnionState::Build),
+        },
         _ => return Err(internal("operator")),
     })
 }
@@ -1342,8 +1437,298 @@ fn step<S: Storage>(pager: &mut Pager<S>, ctx: &mut Ctx, node: &mut Node) -> Res
             },
             state,
         ),
+        Node::DistinctScan {
+            rel,
+            index,
+            from,
+            rows,
+            pos,
+        } => distinct_rows_next(
+            pager,
+            ctx,
+            DistinctSpec {
+                rel: *rel,
+                index: *index,
+                from,
+            },
+            None,
+            rows,
+            pos,
+        ),
+        Node::DistinctCount {
+            rel,
+            index,
+            from,
+            aggs,
+            rows,
+            pos,
+        } => distinct_rows_next(
+            pager,
+            ctx,
+            DistinctSpec {
+                rel: *rel,
+                index: *index,
+                from,
+            },
+            Some(*aggs),
+            rows,
+            pos,
+        ),
+        Node::DistinctProbe {
+            outer,
+            rel,
+            index,
+            key,
+            emit_when_present,
+        } => distinct_probe_next(pager, ctx, outer, *rel, *index, key, *emit_when_present),
+        Node::DistinctUnion {
+            kept,
+            rel,
+            index,
+            key,
+            from,
+            state,
+        } => distinct_union_next(
+            pager,
+            ctx,
+            kept,
+            DistinctSpec {
+                rel: *rel,
+                index: *index,
+                from,
+            },
+            key,
+            state,
+        ),
         Node::Empty => Ok(None),
     }
+}
+
+enum DistinctUnionState {
+    Build,
+    Scan {
+        kept: Vec<Tuple>,
+        kept_keys: Vec<Vec<u8>>,
+        seen: HashSet<Vec<u8>>,
+        groups: Vec<(Vec<u8>, u64)>,
+        pos: usize,
+    },
+    Rest {
+        kept: Vec<Tuple>,
+        kept_keys: Vec<Vec<u8>>,
+        seen: HashSet<Vec<u8>>,
+        pos: usize,
+    },
+    Done,
+}
+
+struct DistinctSpec<'a> {
+    rel: RelId,
+    index: u32,
+    from: &'a [u16],
+}
+
+fn distinct_rows_next<S: Storage>(
+    pager: &mut Pager<S>,
+    ctx: &mut Ctx,
+    spec: DistinctSpec<'_>,
+    aggs: Option<usize>,
+    rows: &mut Option<Vec<Tuple>>,
+    pos: &mut usize,
+) -> Result<Option<Tuple>> {
+    if rows.is_none() {
+        *rows = Some(load_distinct_rows(
+            pager, ctx, spec.rel, spec.index, spec.from, aggs,
+        )?);
+    }
+    let Some(rows) = rows.as_ref() else {
+        return Err(internal("distinct index"));
+    };
+    if *pos >= rows.len() {
+        return Ok(None);
+    }
+    let tuple = rows[*pos].clone();
+    *pos += 1;
+    charge(ctx)?;
+    Ok(Some(tuple))
+}
+
+fn distinct_probe_next<S: Storage>(
+    pager: &mut Pager<S>,
+    ctx: &mut Ctx,
+    outer: &mut Node,
+    rel_id: RelId,
+    index_id: u32,
+    key: &[u16],
+    emit_when_present: bool,
+) -> Result<Option<Tuple>> {
+    while let Some(tuple) = step(pager, ctx, outer)? {
+        let encoded = encode_tuple_key(&key_values(&tuple, key)?)?;
+        let rel = stored(ctx, rel_id)?;
+        let index = index_of(&rel, index_id)?;
+        let present = hash::contains(pager, index.root, &encoded)?;
+        if present == emit_when_present {
+            charge(ctx)?;
+            return Ok(Some(tuple));
+        }
+    }
+    Ok(None)
+}
+
+fn distinct_union_next<S: Storage>(
+    pager: &mut Pager<S>,
+    ctx: &mut Ctx,
+    kept_node: &mut Node,
+    spec: DistinctSpec<'_>,
+    key: &[u16],
+    state: &mut DistinctUnionState,
+) -> Result<Option<Tuple>> {
+    loop {
+        let current = std::mem::replace(state, DistinctUnionState::Done);
+        match current {
+            DistinctUnionState::Build => {
+                let mut kept = Vec::new();
+                let mut kept_keys = Vec::new();
+                while let Some(tuple) = step(pager, ctx, kept_node)? {
+                    let encoded = encode_tuple_key(&key_values(&tuple, key)?)?;
+                    remember(ctx, encoded.len())?;
+                    kept_keys.push(encoded);
+                    kept.push(tuple);
+                }
+                let rel = stored(ctx, spec.rel)?;
+                let index = index_of(&rel, spec.index)?;
+                let groups = hash::groups(pager, index.root)?;
+                *state = DistinctUnionState::Scan {
+                    kept,
+                    kept_keys,
+                    seen: HashSet::new(),
+                    groups,
+                    pos: 0,
+                };
+            }
+            DistinctUnionState::Scan {
+                kept,
+                kept_keys,
+                mut seen,
+                groups,
+                pos,
+            } => {
+                if pos >= groups.len() {
+                    *state = DistinctUnionState::Rest {
+                        kept,
+                        kept_keys,
+                        seen,
+                        pos: 0,
+                    };
+                    continue;
+                }
+                let (bytes, count) = &groups[pos];
+                if *count == 0 {
+                    return Err(Error::new(
+                        ErrorKind::Internal("distinct index"),
+                        "distinct group is missing",
+                    ));
+                }
+                let tuple = Tuple::new(decode_group(ctx, spec.rel, spec.index, bytes, spec.from)?);
+                remember(ctx, bytes.len())?;
+                seen.insert(bytes.clone());
+                *state = DistinctUnionState::Scan {
+                    kept,
+                    kept_keys,
+                    seen,
+                    groups,
+                    pos: pos + 1,
+                };
+                charge(ctx)?;
+                return Ok(Some(tuple));
+            }
+            DistinctUnionState::Rest {
+                kept,
+                kept_keys,
+                mut seen,
+                pos,
+            } => {
+                if pos >= kept.len() {
+                    *state = DistinctUnionState::Done;
+                    return Ok(None);
+                }
+                let tuple = kept[pos].clone();
+                let fresh = seen.insert(kept_keys[pos].clone());
+                *state = DistinctUnionState::Rest {
+                    kept,
+                    kept_keys,
+                    seen,
+                    pos: pos + 1,
+                };
+                if fresh {
+                    charge(ctx)?;
+                    return Ok(Some(tuple));
+                }
+            }
+            DistinctUnionState::Done => return Ok(None),
+        }
+    }
+}
+
+fn load_distinct_rows<S: Storage>(
+    pager: &mut Pager<S>,
+    ctx: &Ctx,
+    rel_id: RelId,
+    index_id: u32,
+    from: &[u16],
+    aggs: Option<usize>,
+) -> Result<Vec<Tuple>> {
+    let rel = stored(ctx, rel_id)?;
+    let index = index_of(&rel, index_id)?;
+    let groups = hash::groups(pager, index.root)?;
+    let mut rows = Vec::with_capacity(groups.len());
+    for (key, count) in groups {
+        if count == 0 {
+            return Err(Error::new(
+                ErrorKind::Internal("distinct index"),
+                "distinct group is missing",
+            ));
+        }
+        let mut values = decode_group(ctx, rel_id, index_id, &key, from)?;
+        if let Some(aggs) = aggs {
+            let count = i64::try_from(count).map_err(|_| {
+                Error::new(ErrorKind::Arithmetic, "COUNT does not fit in an integer")
+            })?;
+            for _ in 0..aggs {
+                values.push(Value::Int(count));
+            }
+        }
+        rows.push(Tuple::new(values));
+    }
+    Ok(rows)
+}
+
+fn decode_group(
+    ctx: &Ctx,
+    rel_id: RelId,
+    index_id: u32,
+    key: &[u8],
+    from: &[u16],
+) -> Result<Vec<Value>> {
+    let rel = stored(ctx, rel_id)?;
+    let index = index_of(&rel, index_id)?;
+    let mut layouts = Vec::with_capacity(index.attrs.len());
+    for ord in &index.attrs {
+        let layout = rel
+            .columns
+            .get(usize::from(*ord))
+            .ok_or_else(|| internal("ordinal"))?;
+        layouts.push(layout.clone());
+    }
+    let values = decode_tuple_key(key, &layouts)?;
+    let mut out = Vec::with_capacity(from.len());
+    for pos in from {
+        let value = values
+            .get(usize::from(*pos))
+            .ok_or_else(|| internal("ordinal"))?;
+        out.push(value.clone());
+    }
+    Ok(out)
 }
 
 fn hash_set(left: &PhysOp, right: &PhysOp, op: SetKind) -> Result<Node> {
@@ -3139,6 +3524,9 @@ pub(crate) fn check_database<S: Storage>(pager: &mut Pager<S>) -> Result<Relatio
                         "low fanout",
                         &format!("{name} page {}: {}", fault.page_id, fault.detail),
                     ));
+                }
+                if let Some(detail) = distinct_mismatch(pager, &name)? {
+                    rows.push(check_row("structural", &detail));
                 }
             }
             Err(err) if matches!(err.kind, ErrorKind::Corruption { .. }) => {

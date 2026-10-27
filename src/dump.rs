@@ -491,10 +491,20 @@ fn index_statements<S: Storage>(
         if !is_base(snap, &rel) || synthesized_key(&rel, &name) {
             continue;
         }
+        let root = u32::try_from(cell_int(&row, 3)?).map_err(|_| corrupt("catalog root"))?;
+        let clause = if crate::storage::hash::is_distinct(pager, root)? {
+            crate::ast::IndexClause::Named {
+                property: Some(crate::ast::IndexProperty::Distinct),
+                method: "HASH".to_owned(),
+            }
+        } else {
+            crate::ast::IndexClause::Default
+        };
         out.push(Statement::IndexDef {
             name: ident(&name)?,
             rel: ident(&rel)?,
             attrs: index_attrs(&attrs, &name)?,
+            clause,
         });
     }
     Ok(out)

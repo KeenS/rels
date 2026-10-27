@@ -7,6 +7,7 @@ pub(crate) mod btree;
 pub(crate) mod checksum;
 pub(crate) mod codec;
 pub(crate) mod freelist;
+pub(crate) mod hash;
 pub(crate) mod page;
 pub(crate) mod pager;
 pub(crate) mod vfs;

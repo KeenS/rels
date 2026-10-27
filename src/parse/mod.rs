@@ -15,9 +15,9 @@ mod token;
 use token::{Kw, Lexer, Token, TokenKind};
 
 use crate::ast::{
-    AggFunc, AggItem, BinOp, BoolExpr, CaseArm, CaseBody, CmpOp, DropKind, FieldPat, Literal,
-    Pattern, Program, ProjectList, RelCmpOp, RelExpr, ScalarExpr, Statement, TupleLit, TypeDef,
-    UnaryOp, VariantDef, Write,
+    AggFunc, AggItem, BinOp, BoolExpr, CaseArm, CaseBody, CmpOp, DropKind, FieldPat, IndexClause,
+    IndexProperty, Literal, Pattern, Program, ProjectList, RelCmpOp, RelExpr, ScalarExpr,
+    Statement, TupleLit, TypeDef, UnaryOp, VariantDef, Write,
 };
 use crate::error::{Error, ErrorKind, LimitKind, Result};
 use crate::limits::{MAX_KEY_ATTRIBUTES, MAX_TYPE_APP_DEPTH, MAX_TYPE_PARAMS};
@@ -314,7 +314,41 @@ impl<'a> Parser<'a> {
         self.expect_kw(Kw::On)?;
         let rel = self.parse_name()?;
         let attrs = self.parse_brace_names()?;
-        Ok(Statement::IndexDef { name, rel, attrs })
+        let clause = self.parse_index_clause()?;
+        Ok(Statement::IndexDef {
+            name,
+            rel,
+            attrs,
+            clause,
+        })
+    }
+
+    fn parse_index_clause(&mut self) -> Result<IndexClause> {
+        let property = if self.eat_kw(Kw::Distinct)? {
+            Some(IndexProperty::Distinct)
+        } else if self.eat_kw(Kw::Sort)? {
+            Some(IndexProperty::Sort)
+        } else {
+            None
+        };
+        if property.is_none() && !self.at_kw(Kw::By) {
+            return Ok(IndexClause::Default);
+        }
+        self.expect_kw(Kw::By)?;
+        Ok(IndexClause::Named {
+            property,
+            method: self.expect_text()?,
+        })
+    }
+
+    fn expect_text(&mut self) -> Result<String> {
+        if matches!(self.cur.kind, TokenKind::Text(_)) {
+            let TokenKind::Text(text) = self.take()?.kind else {
+                return Err(self.error("expected text"));
+            };
+            return Ok(text);
+        }
+        Err(self.error(format!("expected text, found {}", self.found())))
     }
 
     fn parse_constraint(&mut self) -> Result<Statement> {
@@ -1777,6 +1811,7 @@ fn kw_name(kw: Kw) -> &'static str {
         Kw::Database => "DATABASE",
         Kw::Dec => "DEC",
         Kw::Delete => "DELETE",
+        Kw::Distinct => "DISTINCT",
         Kw::Drop => "DROP",
         Kw::Else => "ELSE",
         Kw::End => "END",
@@ -1806,6 +1841,7 @@ fn kw_name(kw: Kw) -> &'static str {
         Kw::Relation => "RELATION",
         Kw::Rename => "RENAME",
         Kw::Set => "SET",
+        Kw::Sort => "SORT",
         Kw::Subset => "SUBSET",
         Kw::SubsetOf => "SUBSET_OF",
         Kw::Sum => "SUM",

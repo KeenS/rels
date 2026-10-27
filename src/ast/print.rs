@@ -88,12 +88,18 @@ fn print_statement(out: &mut String, statement: &Statement) {
             out.push_str(" AS ");
             print_rel(out, query, PREC_WITH);
         }
-        Statement::IndexDef { name, rel, attrs } => {
+        Statement::IndexDef {
+            name,
+            rel,
+            attrs,
+            clause,
+        } => {
             out.push_str("INDEX ");
             push_ident(out, name);
             out.push_str(" ON ");
             push_ident(out, rel);
             brace(out, |out| push_idents(out, attrs));
+            print_index_clause(out, clause);
         }
         Statement::ConstraintDef { name, pred } => {
             out.push_str("CONSTRAINT ");
@@ -730,6 +736,21 @@ fn print_lit(out: &mut String, lit: &Literal) {
     }
 }
 
+fn print_index_clause(out: &mut String, clause: &crate::ast::IndexClause) {
+    let crate::ast::IndexClause::Named { property, method } = clause else {
+        return;
+    };
+    if let Some(property) = property {
+        out.push(' ');
+        out.push_str(match property {
+            crate::ast::IndexProperty::Distinct => "DISTINCT",
+            crate::ast::IndexProperty::Sort => "SORT",
+        });
+    }
+    out.push_str(" BY ");
+    push_text(out, &method.to_ascii_uppercase());
+}
+
 fn push_text(out: &mut String, text: &str) {
     out.push('"');
     for ch in text.chars() {
@@ -917,6 +938,7 @@ pub(crate) fn is_keyword(name: &str) -> bool {
             | "DATABASE"
             | "DEC"
             | "DELETE"
+            | "DISTINCT"
             | "DROP"
             | "ELSE"
             | "END"
@@ -946,6 +968,7 @@ pub(crate) fn is_keyword(name: &str) -> bool {
             | "RELATION"
             | "RENAME"
             | "SET"
+            | "SORT"
             | "SUBSET"
             | "SUBSET_OF"
             | "SUM"

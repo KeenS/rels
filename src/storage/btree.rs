@@ -9,6 +9,7 @@ use std::collections::HashSet;
 use crate::error::{ConstraintKind, Error, ErrorKind, LimitKind, Result};
 use crate::limits::{MAX_BTREE_DEPTH, MAX_ENCODED_KEY, MAX_TUPLE_BYTES};
 use crate::storage::freelist::decode_trunk;
+use crate::storage::hash;
 use crate::storage::page::{seal, verify};
 use crate::storage::pager::Pager;
 use crate::storage::vfs::Storage;
@@ -42,7 +43,12 @@ pub(crate) fn create<S: Storage>(pager: &mut Pager<S>) -> Result<u32> {
 }
 
 /// Free every page of a tree, including overflow. The root page is freed too.
+///
+/// A distinct directory is freed by the hash module. Kind 4 stays a freelist trunk.
 pub(crate) fn destroy<S: Storage>(pager: &mut Pager<S>, root: u32) -> Result<()> {
+    if kind_of(pager, root)? == hash::KIND_DIRECTORY {
+        return hash::destroy(pager, root);
+    }
     destroy_at(pager, root, 0)
 }
 
@@ -209,6 +215,9 @@ pub(crate) struct Fanout {
 /// An underfull non-root page is still [`Error::Corruption`]. [`audit`] reports
 /// that case without failing the walk.
 pub(crate) fn check<S: Storage>(pager: &mut Pager<S>, root: u32) -> Result<()> {
+    if kind_of(pager, root)? == hash::KIND_DIRECTORY {
+        return hash::audit(pager, root);
+    }
     let low = audit(pager, root)?;
     if let Some(fault) = low.first() {
         return Err(corrupt(fault.page_id, fault.detail));
@@ -218,6 +227,10 @@ pub(crate) fn check<S: Storage>(pager: &mut Pager<S>, root: u32) -> Result<()> {
 
 /// The same walk as [`check`], with underfull pages returned instead of rejected.
 pub(crate) fn audit<S: Storage>(pager: &mut Pager<S>, root: u32) -> Result<Vec<Fanout>> {
+    if kind_of(pager, root)? == hash::KIND_DIRECTORY {
+        hash::audit(pager, root)?;
+        return Ok(Vec::new());
+    }
     let page_size = page_size(pager)?;
     let mut freelist = HashSet::new();
     let mut head = pager.header()?.freelist_head;
@@ -1436,6 +1449,9 @@ fn kind_of<S: Storage>(pager: &mut Pager<S>, id: u32) -> Result<u8> {
 
 /// `tuple_count` stored on the root page.
 pub(crate) fn tuple_count<S: Storage>(pager: &mut Pager<S>, root: u32) -> Result<u64> {
+    if kind_of(pager, root)? == hash::KIND_DIRECTORY {
+        return hash::group_count(pager, root);
+    }
     root_count(pager, root)
 }
 

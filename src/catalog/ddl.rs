@@ -10,8 +10,8 @@ use std::collections::{BTreeSet, HashSet};
 
 use crate::ast::print::{bool_to_string, expr_to_string};
 use crate::ast::{
-    BoolExpr, CaseArm, CaseBody, DropKind, Literal, Pattern, ProjectList, RelExpr, RelationDef,
-    ScalarExpr, Statement, TypeDef, VariantDef,
+    BoolExpr, CaseArm, CaseBody, DropKind, IndexClause, IndexProperty, Literal, Pattern,
+    ProjectList, RelExpr, RelationDef, ScalarExpr, Statement, TypeDef, VariantDef,
 };
 use crate::error::{Error, ErrorKind, LimitKind, Result};
 use crate::limits::MAX_CATALOG_OBJECTS;
@@ -23,6 +23,7 @@ use crate::logical::{
 };
 use crate::parse::{parse_bool, parse_expr, parse_type_only};
 use crate::storage::btree;
+use crate::storage::hash;
 use crate::storage::page::Page0;
 use crate::storage::pager::Pager;
 use crate::storage::vfs::Storage;
@@ -114,7 +115,12 @@ pub(crate) fn execute_statement<S: Storage>(
         Statement::TypeDef(def) => execute_type(pager, def),
         Statement::RelationDef(def) => execute_relation(pager, def),
         Statement::ViewDef { name, query } => execute_view(pager, name, query),
-        Statement::IndexDef { name, rel, attrs } => execute_index(pager, name, rel, attrs),
+        Statement::IndexDef {
+            name,
+            rel,
+            attrs,
+            clause,
+        } => execute_index(pager, name, rel, attrs, clause),
         Statement::ConstraintDef { name, pred } => execute_constraint(pager, name, pred),
         Statement::Drop { kind, name } => execute_drop(pager, *kind, name),
         Statement::RenameRelation { from, to } => execute_rename(pager, from, to),
@@ -331,7 +337,9 @@ fn execute_index<S: Storage>(
     name: &Ident,
     rel: &Ident,
     attrs: &[Ident],
+    clause: &IndexClause,
 ) -> Result<()> {
+    let distinct = index_form(clause)?;
     reserved(name)?;
     reserved(rel)?;
     require_base(pager, rel.as_str())?;
@@ -351,9 +359,16 @@ fn execute_index<S: Storage>(
             return Err(Error::type_error(format!("duplicate attribute `{attr}`")));
         }
     }
+    if distinct {
+        reject_distinct_key(pager, rel.as_str(), attrs)?;
+    }
     let index_id = pager.header()?.next_index_id;
     fits(index_id)?;
-    let root = btree::create(pager)?;
+    let root = if distinct {
+        hash::create(pager)?
+    } else {
+        btree::create(pager)?
+    };
     let mut rows = vec![(
         "sys.Indexes",
         vec![
@@ -384,6 +399,60 @@ fn execute_index<S: Storage>(
         bump_version(header)
     })?;
     backfill_index(pager, name.as_str())
+}
+
+/// `true` is `DISTINCT BY "HASH"`. Other `BY` clauses fail before any page is written.
+fn index_form(clause: &IndexClause) -> Result<bool> {
+    let IndexClause::Named { property, method } = clause else {
+        return Ok(false);
+    };
+    let upper = method.to_ascii_uppercase();
+    match (property, upper.as_str()) {
+        (Some(IndexProperty::Distinct), "HASH") => Ok(true),
+        (Some(IndexProperty::Sort), "BTREE") => Err(unsupported("sort index")),
+        (Some(IndexProperty::Sort), "HASH") => Err(Error::type_error(
+            "representation \"HASH\" does not provide SORT",
+        )),
+        (Some(IndexProperty::Distinct), "BTREE") => Err(Error::type_error(
+            "representation \"BTREE\" does not provide DISTINCT",
+        )),
+        _ => Err(Error::new(
+            ErrorKind::Unsupported("index representation"),
+            format!("index representation \"{upper}\" is not implemented"),
+        )),
+    }
+}
+
+fn reject_distinct_key<S: Storage>(pager: &mut Pager<S>, rel: &str, attrs: &[Ident]) -> Result<()> {
+    let keys = catalog_rows(pager, "sys.Keys")?;
+    let key_attrs = catalog_rows(pager, "sys.KeyAttrs")?;
+    let mut specs = Vec::new();
+    for row in &keys {
+        if text_of(row, 0)? != rel {
+            continue;
+        }
+        specs.push((int_field(row, 3)?, text_of(row, 1)?));
+    }
+    specs.sort_by_key(|(position, _)| *position);
+    let covered: BTreeSet<&str> = attrs.iter().map(Ident::as_str).collect();
+    for (_, key_name) in specs {
+        let mut names = Vec::new();
+        for row in &key_attrs {
+            if text_of(row, 0)? != rel || text_of(row, 1)? != key_name {
+                continue;
+            }
+            names.push(text_of(row, 3)?);
+        }
+        if names.is_empty() {
+            return Err(corrupt("catalog key"));
+        }
+        if names.iter().all(|name| covered.contains(name.as_str())) {
+            return Err(Error::type_error(format!(
+                "distinct index contains key `{key_name}`"
+            )));
+        }
+    }
+    Ok(())
 }
 
 fn execute_constraint<S: Storage>(

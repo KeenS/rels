@@ -1198,6 +1198,7 @@ mod tests {
     use crate::observe::{Event, Observer};
     use crate::storage::btree;
     use crate::storage::codec::{Layout, decode_tuple};
+    use crate::storage::hash;
     use crate::storage::page::Page0;
     use crate::value::{Tuple, Value};
     use std::io::ErrorKind as IoKind;
@@ -4018,6 +4019,94 @@ mod tests {
             other => panic!("check, got {other:?}"),
         }
         txn.rollback().expect("end");
+    }
+
+    #[test]
+    fn check_reports_a_planted_distinct_count_and_ignores_an_honest_one() {
+        let (_tmp, mut db) = fresh();
+        exec(
+            &mut db,
+            "RELATION Place { name Text, country Text } { KEY { name } };
+             INSERT Place RELATION {
+               TUPLE { name \"London\", country \"UK\" },
+               TUPLE { name \"Paris\", country \"France\" },
+               TUPLE { name \"Lyon\", country \"France\" }
+             };
+             INDEX place_country ON Place { country } DISTINCT BY \"HASH\";",
+        );
+        let honest = check_pairs(&mut db);
+        assert!(
+            honest.iter().all(|(kind, _)| kind != "structural"),
+            "{honest:?}"
+        );
+
+        let mut txn = db.begin().expect("begin");
+        let root = index_root(&mut txn, "place_country");
+        hash::plant_wrong_count(&mut txn.db.pager, root).expect("plant");
+        match &txn.execute_script("CHECK DATABASE;").expect("check")[..] {
+            [Outcome::Relation(rel)] => {
+                let structural: Vec<_> = rel
+                    .iter()
+                    .filter_map(|tuple| match tuple.values() {
+                        [Value::Text(kind), Value::Text(detail)] if kind == "structural" => {
+                            Some(detail.clone())
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(
+                    structural,
+                    vec!["place_country: distinct count does not match the relation".to_owned()]
+                );
+            }
+            other => panic!("check, got {other:?}"),
+        }
+        txn.rollback().expect("end");
+
+        let after = check_pairs(&mut db);
+        assert!(
+            after.iter().all(|(kind, _)| kind != "structural"),
+            "{after:?}"
+        );
+    }
+
+    fn check_pairs(db: &mut Database) -> Vec<(String, String)> {
+        match &exec(db, "CHECK DATABASE;")[..] {
+            [Outcome::Relation(rel)] => rel
+                .iter()
+                .map(|tuple| {
+                    let values = tuple.values();
+                    (
+                        match &values[0] {
+                            Value::Text(text) => text.clone(),
+                            other => panic!("kind {other:?}"),
+                        },
+                        match &values[1] {
+                            Value::Text(text) => text.clone(),
+                            other => panic!("detail {other:?}"),
+                        },
+                    )
+                })
+                .collect(),
+            other => panic!("check, got {other:?}"),
+        }
+    }
+
+    fn index_root(txn: &mut Txn<'_>, name: &str) -> u32 {
+        let src = format!("sys.Indexes WHERE name = \"{name}\";");
+        match &txn.execute_script(&src).expect("index")[..] {
+            [Outcome::Relation(rel)] => {
+                let tuple = rel
+                    .iter()
+                    .next()
+                    .unwrap_or_else(|| panic!("missing {name}"));
+                match tuple.values().get(3) {
+                    Some(Value::Int(id)) => u32::try_from(*id).expect("root"),
+                    other => panic!("root, got {other:?}"),
+                }
+            }
+            other => panic!("index, got {other:?}"),
+        }
     }
 
     #[test]
