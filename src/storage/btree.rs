@@ -205,15 +205,64 @@ pub(crate) fn visit_records<S: Storage>(
 /// Records whose memcomparable key starts with `prefix`, in key order.
 ///
 /// A tuple-key encoding of a leading attribute prefix is a byte prefix of the full key.
+/// The walk descends to that prefix and stops at the first key that does not have it.
+/// `visit` returns `Ok(false)` to stop before later matches.
+pub(crate) fn visit_prefix<S: Storage>(
+    pager: &mut Pager<S>,
+    root: u32,
+    prefix: &[u8],
+    mut visit: impl FnMut(&[u8], &[u8]) -> Result<bool>,
+) -> Result<()> {
+    if prefix.is_empty() {
+        return visit_records(pager, root, visit);
+    }
+    let (_stack, first) = descend(pager, root, prefix)?;
+    let mut index = first
+        .records
+        .partition_point(|rec| rec.key.as_slice() < prefix);
+    let mut id = first.id;
+    let mut current = Some(first);
+    let mut seen = HashSet::new();
+    loop {
+        if !seen.insert(id) {
+            return Err(corrupt(id, "leaf chain cycles"));
+        }
+        let leaf = match current.take() {
+            Some(leaf) => leaf,
+            None => load_leaf(pager, id)?,
+        };
+        while index < leaf.records.len() {
+            let rec = &leaf.records[index];
+            if !rec.key.starts_with(prefix) {
+                return Ok(());
+            }
+            if !visit(&rec.key, &rec.payload)? {
+                return Ok(());
+            }
+            index += 1;
+        }
+        id = leaf.next;
+        if id == 0 {
+            return Ok(());
+        }
+        index = 0;
+    }
+}
+
+/// Records whose memcomparable key starts with `prefix`, in key order.
+///
+/// A tuple-key encoding of a leading attribute prefix is a byte prefix of the full key.
 pub(crate) fn scan_prefix<S: Storage>(
     pager: &mut Pager<S>,
     root: u32,
     prefix: &[u8],
 ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
-    Ok(scan(pager, root)?
-        .into_iter()
-        .filter(|(key, _)| key.starts_with(prefix))
-        .collect())
+    let mut out = Vec::new();
+    visit_prefix(pager, root, prefix, |key, payload| {
+        out.push((key.to_vec(), payload.to_vec()));
+        Ok(true)
+    })?;
+    Ok(out)
 }
 
 /// A non-root page below 40% full, other than the single-cell waiver.

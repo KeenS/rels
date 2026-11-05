@@ -3,7 +3,7 @@
 //! Each statement bumps `schema_version` once. A sum, and the first instantiation
 //! of a closed application such as `Option<Int>`, are written in that statement.
 //! A constraint on a generic template is a type error. A database constraint is
-//! stored as a version-1 blob and is not evaluated.
+//! stored as a version-1 blob. The caller evaluates it after the statement.
 
 use std::cell::Cell;
 use std::collections::{BTreeSet, HashSet};
@@ -31,7 +31,7 @@ use crate::value::{Heading, Ident, Tuple, TypeRef, Value};
 
 use super::bootstrap::{catalog_delete_row, catalog_rows, catalog_write};
 use super::layout::spell_type;
-use super::mutate::{IndexSpec, backfill_index, create_base};
+use super::mutate::{IndexSpec, backfill_index, create_base, release_base_refs};
 
 const TYPE_TABLES: [&str; 6] = [
     "sys.ScalarTypes",
@@ -339,7 +339,7 @@ fn execute_index<S: Storage>(
     attrs: &[Ident],
     clause: &IndexClause,
 ) -> Result<()> {
-    let distinct = index_form(clause)?;
+    let (distinct, sort) = index_form(clause)?;
     reserved(name)?;
     reserved(rel)?;
     require_base(pager, rel.as_str())?;
@@ -378,6 +378,7 @@ fn execute_index<S: Storage>(
             int(i64::from(root)),
             Value::Bool(false),
             Value::Bool(false),
+            Value::Bool(sort),
         ],
     )];
     for (position, attr) in attrs.iter().enumerate() {
@@ -401,15 +402,15 @@ fn execute_index<S: Storage>(
     backfill_index(pager, name.as_str())
 }
 
-/// `true` is `DISTINCT BY "HASH"`. Other `BY` clauses fail before any page is written.
-fn index_form(clause: &IndexClause) -> Result<bool> {
+/// `(distinct, sort)`. A bare index is neither. Other `BY` clauses fail before any page is written.
+fn index_form(clause: &IndexClause) -> Result<(bool, bool)> {
     let IndexClause::Named { property, method } = clause else {
-        return Ok(false);
+        return Ok((false, false));
     };
     let upper = method.to_ascii_uppercase();
     match (property, upper.as_str()) {
-        (Some(IndexProperty::Distinct), "HASH") => Ok(true),
-        (Some(IndexProperty::Sort), "BTREE") => Err(unsupported("sort index")),
+        (Some(IndexProperty::Distinct), "HASH") => Ok((true, false)),
+        (Some(IndexProperty::Sort), "BTREE") => Ok((false, true)),
         (Some(IndexProperty::Sort), "HASH") => Err(Error::type_error(
             "representation \"HASH\" does not provide SORT",
         )),
@@ -573,6 +574,7 @@ fn drop_relation<S: Storage>(pager: &mut Pager<S>, name: &Ident) -> Result<()> {
         roots.push(root);
         index_names.push(text_of(&row, 0)?);
     }
+    release_base_refs(pager, name.as_str())?;
     let mut seen = HashSet::new();
     for root in roots {
         if seen.insert(root) {
@@ -1692,7 +1694,7 @@ fn mentions(
 
 fn walk_expr(expr: &RelExpr, visit: &mut dyn for<'a> FnMut(Site<'a>)) {
     match expr {
-        RelExpr::Var(_) | RelExpr::Dee | RelExpr::Dum => {}
+        RelExpr::Var(_) | RelExpr::Dee | RelExpr::Dum | RelExpr::Current => {}
         RelExpr::Literal { heading, tuples } => {
             if let Some(heading) = heading {
                 walk_heading(heading, visit);
@@ -1780,7 +1782,7 @@ fn walk_bool(expr: &BoolExpr, visit: &mut dyn for<'a> FnMut(Site<'a>)) {
             walk_bool(left, visit);
             walk_bool(right, visit);
         }
-        BoolExpr::Cmp(left, _, right) => {
+        BoolExpr::Cmp(left, _, right) | BoolExpr::StartsWith(left, right) => {
             walk_scalar(left, visit);
             walk_scalar(right, visit);
         }
@@ -1819,7 +1821,11 @@ fn walk_scalar(expr: &ScalarExpr, visit: &mut dyn for<'a> FnMut(Site<'a>)) {
         | ScalarExpr::ParamPos(_)
         | ScalarExpr::ParamNamed(_) => {}
         ScalarExpr::Lit(lit) => match lit {
-            Literal::Bool(_) | Literal::Int(_) | Literal::Text(_) | Literal::Bytes(_) => {}
+            Literal::Bool(_)
+            | Literal::Int(_)
+            | Literal::Text(_)
+            | Literal::Bytes(_)
+            | Literal::Dec { .. } => {}
         },
         ScalarExpr::Selector { ty, arg } => {
             visit(Site::Name(ty));
@@ -1860,6 +1866,12 @@ fn walk_scalar(expr: &ScalarExpr, visit: &mut dyn for<'a> FnMut(Site<'a>)) {
                 walk_arm(arm, visit);
             }
         }
+        ScalarExpr::Tuple(fields) => {
+            for (_, scalar) in fields {
+                walk_scalar(scalar, visit);
+            }
+        }
+        ScalarExpr::Rel(expr) => walk_expr(expr, visit),
     }
 }
 
@@ -1979,7 +1991,9 @@ fn pred_mentions(pred: &BoundBool, rel: RelId) -> bool {
         BoundBool::And(left, right) | BoundBool::Or(left, right) => {
             pred_mentions(left, rel) || pred_mentions(right, rel)
         }
-        BoundBool::Cmp(left, _, right) => scalar_mentions(left, rel) || scalar_mentions(right, rel),
+        BoundBool::Cmp(left, _, right) | BoundBool::StartsWith(left, right) => {
+            scalar_mentions(left, rel) || scalar_mentions(right, rel)
+        }
         BoundBool::RelCmp(left, _, right) => {
             bound_mentions(left, rel) || bound_mentions(right, rel)
         }
@@ -2001,7 +2015,9 @@ fn bound_mentions(bound: &Bound, rel: RelId) -> bool {
         BoundKind::Literal { rows } => rows
             .iter()
             .any(|row| row.iter().any(|scalar| scalar_mentions(scalar, rel))),
-        BoundKind::Dee | BoundKind::Dum | BoundKind::WithRef { slot: _ } => false,
+        BoundKind::Dee | BoundKind::Dum | BoundKind::Image | BoundKind::WithRef { slot: _ } => {
+            false
+        }
         BoundKind::Let { value, body } => bound_mentions(value, rel) || bound_mentions(body, rel),
         BoundKind::Project { input, keep: _ } | BoundKind::Rename { input } => {
             bound_mentions(input, rel)
@@ -2085,6 +2101,8 @@ fn scalar_mentions(expr: &BoundScalar, rel: RelId) -> bool {
         BoundScalar::Case { scrutinee, arms } => {
             scalar_mentions(scrutinee, rel) || arms.iter().any(|arm| arm_mentions(arm, rel))
         }
+        BoundScalar::Tuple { fields, .. } => fields.iter().any(|field| scalar_mentions(field, rel)),
+        BoundScalar::Rel(inner) => bound_mentions(inner, rel),
     }
 }
 

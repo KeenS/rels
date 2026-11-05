@@ -10,5 +10,6 @@ pub(crate) mod freelist;
 pub(crate) mod hash;
 pub(crate) mod page;
 pub(crate) mod pager;
+pub(crate) mod spill;
 pub(crate) mod vfs;
 pub(crate) mod wal;

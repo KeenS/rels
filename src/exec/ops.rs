@@ -9,7 +9,9 @@
 //! stored tuple, a literal row, a join or set
 //! output, an aggregate output, or a group or ungroup output spends one unit of
 //! fuel. Extend, wrap, unwrap, sort, `TOP`, and a `WITH` read do not spend it
-//! again. An ordered `TOP` stops its index scan after the end bound, so the
+//! again. An image tuple spends one unit when it is placed in the result. An
+//! empty image spends none. `EXISTS` of an image spends one unit only when a
+//! tuple is found. An ordered `TOP` stops its index scan after the end bound, so the
 //! tail is not read and is not charged. The heap path reads every input tuple
 //! and keeps at most the end bound, up to `sort_memory`, without spilling.
 //! Sort keeps encoded tuples up to `sort_memory`, then writes
@@ -41,9 +43,9 @@ use crate::catalog::{
 use crate::error::{ConstraintKind, Error, ErrorKind, LimitKind, Result};
 use crate::limits::{MAX_TUPLE_BYTES, MAX_VALUE_NESTING};
 use crate::logical::{
-    AttrRef, Bound, BoundAgg, BoundBool, BoundKind, BoundScalar, CatalogSnapshot, RelId, RelKind,
-    TypeEnv, bind_query, bind_query_infer, bind_writes, bind_writes_infer, decode_pred, lower,
-    rewrite,
+    AttrRef, Bound, BoundAgg, BoundBool, BoundCaseBody, BoundKind, BoundScalar, CatalogSnapshot,
+    RelId, RelKind, TypeEnv, bind_query, bind_query_infer, bind_writes, bind_writes_infer,
+    decode_pred, lower, reads_stored_agg, reads_stored_bool, reads_stored_scalar, rewrite,
 };
 use crate::physical::{self, IndexStat, Order, PhysCatalog, PhysKind, PhysOp, RelStat};
 use crate::storage::btree::{self, tuple_count};
@@ -52,10 +54,13 @@ use crate::storage::codec::{
 };
 use crate::storage::hash;
 use crate::storage::pager::Pager;
+use crate::storage::spill::decode_stored_tuple;
 use crate::storage::vfs::{self, Storage};
 use crate::value::{Heading, Ident, RelationValue, Tuple, TypeRef, Value};
 
 use super::expr::{eval_bool, eval_extend_item, eval_group_aggregate, eval_scalar};
+use super::image::with_store;
+use super::interpret::{eval_aggregate_hosted, eval_bool_hosted, eval_scalar_hosted};
 
 /// A plan opened on one transaction. `next` borrows the pager for the cursor's life.
 pub(crate) struct QueryCursor<'a, S: Storage> {
@@ -65,37 +70,44 @@ pub(crate) struct QueryCursor<'a, S: Storage> {
     root: Node,
 }
 
-struct Ctx {
-    fuel: u64,
-    fuel_budget: u64,
-    cancel: Arc<AtomicBool>,
-    params: Vec<Value>,
-    types: TypeEnv,
-    rels: HashMap<RelId, ExecRel>,
-    sort_memory: usize,
-    db_path: PathBuf,
+pub(super) struct Ctx {
+    pub(super) fuel: u64,
+    pub(super) fuel_budget: u64,
+    pub(super) cancel: Arc<AtomicBool>,
+    pub(super) params: Vec<Value>,
+    pub(super) types: TypeEnv,
+    pub(super) rels: HashMap<RelId, ExecRel>,
+    pub(super) sort_memory: usize,
+    pub(super) db_path: PathBuf,
     /// Run files this cursor must unlink, including after an error.
-    runs: Vec<PathBuf>,
-    hash_memory: usize,
-    hash_used: usize,
+    pub(super) runs: Vec<PathBuf>,
+    pub(super) hash_memory: usize,
+    pub(super) hash_used: usize,
     /// Materialized `WITH` values, indexed by the planner slot. A hole is an inlined binding.
-    withs: Vec<Option<RelationValue>>,
+    pub(super) withs: Vec<Option<RelationValue>>,
+    /// Stored relations loaded for a nested expression that is not an image probe.
+    pub(super) loaded: HashMap<RelId, RelationValue>,
+    /// Full stored tuples grouped by image join ordinals.
+    pub(super) image_groups: HashMap<(RelId, Vec<u16>), HashMap<Vec<u8>, Vec<Tuple>>>,
+    /// Operand of an image that shares no attribute with the current tuple.
+    pub(super) image_full: HashMap<RelId, Vec<Tuple>>,
 }
 
 #[derive(Clone)]
-struct ExecRel {
-    root: u32,
-    columns: Vec<Layout>,
-    indexes: Vec<ExecIndex>,
+pub(super) struct ExecRel {
+    pub(super) root: u32,
+    pub(super) columns: Vec<Layout>,
+    pub(super) indexes: Vec<ExecIndex>,
 }
 
 #[derive(Clone)]
-struct ExecIndex {
-    id: u32,
-    root: u32,
-    unique: bool,
-    clustered: bool,
-    attrs: Vec<u16>,
+pub(super) struct ExecIndex {
+    pub(super) id: u32,
+    pub(super) root: u32,
+    pub(super) unique: bool,
+    pub(super) clustered: bool,
+    pub(super) sort: bool,
+    pub(super) attrs: Vec<u16>,
 }
 
 #[derive(Clone)]
@@ -527,6 +539,9 @@ pub(crate) fn execute_write<S: Storage>(
         hash_memory: limits.hash_memory,
         hash_used: 0,
         withs: Vec::new(),
+        loaded: HashMap::new(),
+        image_groups: HashMap::new(),
+        image_full: HashMap::new(),
     };
     let rows = run_write(pager, &mut ctx, &snap, &planned)?;
     Ok((rows, ctx.fuel_budget.saturating_sub(ctx.fuel)))
@@ -667,6 +682,9 @@ fn limits_ctx(
         hash_memory: limits.hash_memory,
         hash_used: 0,
         withs: Vec::new(),
+        loaded: HashMap::new(),
+        image_groups: HashMap::new(),
+        image_full: HashMap::new(),
     }
 }
 
@@ -751,6 +769,9 @@ fn open_query_in<'a, S: Storage>(
             hash_memory: limits.hash_memory,
             hash_used: 0,
             withs: Vec::new(),
+            loaded: HashMap::new(),
+            image_groups: HashMap::new(),
+            image_full: HashMap::new(),
         },
         root,
     })
@@ -807,6 +828,7 @@ fn phys_catalog<S: Storage>(pager: &mut Pager<S>, snap: &CatalogSnapshot) -> Res
                 attrs: index.attrs.clone(),
                 unique: index.unique,
                 clustered: index.clustered,
+                sort: index.sort,
                 distinct,
                 groups,
                 height: 1,
@@ -863,6 +885,7 @@ fn exec_rel<S: Storage>(pager: &mut Pager<S>, name: &str, heading: &Heading) -> 
             root: u32_at(&row, 3)?,
             unique: bool_at(&row, 4)?,
             clustered: bool_at(&row, 5)?,
+            sort: bool_at(&row, 6)?,
             attrs: index_ordinals(pager, heading, &index_name)?,
         });
     }
@@ -1305,14 +1328,24 @@ fn step<S: Storage>(pager: &mut Pager<S>, ctx: &mut Ctx, node: &mut Node) -> Res
             input,
             heading,
             pred,
-        } => loop {
-            let Some(tuple) = step(pager, ctx, input)? else {
-                return Ok(None);
-            };
-            if eval_bool(&mut ctx.types, &ctx.params, heading, &tuple, pred)? {
-                return Ok(Some(tuple));
+        } => {
+            let hosted = reads_stored_bool(pred);
+            loop {
+                let Some(tuple) = step(pager, ctx, input)? else {
+                    return Ok(None);
+                };
+                let keep = if hosted {
+                    with_store(pager, ctx, |types, params, host| {
+                        eval_bool_hosted(types, params, heading, &tuple, pred, host)
+                    })?
+                } else {
+                    eval_bool(&mut ctx.types, &ctx.params, heading, &tuple, pred)?
+                };
+                if keep {
+                    return Ok(Some(tuple));
+                }
             }
-        },
+        }
         Node::Project { input, keep, seen } => loop {
             let Some(tuple) = step(pager, ctx, input)? else {
                 return Ok(None);
@@ -2327,14 +2360,14 @@ fn cmp_join(left: &Tuple, right: &Tuple, on: &[(u16, u16)]) -> Result<Ordering> 
     Ok(Ordering::Equal)
 }
 
-fn slot(tuple: &Tuple, ord: u16) -> Result<&Value> {
+pub(super) fn slot(tuple: &Tuple, ord: u16) -> Result<&Value> {
     tuple
         .values()
         .get(usize::from(ord))
         .ok_or_else(|| internal("ordinal"))
 }
 
-fn remember(ctx: &mut Ctx, bytes: usize) -> Result<()> {
+pub(super) fn remember(ctx: &mut Ctx, bytes: usize) -> Result<()> {
     let used = ctx.hash_used.saturating_add(bytes);
     if used > ctx.hash_memory {
         return Err(Error::new(
@@ -2402,13 +2435,14 @@ fn extend_next<S: Storage>(
     };
     let mut values = tuple.values().to_vec();
     for item in items {
-        values.push(eval_extend_item(
-            &mut ctx.types,
-            &ctx.params,
-            heading,
-            &tuple,
-            item,
-        )?);
+        let value = if reads_stored_scalar(item) {
+            with_store(pager, ctx, |types, params, host| {
+                eval_scalar_hosted(types, params, heading, &tuple, item, host)
+            })?
+        } else {
+            eval_extend_item(&mut ctx.types, &ctx.params, heading, &tuple, item)?
+        };
+        values.push(value);
     }
     Ok(Some(Tuple::new(values)))
 }
@@ -2747,13 +2781,14 @@ fn stream_agg_next<S: Storage>(
             return Ok(None);
         }
         match step(pager, ctx, input)? {
-            Some(tuple) => push_stream_tuple(ctx, spec, state, tuple)?,
-            None => finish_stream(ctx, spec, state)?,
+            Some(tuple) => push_stream_tuple(pager, ctx, spec, state, tuple)?,
+            None => finish_stream(pager, ctx, spec, state)?,
         }
     }
 }
 
-fn push_stream_tuple(
+fn push_stream_tuple<S: Storage>(
+    pager: &mut Pager<S>,
     ctx: &mut Ctx,
     spec: AggSpec<'_>,
     state: &mut AggState,
@@ -2770,7 +2805,7 @@ fn push_stream_tuple(
         state.buf.push(tuple);
         return Ok(());
     }
-    let finished = finish_group(ctx, spec, &state.buf)?;
+    let finished = finish_group(pager, ctx, spec, &state.buf)?;
     remember(ctx, encode_tuple(&tuple)?.len())?;
     state.buf.clear();
     state.buf.push(tuple);
@@ -2780,14 +2815,19 @@ fn push_stream_tuple(
     Ok(())
 }
 
-fn finish_stream(ctx: &mut Ctx, spec: AggSpec<'_>, state: &mut AggState) -> Result<()> {
+fn finish_stream<S: Storage>(
+    pager: &mut Pager<S>,
+    ctx: &mut Ctx,
+    spec: AggSpec<'_>,
+    state: &mut AggState,
+) -> Result<()> {
     if !state.buf.is_empty() {
-        let finished = finish_group(ctx, spec, &state.buf)?;
+        let finished = finish_group(pager, ctx, spec, &state.buf)?;
         state.buf.clear();
         state.done = true;
         state.pending = Some(finished);
     } else if spec.group.is_empty() && !state.saw {
-        let finished = finish_group(ctx, spec, &[])?;
+        let finished = finish_group(pager, ctx, spec, &[])?;
         state.done = true;
         state.pending = Some(finished);
     } else {
@@ -2833,25 +2873,38 @@ fn hash_agg_next<S: Storage>(
         if state.pos >= state.groups.len() {
             return Ok(None);
         }
-        let finished = finish_group(ctx, spec, &state.groups[state.pos])?;
+        let finished = finish_group(pager, ctx, spec, &state.groups[state.pos])?;
         state.pending = Some(finished);
     }
 }
 
-fn finish_group(ctx: &mut Ctx, spec: AggSpec<'_>, members: &[Tuple]) -> Result<Tuple> {
+fn finish_group<S: Storage>(
+    pager: &mut Pager<S>,
+    ctx: &mut Ctx,
+    spec: AggSpec<'_>,
+    members: &[Tuple],
+) -> Result<Tuple> {
     let mut values = match members.first() {
         Some(first) => key_values(first, spec.group)?,
         None => Vec::new(),
     };
+    let hosted = reads_stored_agg(spec.aggs);
     for (agg, ty) in spec.aggs.iter().zip(spec.agg_types) {
-        values.push(eval_group_aggregate(
-            &mut ctx.types,
-            &ctx.params,
-            spec.input_heading,
-            agg,
-            ty,
-            members,
-        )?);
+        let value = if hosted {
+            with_store(pager, ctx, |types, params, host| {
+                eval_aggregate_hosted(types, params, spec.input_heading, agg, ty, members, host)
+            })?
+        } else {
+            eval_group_aggregate(
+                &mut ctx.types,
+                &ctx.params,
+                spec.input_heading,
+                agg,
+                ty,
+                members,
+            )?
+        };
+        values.push(value);
     }
     Ok(Tuple::new(values))
 }
@@ -3326,19 +3379,19 @@ fn load_lookup<S: Storage>(
     Ok(Some(tuple_from(&rel, index.clustered, pager, &payload)?))
 }
 
-fn tuple_from<S: Storage>(
+pub(super) fn tuple_from<S: Storage>(
     rel: &ExecRel,
     clustered: bool,
     pager: &mut Pager<S>,
     payload: &[u8],
 ) -> Result<Tuple> {
     if clustered {
-        return decode_tuple(payload, &rel.columns);
+        return decode_stored_tuple(pager, payload, &rel.columns);
     }
     let Some(body) = btree::get(pager, rel.root, payload)? else {
         return Err(corrupt("index entry has no clustered tuple"));
     };
-    decode_tuple(&body, &rel.columns)
+    decode_stored_tuple(pager, &body, &rel.columns)
 }
 
 fn encode_bounds(ctx: &mut Ctx, scalars: &[BoundScalar]) -> Result<Option<Vec<u8>>> {
@@ -3391,7 +3444,7 @@ fn project(tuple: &Tuple, keep: &[u16]) -> Result<Tuple> {
     Ok(Tuple::new(values))
 }
 
-fn stored(ctx: &Ctx, id: RelId) -> Result<ExecRel> {
+pub(super) fn stored(ctx: &Ctx, id: RelId) -> Result<ExecRel> {
     ctx.rels
         .get(&id)
         .cloned()
@@ -3414,7 +3467,7 @@ fn poll(ctx: &Ctx) -> Result<()> {
     }
 }
 
-fn charge(ctx: &mut Ctx) -> Result<()> {
+pub(super) fn charge(ctx: &mut Ctx) -> Result<()> {
     poll(ctx)?;
     if ctx.fuel == 0 {
         return Err(Error::new(
@@ -3489,7 +3542,7 @@ fn run_write<S: Storage>(
 ) -> Result<u64> {
     let staged = stage_writes(pager, ctx, snap, planned)?;
     let written = install_writes(pager, &staged)?;
-    check_inclusions(pager, snap)?;
+    enforce_constraints(pager, snap)?;
     Ok(written)
 }
 
@@ -3562,7 +3615,10 @@ fn stage_one<S: Storage>(
             let rows = drain(pager, ctx, input)?;
             let mut pairs = Vec::with_capacity(rows.len());
             for tuple in &rows {
-                pairs.push((tuple.clone(), apply_sets(ctx, &input.heading, tuple, sets)?));
+                pairs.push((
+                    tuple.clone(),
+                    apply_sets(pager, ctx, &input.heading, tuple, sets)?,
+                ));
             }
             Ok(Staged {
                 name: name.to_owned(),
@@ -3682,7 +3738,8 @@ fn drain<S: Storage>(
     Ok(rows)
 }
 
-fn apply_sets(
+fn apply_sets<S: Storage>(
+    pager: &mut Pager<S>,
     ctx: &mut Ctx,
     heading: &Heading,
     tuple: &Tuple,
@@ -3690,10 +3747,14 @@ fn apply_sets(
 ) -> Result<Tuple> {
     let mut pending = Vec::with_capacity(sets.len());
     for (ordinal, scalar) in sets {
-        pending.push((
-            *ordinal,
-            eval_extend_item(&mut ctx.types, &ctx.params, heading, tuple, scalar)?,
-        ));
+        let value = if reads_stored_scalar(scalar) {
+            with_store(pager, ctx, |types, params, host| {
+                eval_scalar_hosted(types, params, heading, tuple, scalar, host)
+            })?
+        } else {
+            eval_extend_item(&mut ctx.types, &ctx.params, heading, tuple, scalar)?
+        };
+        pending.push((*ordinal, value));
     }
     let mut values = tuple.values().to_vec();
     for (ordinal, value) in pending {
@@ -3724,11 +3785,12 @@ fn add_rows(written: u64, extra: u64) -> Result<u64> {
         .ok_or_else(|| internal("tuple count"))
 }
 
-/// `CHECK DATABASE`. Structural faults, sequential inclusion, and low fanout.
+/// `CHECK DATABASE`. Structural faults, sequential inclusion, a false predicate, and low fanout.
 ///
-/// A general boolean constraint is not evaluated. An underfull non-root page is
-/// a row, not [`ErrorKind::Corruption`], except the single-cell waiver. A page
-/// that cannot be read is still an error.
+/// An underfull non-root page is a row, not [`ErrorKind::Corruption`], except the
+/// single-cell waiver. A page that cannot be read is still an error. A general
+/// boolean constraint that is false is a `constraint` row. An inclusion keeps
+/// its sequential-scan row and is not re-proved here.
 pub(crate) fn check_database<S: Storage>(pager: &mut Pager<S>) -> Result<RelationValue> {
     let heading = Heading::try_new(vec![
         (
@@ -3784,6 +3846,14 @@ pub(crate) fn check_database<S: Storage>(pager: &mut Pager<S>) -> Result<Relatio
             Err(err) => return Err(err),
         };
         let Some((_, superset)) = pair else {
+            match eval_general(pager, &snap, &pred) {
+                Ok(true) => {}
+                Ok(false) => rows.push(check_row("constraint", &name)),
+                Err(err) if matches!(err.kind, ErrorKind::Corruption { .. }) => {
+                    rows.push(check_row("structural", &format!("{name}: {}", err.message)));
+                }
+                Err(err) => return Err(err),
+            }
             continue;
         };
         match leading_index(pager, &superset.name, &superset.attr_names) {
@@ -3842,19 +3912,229 @@ struct IncSide {
     attr_names: Vec<String>,
 }
 
-fn check_inclusions<S: Storage>(pager: &mut Pager<S>, snap: &CatalogSnapshot) -> Result<()> {
+/// Keys were checked while the write was applied. This runs every stored predicate
+/// against the post-statement database. A false result restores nothing by itself.
+pub(crate) fn enforce_constraints<S: Storage>(
+    pager: &mut Pager<S>,
+    snap: &CatalogSnapshot,
+) -> Result<()> {
     for row in catalog_rows(pager, "sys.Constraints")? {
         let name = text_at(&row, 0)?;
         let Some(Value::Bytes(bytes)) = row.values().get(2) else {
             return Err(corrupt("catalog constraint"));
         };
         let pred = decode_pred(bytes)?;
-        let Some((subset, superset)) = inclusion_pair(snap, &pred)? else {
+        if let Some((subset, superset)) = inclusion_pair(snap, &pred)? {
+            enforce_inclusion(pager, &name, &subset, &superset)?;
             continue;
-        };
-        enforce_inclusion(pager, &name, &subset, &superset)?;
+        }
+        if !eval_general(pager, snap, &pred)? {
+            return Err(Error::new(
+                ErrorKind::Constraint {
+                    name: name.clone(),
+                    kind: ConstraintKind::Database,
+                },
+                format!("constraint `{name}` is false"),
+            ));
+        }
     }
     Ok(())
+}
+
+fn eval_general<S: Storage>(
+    pager: &mut Pager<S>,
+    snap: &CatalogSnapshot,
+    pred: &BoundBool,
+) -> Result<bool> {
+    let mut ids = HashSet::new();
+    collect_rels(pred, &mut ids);
+    let mut rels = HashMap::new();
+    for id in ids {
+        let (name, stored) = snap
+            .rels
+            .iter()
+            .find(|(_, rel)| rel.id == id)
+            .ok_or_else(|| internal("relation"))?;
+        let rows = scan_rel(pager, name.as_str())?;
+        // The stored predicate names attributes `v0`, `v1`, … by ordinal.
+        let heading = ordinal_heading(&stored.heading)?;
+        rels.insert(id, RelationValue::try_new(heading, rows)?);
+    }
+    crate::exec::interpret::eval_closed_bool(&snap.types, &rels, pred)
+}
+
+fn ordinal_heading(heading: &Heading) -> Result<Heading> {
+    let mut attrs = Vec::with_capacity(heading.len());
+    for (index, attr) in heading.attrs().iter().enumerate() {
+        attrs.push((Ident::new(&format!("v{index}"))?, attr.ty.clone()));
+    }
+    Heading::try_new(attrs)
+}
+
+fn collect_rels(pred: &BoundBool, out: &mut HashSet<RelId>) {
+    match pred {
+        BoundBool::Lit(_) => {}
+        BoundBool::Not(inner) => collect_rels(inner, out),
+        BoundBool::And(left, right) | BoundBool::Or(left, right) => {
+            collect_rels(left, out);
+            collect_rels(right, out);
+        }
+        BoundBool::Cmp(left, _, right) | BoundBool::StartsWith(left, right) => {
+            collect_scalar(left, out);
+            collect_scalar(right, out);
+        }
+        BoundBool::RelCmp(left, _, right) => {
+            collect_bound(left, out);
+            collect_bound(right, out);
+        }
+        BoundBool::Exists(inner) => collect_bound(inner, out),
+        BoundBool::Is { scrutinee, .. } => collect_scalar(scrutinee, out),
+        BoundBool::Case { scrutinee, arms } => {
+            collect_scalar(scrutinee, out);
+            for arm in arms {
+                if let Some(guard) = &arm.guard {
+                    collect_rels(guard, out);
+                }
+                match &arm.body {
+                    BoundCaseBody::Bool(inner) => collect_rels(inner, out),
+                    BoundCaseBody::Scalar(inner) => collect_scalar(inner, out),
+                }
+            }
+        }
+    }
+}
+
+fn collect_scalar(expr: &BoundScalar, out: &mut HashSet<RelId>) {
+    match expr {
+        BoundScalar::Attr(_) | BoundScalar::Lit(_) | BoundScalar::Param(_) => {}
+        BoundScalar::Selector { arg, .. }
+        | BoundScalar::The(arg)
+        | BoundScalar::Cast { arg, .. }
+        | BoundScalar::Unary(_, arg) => collect_scalar(arg, out),
+        BoundScalar::Binary(_, left, right) => {
+            collect_scalar(left, out);
+            collect_scalar(right, out);
+        }
+        BoundScalar::If(pred, left, right) => {
+            collect_rels(pred, out);
+            collect_scalar(left, out);
+            collect_scalar(right, out);
+        }
+        BoundScalar::Construct { fields, .. } => {
+            for field in fields {
+                collect_scalar(field, out);
+            }
+        }
+        BoundScalar::Case { scrutinee, arms } => {
+            collect_scalar(scrutinee, out);
+            for arm in arms {
+                if let Some(guard) = &arm.guard {
+                    collect_rels(guard, out);
+                }
+                match &arm.body {
+                    BoundCaseBody::Bool(inner) => collect_rels(inner, out),
+                    BoundCaseBody::Scalar(inner) => collect_scalar(inner, out),
+                }
+            }
+        }
+        BoundScalar::Tuple { fields, .. } => {
+            for field in fields {
+                collect_scalar(field, out);
+            }
+        }
+        BoundScalar::Rel(inner) => collect_bound(inner, out),
+    }
+}
+
+fn collect_bound(bound: &Bound, out: &mut HashSet<RelId>) {
+    match &bound.kind {
+        BoundKind::Get { rel } => {
+            out.insert(*rel);
+        }
+        BoundKind::Literal { rows } => {
+            for row in rows {
+                for scalar in row {
+                    collect_scalar(scalar, out);
+                }
+            }
+        }
+        BoundKind::Dee | BoundKind::Dum | BoundKind::Image | BoundKind::WithRef { .. } => {}
+        BoundKind::Let { value, body }
+        | BoundKind::Join {
+            left: value,
+            right: body,
+            ..
+        }
+        | BoundKind::Times {
+            left: value,
+            right: body,
+        }
+        | BoundKind::Union(value, body)
+        | BoundKind::Minus(value, body)
+        | BoundKind::Intersect(value, body)
+        | BoundKind::Matching {
+            left: value,
+            right: body,
+            ..
+        }
+        | BoundKind::NotMatching {
+            left: value,
+            right: body,
+            ..
+        } => {
+            collect_bound(value, out);
+            collect_bound(body, out);
+        }
+        BoundKind::Project { input, .. }
+        | BoundKind::Rename { input }
+        | BoundKind::Group { input, .. }
+        | BoundKind::Ungroup { input, .. }
+        | BoundKind::Wrap { input, .. }
+        | BoundKind::Unwrap { input, .. }
+        | BoundKind::Insert { input, .. }
+        | BoundKind::Assign { input, .. } => collect_bound(input, out),
+        BoundKind::Restrict { input, pred } => {
+            collect_bound(input, out);
+            collect_rels(pred, out);
+        }
+        BoundKind::Extend { input, items } => {
+            collect_bound(input, out);
+            for item in items {
+                collect_scalar(item, out);
+            }
+        }
+        BoundKind::Summarize { input, aggs, .. } => {
+            collect_bound(input, out);
+            for agg in aggs {
+                if let Some(arg) = &agg.arg {
+                    collect_scalar(arg, out);
+                }
+            }
+        }
+        BoundKind::Top {
+            input, from, to, ..
+        } => {
+            collect_bound(input, out);
+            collect_scalar(from, out);
+            collect_scalar(to, out);
+        }
+        BoundKind::Delete { rel, pred } => {
+            out.insert(*rel);
+            collect_rels(pred, out);
+        }
+        BoundKind::Update { rel, pred, sets } => {
+            out.insert(*rel);
+            collect_rels(pred, out);
+            for (_, scalar) in sets {
+                collect_scalar(scalar, out);
+            }
+        }
+        BoundKind::Writes { arms } => {
+            for arm in arms {
+                collect_bound(arm, out);
+            }
+        }
+    }
 }
 
 fn inclusion_pair(snap: &CatalogSnapshot, pred: &BoundBool) -> Result<Option<(IncSide, IncSide)>> {
@@ -4041,6 +4321,6 @@ fn corrupt(message: &'static str) -> Error {
     Error::new(ErrorKind::Corruption { page_id: None }, message)
 }
 
-fn internal(what: &'static str) -> Error {
+pub(super) fn internal(what: &'static str) -> Error {
     Error::new(ErrorKind::Internal(what), what)
 }

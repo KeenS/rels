@@ -10,9 +10,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::error::{ConstraintKind, Error, ErrorKind, LimitKind, Result};
 use crate::limits::{MAX_CATALOG_OBJECTS, MAX_KEY_ATTRIBUTES};
 use crate::storage::btree::{self, scan_prefix};
-use crate::storage::codec::{Layout, decode_tuple, encode_tuple, encode_tuple_key, fits};
+use crate::storage::codec::{Layout, encode_tuple_key, fits};
 use crate::storage::hash;
 use crate::storage::pager::Pager;
+use crate::storage::spill::{
+    decode_stored_tuple, encode_stored_tuple, release_clustered, release_payload,
+};
 use crate::storage::vfs::Storage;
 use crate::value::{Heading, Ident, Tuple, Value};
 
@@ -48,6 +51,7 @@ struct Index {
     unique: bool,
     clustered: bool,
     distinct: bool,
+    sort: bool,
     attrs: Vec<String>,
 }
 
@@ -152,6 +156,7 @@ pub(crate) fn create_base<S: Storage>(
             int(root_page),
             Value::Bool(true),
             Value::Bool(true),
+            Value::Bool(false),
         ],
     ));
     for (offset, index) in shape.indexes.iter().enumerate() {
@@ -163,6 +168,7 @@ pub(crate) fn create_base<S: Storage>(
                 text(&name),
                 int(i64::from(roots[offset])),
                 Value::Bool(index.unique),
+                Value::Bool(false),
                 Value::Bool(false),
             ],
         ));
@@ -264,7 +270,7 @@ pub(crate) fn replace_relation<S: Storage>(
     for tuple in tuples {
         let slots = tuple.values();
         let clustered = encode_tuple_key(&clustered_values(&rel, slots)?)?;
-        let payload = encode_tuple(tuple)?;
+        let payload = encode_stored_tuple(pager, tuple)?;
         clustered_root = btree::insert_unique(pager, clustered_root, &clustered, &payload)?;
         for (_index_name, root, attrs, unique, distinct) in &mut secondaries {
             if *distinct {
@@ -280,6 +286,7 @@ pub(crate) fn replace_relation<S: Storage>(
     for (index_name, root, _, _, _) in &secondaries {
         persist_root(pager, &mut rel, index_name, *root)?;
     }
+    release_clustered(pager, old_clustered, &layouts(&rel))?;
     btree::destroy(pager, old_clustered)?;
     for root in old_secondaries {
         btree::destroy(pager, root)?;
@@ -323,7 +330,7 @@ pub(crate) fn scan_rel<S: Storage>(pager: &mut Pager<S>, name: &str) -> Result<V
     let columns = layouts(&rel);
     let mut rows = Vec::new();
     for (_key, payload) in btree::scan(pager, rel.root)? {
-        rows.push(decode_tuple(&payload, &columns)?);
+        rows.push(decode_stored_tuple(pager, &payload, &columns)?);
     }
     Ok(rows)
 }
@@ -371,7 +378,7 @@ pub(crate) fn probe_index<S: Storage>(
     if clustered_index {
         let mut rows = Vec::new();
         for (_key, payload) in scan_prefix(pager, rel.root, &encoded)? {
-            rows.push(decode_tuple(&payload, &columns)?);
+            rows.push(decode_stored_tuple(pager, &payload, &columns)?);
         }
         return Ok(rows);
     }
@@ -380,7 +387,7 @@ pub(crate) fn probe_index<S: Storage>(
         let Some(payload) = btree::get(pager, rel.root, &clustered)? else {
             return Err(corrupt("index entry has no clustered tuple"));
         };
-        rows.push(decode_tuple(&payload, &columns)?);
+        rows.push(decode_stored_tuple(pager, &payload, &columns)?);
     }
     Ok(rows)
 }
@@ -390,7 +397,7 @@ fn insert_new<S: Storage>(pager: &mut Pager<S>, rel: &mut Relation, tuple: &Tupl
     reject_conflicts(pager, rel, tuple, None)?;
     let slots = tuple.values();
     let clustered = encode_tuple_key(&clustered_values(rel, slots)?)?;
-    let payload = encode_tuple(tuple)?;
+    let payload = encode_stored_tuple(pager, tuple)?;
     let clustered_name = clustered_index_name(rel)?.to_owned();
     let root = btree::insert_unique(pager, rel.root, &clustered, &payload)?;
     persist_root(pager, rel, &clustered_name, root)?;
@@ -416,6 +423,8 @@ fn delete_existing<S: Storage>(
 ) -> Result<()> {
     let slots = tuple.values();
     let clustered = encode_tuple_key(&clustered_values(rel, slots)?)?;
+    let columns = layouts(rel);
+    let stored = btree::get(pager, rel.root, &clustered)?;
     let specs = secondary_specs(rel);
     let mut secondaries = Vec::with_capacity(specs.len());
     for (name, attrs, unique, distinct) in specs {
@@ -437,7 +446,11 @@ fn delete_existing<S: Storage>(
     }
     let clustered_name = clustered_index_name(rel)?.to_owned();
     let root = btree::remove(pager, rel.root, &clustered)?;
-    persist_root(pager, rel, &clustered_name, root)
+    persist_root(pager, rel, &clustered_name, root)?;
+    if let Some(stored) = stored {
+        release_payload(pager, &stored, &columns)?;
+    }
+    Ok(())
 }
 
 fn persist_root<S: Storage>(
@@ -449,7 +462,7 @@ fn persist_root<S: Storage>(
     if new_root == 0 {
         return Err(internal("catalog root"));
     }
-    let (index_id, unique, clustered, old) = {
+    let (index_id, unique, clustered, sort, old) = {
         let index = rel
             .indexes
             .iter()
@@ -460,7 +473,13 @@ fn persist_root<S: Storage>(
         } else {
             index.root
         };
-        (index.index_id, index.unique, index.clustered, old)
+        (
+            index.index_id,
+            index.unique,
+            index.clustered,
+            index.sort,
+            old,
+        )
     };
     if old == new_root {
         return Ok(());
@@ -496,6 +515,7 @@ fn persist_root<S: Storage>(
             int(root_page),
             Value::Bool(unique),
             Value::Bool(clustered),
+            Value::Bool(sort),
         ],
     )
 }
@@ -549,7 +569,13 @@ fn lookup<S: Storage>(
     let Some(payload) = btree::get(pager, rel.root, &encoded)? else {
         return Ok(None);
     };
-    Ok(Some(decode_tuple(&payload, &layouts(rel))?))
+    Ok(Some(decode_stored_tuple(pager, &payload, &layouts(rel))?))
+}
+
+/// Free nested relation trees of a base relation. The relation's own trees stay.
+pub(crate) fn release_base_refs<S: Storage>(pager: &mut Pager<S>, name: &str) -> Result<()> {
+    let rel = load_relation(pager, name)?;
+    release_clustered(pager, rel.root, &layouts(&rel))
 }
 
 fn require_tuple<S: Storage>(pager: &mut Pager<S>, rel: &Relation, key: &[Value]) -> Result<Tuple> {
@@ -873,6 +899,7 @@ fn load_relation<S: Storage>(pager: &mut Pager<S>, name: &str) -> Result<Relatio
             unique: bool_field(&row, 4)?,
             clustered,
             distinct,
+            sort: bool_field(&row, 6)?,
             attrs: Vec::new(),
         });
     }

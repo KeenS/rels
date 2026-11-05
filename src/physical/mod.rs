@@ -2,7 +2,8 @@
 //!
 //! `MergeJoin` and `StreamAggregate` are selected only when the input order
 //! already matches. Otherwise the plan hashes. `Sort` is not inserted to
-//! manufacture that order. `NestedLoop` is the plan for `TIMES` and for a
+//! manufacture that order. A `SORT BY "BTREE"` index can replace an unbounded
+//! clustered scan when its tree order starts with the group or join key. `NestedLoop` is the plan for `TIMES` and for a
 //! natural join with no shared attributes, at every cardinality. A pure
 //! primary-key equality is `IndexLookup` with no `Filter`. `OR` and `NOT`
 //! are not sargable. Executing a plan is [`ErrorKind::Unsupported`] until
@@ -37,6 +38,8 @@ pub(crate) struct IndexStat {
     pub(crate) attrs: Vec<u16>,
     pub(crate) unique: bool,
     pub(crate) clustered: bool,
+    /// Key order kept so a parent can walk the tree.
+    pub(crate) sort: bool,
     /// One cell per distinct key, with a stored count.
     pub(crate) distinct: bool,
     /// Distinct keys. Zero when `distinct` is false.
@@ -746,8 +749,8 @@ impl Planner<'_> {
         right: &Op,
         on: &[(u16, u16)],
     ) -> Result<PhysOp> {
-        let left_plan = self.plan_op(left)?;
-        let right_plan = self.plan_op(right)?;
+        let mut left_plan = self.plan_op(left)?;
+        let mut right_plan = self.plan_op(right)?;
         let est = join_est(&left_plan, &right_plan, on, &left.keys, &right.keys);
         if on.is_empty() {
             return Ok(node(
@@ -760,6 +763,10 @@ impl Planner<'_> {
                 },
             ));
         }
+        let left_key: Vec<u16> = on.iter().map(|(ord, _)| *ord).collect();
+        let right_key: Vec<u16> = on.iter().map(|(_, ord)| *ord).collect();
+        retarget_sort(self.catalog, &mut left_plan, &left_key);
+        retarget_sort(self.catalog, &mut right_plan, &right_key);
         let hash_cost = cost::hash_join(left_plan.est_rows, right_plan.est_rows);
         let inl = self.best_inl(&left_plan, &right_plan, on);
         let merge = merge_keys(&left_plan.order, &right_plan.order, on);
@@ -1099,6 +1106,12 @@ enum Piece {
         scalar: BoundScalar,
         inclusive: bool,
     },
+    /// `attr STARTS_WITH literal`. `upper` is the exclusive byte successor.
+    Prefix {
+        attr: u16,
+        lower: BoundScalar,
+        upper: Option<BoundScalar>,
+    },
     True,
     False,
     Other,
@@ -1185,6 +1198,8 @@ impl Planner<'_> {
         if let Some(scan) = distinct_count(self.catalog, &heading, &child, group, aggs) {
             return scan;
         }
+        let mut child = child;
+        retarget_sort(self.catalog, &mut child, group);
         plan_summarize_hash(heading, child, group, aggs)
     }
 }
@@ -1328,6 +1343,14 @@ fn score_index(index: &IndexStat, pieces: &[(&BoundBool, Piece)]) -> Option<Cand
             used.push(pos);
             continue;
         }
+        if let Some((pos, scalar, end)) = find_prefix(pieces, *attr, &used) {
+            lower = Some((scalar, true));
+            if let Some(end) = end {
+                upper = Some((end, false));
+                used.push(pos);
+            }
+            break;
+        }
         let low = find_bound(pieces, *attr, &used, true);
         let high = find_bound(pieces, *attr, &used, false);
         if low.is_none() && high.is_none() {
@@ -1457,8 +1480,69 @@ fn classify(pred: &BoundBool) -> Piece {
         BoundBool::Lit(true) => Piece::True,
         BoundBool::Lit(false) => Piece::False,
         BoundBool::Cmp(left, op, right) => classify_cmp(left, *op, right),
+        BoundBool::StartsWith(left, right) => classify_prefix(left, right),
         _ => Piece::Other,
     }
+}
+
+/// A literal prefix is `[prefix, successor)`. No successor leaves the test as a residual
+/// and still supplies the inclusive lower bound. An empty prefix and a parameter stay residuals.
+fn classify_prefix(left: &BoundScalar, right: &BoundScalar) -> Piece {
+    let BoundScalar::Attr(attr) = left else {
+        return Piece::Other;
+    };
+    if attr.input != 0 {
+        return Piece::Other;
+    }
+    let BoundScalar::Lit(value) = right else {
+        return Piece::Other;
+    };
+    let bytes = match value {
+        Value::Text(text) => text.as_bytes(),
+        Value::Bytes(raw) => raw.as_slice(),
+        _ => return Piece::Other,
+    };
+    if bytes.is_empty() {
+        return Piece::Other;
+    }
+    let upper = prefix_successor(bytes).map(|next| BoundScalar::Lit(Value::Bytes(next)));
+    Piece::Prefix {
+        attr: attr.ordinal,
+        lower: right.clone(),
+        upper,
+    }
+}
+
+/// Next byte string in unsigned order, dropping trailing `0xFF`. `None` when every byte is `0xFF`.
+fn prefix_successor(bytes: &[u8]) -> Option<Vec<u8>> {
+    let mut out = bytes.to_vec();
+    while let Some(last) = out.pop() {
+        if last != 0xFF {
+            out.push(last + 1);
+            return Some(out);
+        }
+    }
+    None
+}
+
+fn find_prefix(
+    pieces: &[(&BoundBool, Piece)],
+    attr: u16,
+    used: &[usize],
+) -> Option<(usize, BoundScalar, Option<BoundScalar>)> {
+    pieces.iter().enumerate().find_map(|(pos, (_, piece))| {
+        if used.contains(&pos) {
+            return None;
+        }
+        match piece {
+            Piece::Prefix {
+                attr: found,
+                lower,
+                upper,
+            } if *found == attr => Some((pos, lower.clone(), upper.clone())),
+            _ => None,
+        }
+    })
 }
 
 fn classify_cmp(left: &BoundScalar, op: CmpOp, right: &BoundScalar) -> Piece {
@@ -1926,6 +2010,72 @@ fn plain_scan<'a>(op: &PhysOp, catalog: &'a PhysCatalog) -> Option<(RelId, &'a I
         return None;
     }
     Some((*rel, found))
+}
+
+/// Replace an unbounded clustered scan with a sort index whose tree order starts with `needed`.
+fn retarget_sort(catalog: &PhysCatalog, child: &mut PhysOp, needed: &[u16]) {
+    if needed.is_empty() || ordered_on(&child.order, needed) {
+        return;
+    }
+    if needed.iter().collect::<BTreeSet<_>>().len() != needed.len() {
+        return;
+    }
+    let PhysKind::IndexScan {
+        rel,
+        index,
+        start,
+        end,
+        stop,
+        ..
+    } = &child.kind
+    else {
+        return;
+    };
+    if !start.is_empty() || !end.is_empty() || stop.is_some() {
+        return;
+    }
+    let Ok(stat) = catalog.get(*rel) else {
+        return;
+    };
+    let Some(current) = stat.indexes.iter().find(|item| item.id == *index) else {
+        return;
+    };
+    if !current.clustered {
+        return;
+    }
+    let mut best: Option<&IndexStat> = None;
+    for item in &stat.indexes {
+        if !item.sort {
+            continue;
+        }
+        let Some(order) = tree_order(stat, item) else {
+            continue;
+        };
+        if !is_prefix(&order, needed) {
+            continue;
+        }
+        let take = match best {
+            None => true,
+            Some(old) => {
+                item.attrs.len() < old.attrs.len()
+                    || (item.attrs.len() == old.attrs.len() && item.id < old.id)
+            }
+        };
+        if take {
+            best = Some(item);
+        }
+    }
+    let Some(found) = best else {
+        return;
+    };
+    let Some(order) = tree_order(stat, found) else {
+        return;
+    };
+    let heading = child.heading.clone();
+    let est = child.est_rows;
+    let rel = *rel;
+    *child = scan_node(heading, rel, found, &Bounds::open(), est);
+    child.order = Order::Keys(order);
 }
 
 fn scan_node(heading: Heading, rel: RelId, index: &IndexStat, bounds: &Bounds, est: u64) -> PhysOp {
@@ -2653,6 +2803,7 @@ fn bool_name(pred: &BoundBool) -> &'static str {
         BoundBool::Cmp(_, _, _) => "cmp",
         BoundBool::RelCmp(_, _, _) => "rel",
         BoundBool::Exists(_) => "exists",
+        BoundBool::StartsWith(_, _) => "prefix",
         BoundBool::Is { .. } => "is",
         BoundBool::Case { .. } => "case",
     }
@@ -2724,6 +2875,7 @@ mod tests {
             attrs: attrs.to_vec(),
             unique,
             clustered,
+            sort: false,
             distinct: false,
             groups: 0,
             height,
@@ -2892,6 +3044,125 @@ mod tests {
     }
 
     #[test]
+    fn a_literal_prefix_is_an_index_range() {
+        let catalog = stats(&[primary(1, 100, 1)]);
+        let base = get(1, &["a", "b"], &[&[0]]);
+        let prefixed = leaf(
+            names(&["a", "b"]),
+            Some(vec![vec![0]]),
+            OpKind::Restrict {
+                input: Box::new(base.clone()),
+                pred: BoundBool::StartsWith(
+                    BoundScalar::Attr(AttrRef {
+                        input: 0,
+                        ordinal: 0,
+                    }),
+                    BoundScalar::Lit(Value::Text("ab".into())),
+                ),
+            },
+        );
+        let plan = planned(&prefixed, &catalog);
+        match &plan.kind {
+            PhysKind::IndexScan {
+                start,
+                start_inclusive,
+                end,
+                end_inclusive,
+                ..
+            } => {
+                assert_eq!(start, &vec![BoundScalar::Lit(Value::Text("ab".into()))]);
+                assert!(*start_inclusive);
+                assert_eq!(end, &vec![BoundScalar::Lit(Value::Bytes(b"ac".to_vec()))]);
+                assert!(!*end_inclusive);
+            }
+            other => panic!("prefix scan, got {}", kind_name(other)),
+        }
+
+        let edged = leaf(
+            names(&["a", "b"]),
+            Some(vec![vec![0]]),
+            OpKind::Restrict {
+                input: Box::new(base.clone()),
+                pred: BoundBool::StartsWith(
+                    BoundScalar::Attr(AttrRef {
+                        input: 0,
+                        ordinal: 0,
+                    }),
+                    BoundScalar::Lit(Value::Bytes(vec![0x61, 0xFF])),
+                ),
+            },
+        );
+        let plan = planned(&edged, &catalog);
+        match &plan.kind {
+            PhysKind::IndexScan { end, .. } => {
+                assert_eq!(end, &vec![BoundScalar::Lit(Value::Bytes(vec![0x62]))]);
+            }
+            other => panic!("edge scan, got {}", kind_name(other)),
+        }
+
+        let open = leaf(
+            names(&["a", "b"]),
+            Some(vec![vec![0]]),
+            OpKind::Restrict {
+                input: Box::new(base.clone()),
+                pred: BoundBool::StartsWith(
+                    BoundScalar::Attr(AttrRef {
+                        input: 0,
+                        ordinal: 0,
+                    }),
+                    BoundScalar::Lit(Value::Bytes(vec![0xFF])),
+                ),
+            },
+        );
+        let plan = planned(&open, &catalog);
+        match &plan.kind {
+            PhysKind::Filter { input, pred, .. } => {
+                assert!(matches!(pred, BoundBool::StartsWith(_, _)));
+                match &input.kind {
+                    PhysKind::IndexScan {
+                        start,
+                        start_inclusive,
+                        end,
+                        ..
+                    } => {
+                        assert_eq!(start, &vec![BoundScalar::Lit(Value::Bytes(vec![0xFF]))]);
+                        assert!(*start_inclusive);
+                        assert!(end.is_empty());
+                    }
+                    other => panic!("open scan, got {}", kind_name(other)),
+                }
+            }
+            other => panic!("open filter, got {}", kind_name(other)),
+        }
+
+        let parameter = leaf(
+            names(&["a", "b"]),
+            Some(vec![vec![0]]),
+            OpKind::Restrict {
+                input: Box::new(base),
+                pred: BoundBool::StartsWith(
+                    BoundScalar::Attr(AttrRef {
+                        input: 0,
+                        ordinal: 0,
+                    }),
+                    param(0),
+                ),
+            },
+        );
+        let plan = planned(&parameter, &catalog);
+        match &plan.kind {
+            PhysKind::Filter { input, .. } => match &input.kind {
+                PhysKind::IndexScan { start, end, .. } => {
+                    assert!(start.is_empty());
+                    assert!(end.is_empty());
+                }
+                other => panic!("param scan, got {}", kind_name(other)),
+            },
+            other => panic!("param filter, got {}", kind_name(other)),
+        }
+    }
+
+    #[test]
     fn the_longest_unique_index_wins_and_a_non_unique_equality_scans() {
         let mut indexes = vec![index(0, &[0], true, true, 1)];
         indexes.push(IndexStat {
@@ -2899,6 +3170,7 @@ mod tests {
             attrs: vec![1, 0],
             unique: true,
             clustered: false,
+            sort: false,
             distinct: false,
             groups: 0,
             height: 2,
@@ -2944,6 +3216,67 @@ mod tests {
             }
         ));
         assert_eq!(plan.est_rows, 5);
+    }
+
+    #[test]
+    fn a_sort_index_feeds_a_stream_aggregate_and_a_merge_join() {
+        let mut indexes = vec![index(0, &[1], true, true, 1)];
+        indexes.push(IndexStat {
+            id: 2,
+            attrs: vec![0],
+            unique: false,
+            clustered: false,
+            sort: true,
+            distinct: false,
+            groups: 0,
+            height: 1,
+            overflow: 0,
+        });
+        let catalog = stats(&[(1, 40, indexes.clone()), (2, 40, indexes)]);
+        let summarized = leaf(
+            names(&["k", "n"]),
+            None,
+            OpKind::Summarize {
+                input: Box::new(get(1, &["k", "v"], &[&[1]])),
+                group: vec![0],
+                aggs: vec![BoundAgg {
+                    func: AggFunc::Count,
+                    arg: None,
+                }],
+            },
+        );
+        let plan = planned(&summarized, &catalog);
+        match &plan.kind {
+            PhysKind::StreamAggregate { input, .. } => match &input.kind {
+                PhysKind::IndexScan { index, .. } => assert_eq!(*index, 2),
+                other => panic!("scan, got {}", kind_name(other)),
+            },
+            other => panic!("aggregate, got {}", kind_name(other)),
+        }
+
+        let plain = stats(&[(
+            1,
+            40,
+            vec![
+                index(0, &[1], true, true, 1),
+                index(2, &[0], false, false, 1),
+            ],
+        )]);
+        let plan = planned(&summarized, &plain);
+        assert!(matches!(plan.kind, PhysKind::HashAggregate { .. }));
+
+        let joined = leaf(
+            names(&["k", "v", "n"]),
+            None,
+            OpKind::Join {
+                left: Box::new(get(1, &["k", "v"], &[&[1]])),
+                right: Box::new(get(2, &["k", "n"], &[&[1]])),
+                on: vec![(0, 0)],
+            },
+        );
+        let plan = planned(&joined, &catalog);
+        assert!(matches!(plan.kind, PhysKind::MergeJoin { .. }));
+        assert_eq!(plan.order, Order::Keys(vec![0]));
     }
 
     #[test]

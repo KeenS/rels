@@ -6,8 +6,11 @@ pub const DEFAULT_PAGE_SIZE: u32 = 4096;
 /// Page sizes accepted at create.
 pub const ALLOWED_PAGE_SIZES: [u32; 4] = [4096, 8192, 16_384, 32_768];
 
-/// Serialized tuple budget. The format allows a larger overflow chain; this is the enforced cap.
-pub const MAX_TUPLE_BYTES: usize = 65_536;
+/// Serialized tuple budget. Overflow pages hold the rest of one tuple.
+///
+/// `payload_len` is a `u32`. This cap is 1 MiB, the design ceiling for one
+/// inline tuple. A nested relation past the ceiling is stored in its own tree.
+pub const MAX_TUPLE_BYTES: usize = 1024 * 1024;
 
 /// Attributes in one heading.
 pub const MAX_ATTRIBUTES: usize = 64;

@@ -76,7 +76,7 @@ pub enum Statement {
 pub enum IndexProperty {
     /// One cell per distinct value of the index attributes.
     Distinct,
-    /// Key order. Parsed, and not stored in this version.
+    /// Key order. A non-unique B+tree the planner can walk instead of sorting.
     Sort,
 }
 
@@ -164,6 +164,11 @@ pub enum RelExpr {
     Dee,
     /// The empty relation of the empty heading.
     Dum,
+    /// `TUPLE` in relation position: the current tuple as a one-tuple relation.
+    ///
+    /// Legal in `EXTEND`, `WHERE`, and an aggregate argument. `TUPLE` followed
+    /// by `{` is a tuple literal, not this form.
+    Current,
     /// `RELATION`. `heading: None` infers the heading and needs at least one tuple.
     Literal {
         /// Explicit heading, or inference.
@@ -341,6 +346,11 @@ pub enum BoolExpr {
     Cmp(ScalarExpr, CmpOp, ScalarExpr),
     /// Relation comparison. The printer spells equality `EQ` and inequality `NE`.
     RelCmp(Box<RelExpr>, RelCmpOp, Box<RelExpr>),
+    /// `value STARTS_WITH prefix`. Both operands are `TEXT`, or both are `BYTES`.
+    ///
+    /// Order is unsigned bytes. A constant prefix on a leading index attribute
+    /// is a range.
+    StartsWith(ScalarExpr, ScalarExpr),
     /// `EXISTS`.
     Exists(Box<RelExpr>),
     /// `scrutinee IS Type::Variant` or `Type<Args>::Variant`. No binders.
@@ -410,7 +420,7 @@ pub enum ScalarExpr {
         /// Attribute name.
         name: Ident,
     },
-    /// A literal. There is no decimal literal.
+    /// A literal. [`Literal::Dec`] is `digits.digits`. Scale 0 is an integer.
     Lit(Literal),
     /// `$1` is [`ScalarExpr::ParamPos`]`(0)`. `$0` is not representable.
     ParamPos(u32),
@@ -475,6 +485,10 @@ pub enum ScalarExpr {
         /// Tried in order.
         arms: Vec<CaseArm>,
     },
+    /// `TUPLE { name expr, … }`. An empty list is the empty tuple.
+    Tuple(Vec<(Ident, ScalarExpr)>),
+    /// A relation used as a scalar. The attribute type is a relation.
+    Rel(Box<RelExpr>),
 }
 
 /// One `CASE` arm. The body kind matches the `CASE` position.
@@ -565,7 +579,7 @@ pub struct VariantDef {
     pub fields: Vec<(Ident, TypeRef)>,
 }
 
-/// Scalar literal. Decimal values are casts or selectors, not literals.
+/// Scalar literal. [`Literal::Dec`] is `digits.digits`, with a digit on each side of the point.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Literal {
     /// `TRUE` or `FALSE`.
@@ -576,6 +590,15 @@ pub enum Literal {
     Text(String),
     /// `X'…'` bytes.
     Bytes(Vec<u8>),
+    /// `digits.digits`. The scale is the number of digits after the point.
+    Dec {
+        /// Unscaled integer, `value * 10^scale`.
+        minor: i128,
+        /// Smallest precision that holds `minor` at `scale`.
+        precision: u8,
+        /// Digits after the point.
+        scale: u8,
+    },
 }
 
 /// Infix scalar operators. [`BinOp::Concat`] is `||`.

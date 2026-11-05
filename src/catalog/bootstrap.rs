@@ -142,6 +142,7 @@ const SPECS: [RelSpec; 14] = [
             ("root_page", "Int"),
             ("unique", "Bool"),
             ("clustered", "Bool"),
+            ("sort", "Bool"),
         ],
         key: &["name"],
     },
@@ -405,6 +406,7 @@ fn root_rows(trees: &mut [Tree]) -> Result<Vec<(usize, Vec<Value>)>> {
                 int(root_page),
                 Value::Bool(true),
                 Value::Bool(true),
+                Value::Bool(false),
             ],
         ));
     }
@@ -475,6 +477,7 @@ fn rewrite<S: Storage>(pager: &mut Pager<S>, trees: &mut [Tree], index: usize) -
             int(root_page),
             Value::Bool(true),
             Value::Bool(true),
+            Value::Bool(false),
         ],
     )?;
     trees[index].recorded_root = u32::try_from(root_page).map_err(|_| internal("catalog root"))?;
@@ -876,6 +879,7 @@ mod tests {
         for tuple in &indexes {
             assert!(bool_at(tuple, 4));
             assert!(bool_at(tuple, 5));
+            assert!(!bool_at(tuple, 6));
             let rel = text_at(tuple, 2);
             let relation = relations
                 .iter()

@@ -1,8 +1,9 @@
 //! Logical dump. Load the script with `Database::execute_script` on an empty database.
 //!
 //! Types come first, then empty base relations, indexes, constraints, one
-//! assignment of every base relation, then views. A tuple or relation value has
-//! no surface literal.
+//! assignment of every base relation, then views. Nested tuples and relations
+//! are literals. A decimal of scale 0 through 18 stays exact integer arithmetic.
+//! Scale 19 and above is a `digits.digits` literal.
 
 use std::collections::BTreeSet;
 
@@ -226,7 +227,7 @@ fn walk_bool(
             walk_bool(left, self_name, params, known, deps);
             walk_bool(right, self_name, params, known, deps);
         }
-        BoolExpr::Cmp(left, _, right) => {
+        BoolExpr::Cmp(left, _, right) | BoolExpr::StartsWith(left, right) => {
             walk_scalar(left, self_name, params, known, deps);
             walk_scalar(right, self_name, params, known, deps);
         }
@@ -353,6 +354,12 @@ fn walk_scalar(
                 walk_arm(arm, self_name, params, known, deps);
             }
         }
+        ScalarExpr::Tuple(fields) => {
+            for (_, expr) in fields {
+                walk_scalar(expr, self_name, params, known, deps);
+            }
+        }
+        ScalarExpr::Rel(expr) => walk_rel(expr, self_name, params, known, deps),
     }
 }
 
@@ -364,7 +371,7 @@ fn walk_rel(
     deps: &mut BTreeSet<Ident>,
 ) {
     match expr {
-        RelExpr::Var(_) | RelExpr::Dee | RelExpr::Dum => {}
+        RelExpr::Var(_) | RelExpr::Dee | RelExpr::Dum | RelExpr::Current => {}
         RelExpr::Literal { heading, tuples } => {
             if let Some(heading) = heading {
                 for attr in heading.attrs() {
@@ -504,6 +511,11 @@ fn index_statements<S: Storage>(
                 property: Some(crate::ast::IndexProperty::Distinct),
                 method: "HASH".to_owned(),
             }
+        } else if cell_bool(&row, 6)? {
+            crate::ast::IndexClause::Named {
+                property: Some(crate::ast::IndexProperty::Sort),
+                method: "BTREE".to_owned(),
+            }
         } else {
             crate::ast::IndexClause::Default
         };
@@ -621,8 +633,13 @@ fn tuple_lit(env: &TypeEnv, heading: &Heading, tuple: &Tuple) -> Result<TupleLit
 
 fn value_expr(env: &TypeEnv, ty: &TypeRef, value: &Value) -> Result<ScalarExpr> {
     match (ty, value) {
-        (TypeRef::Tuple(_), _) | (TypeRef::Relation(_), _) => Err(no_structure()),
-        (_, Value::Tuple(_) | Value::Relation(_)) => Err(no_structure()),
+        (TypeRef::Tuple(heading), Value::Tuple(tuple)) => {
+            Ok(ScalarExpr::Tuple(tuple_lit(env, heading, tuple)?.fields))
+        }
+        (TypeRef::Relation(heading), Value::Relation(relation)) => {
+            let aligned = align_relation(heading, relation)?;
+            Ok(ScalarExpr::Rel(Box::new(relation_expr(env, &aligned)?)))
+        }
         (TypeRef::Named { name, args }, Value::Bool(value))
             if args.is_empty() && name.as_str() == "Bool" =>
         {
@@ -720,10 +737,7 @@ fn int_expr(value: i64) -> ScalarExpr {
 
 fn dec_expr(minor: i128, precision: u8, scale: u8) -> Result<ScalarExpr> {
     if scale > 18 {
-        return Err(Error::new(
-            ErrorKind::Unsupported("dump"),
-            "decimal scale above 18 has no literal",
-        ));
+        return high_scale_dec(minor, precision, scale);
     }
     let negative = minor < 0;
     let magnitude = if negative {
@@ -746,6 +760,67 @@ fn dec_expr(minor: i128, precision: u8, scale: u8) -> Result<ScalarExpr> {
         }
     };
     if negative { Ok(neg(body)) } else { Ok(body) }
+}
+
+/// `digits.digits`, or `CAST` of that literal when the declared precision is wider.
+fn high_scale_dec(minor: i128, precision: u8, scale: u8) -> Result<ScalarExpr> {
+    let natural = scale.max(digit_count(minor));
+    let lit = ScalarExpr::Lit(Literal::Dec {
+        minor,
+        precision: natural,
+        scale,
+    });
+    if natural == precision {
+        Ok(lit)
+    } else {
+        Ok(ScalarExpr::Cast {
+            expr: Box::new(lit),
+            ty: TypeRef::dec(precision, scale)?,
+        })
+    }
+}
+
+fn digit_count(minor: i128) -> u8 {
+    let mut n = minor.unsigned_abs();
+    if n == 0 {
+        return 1;
+    }
+    let mut count = 0u8;
+    while n > 0 {
+        count += 1;
+        n /= 10;
+    }
+    count
+}
+
+fn align_relation(heading: &Heading, relation: &RelationValue) -> Result<RelationValue> {
+    if relation.heading() != heading {
+        return Err(corrupt("relation tuple"));
+    }
+    let same_order = relation
+        .heading()
+        .attrs()
+        .iter()
+        .zip(heading.attrs())
+        .all(|(found, declared)| found.name == declared.name);
+    if same_order {
+        return Ok(relation.clone());
+    }
+    let mut rows = Vec::with_capacity(relation.len());
+    for tuple in relation.iter() {
+        let mut values = Vec::with_capacity(heading.len());
+        for attr in heading.attrs() {
+            let Some(src) = relation.heading().get(&attr.name) else {
+                return Err(corrupt("relation tuple"));
+            };
+            let Some(value) = tuple.values().get(usize::from(src.ordinal)) else {
+                return Err(corrupt("relation tuple"));
+            };
+            values.push(value.clone());
+        }
+        rows.push(Tuple::new(values));
+    }
+    RelationValue::try_new(heading.clone(), rows).map_err(|_| corrupt("relation tuple"))
 }
 
 fn integer_dec(minor: i128, wide: &TypeRef) -> Result<ScalarExpr> {
@@ -920,13 +995,6 @@ fn internal(what: &'static str) -> Error {
     Error::new(ErrorKind::Internal(what), what)
 }
 
-fn no_structure() -> Error {
-    Error::new(
-        ErrorKind::Unsupported("dump"),
-        "a tuple or relation value has no literal",
-    )
-}
-
 fn no_decimal() -> Error {
     Error::new(
         ErrorKind::Unsupported("dump"),
@@ -981,7 +1049,7 @@ mod tests {
     }
 
     #[test]
-    fn dump_roundtrips_decimals_sums_and_refuses_a_tuple() {
+    fn dump_roundtrips_decimals_sums_tuples_and_relations() {
         let tmp = TempDir::new();
         let mut db = open(&tmp.0.join("a.rels"));
         db.execute_script(
@@ -989,6 +1057,8 @@ mod tests {
              RELATION D { n DEC(10,2) } { KEY { n } };
              RELATION E { n DEC(20,0) } { KEY { n } };
              RELATION F { n DEC(20,18) } { KEY { n } };
+             RELATION G { n DEC(20,19) } { KEY { n } };
+             RELATION H { n DEC(19,19) } { KEY { n } };
              RELATION I { n Int } { KEY { n } };
              RELATION O { id Int, v Option<Int> } { KEY { id } };
              INSERT O RELATION {
@@ -1017,6 +1087,15 @@ mod tests {
             .expect("E");
             txn.insert("F", &Tuple::new(vec![Value::dec(1, 20, 18).expect("F")]))
                 .expect("F");
+            for minor in [0, 1, -1, 10i128.pow(19)] {
+                txn.insert(
+                    "G",
+                    &Tuple::new(vec![Value::dec(minor, 20, 19).expect("G")]),
+                )
+                .expect("G");
+            }
+            txn.insert("H", &Tuple::new(vec![Value::dec(1, 19, 19).expect("H")]))
+                .expect("H");
             for value in [i64::MIN, -1, 0] {
                 txn.insert("I", &Tuple::new(vec![Value::Int(value)]))
                     .expect("I");
@@ -1030,7 +1109,7 @@ mod tests {
         let mut loaded = open(&tmp.0.join("b.rels"));
         loaded.execute_script(&script).expect("load");
         assert_eq!(loaded.dump().expect("redump"), script);
-        for name in ["D", "E", "F", "I", "O", "Nodes"] {
+        for name in ["D", "E", "F", "G", "H", "I", "O", "Nodes"] {
             let original = scan(&mut db, name);
             let copied = scan(&mut loaded, name);
             assert_eq!(copied, original, "{name}");
@@ -1061,9 +1140,46 @@ mod tests {
             ]))])],
         )
         .expect("relation");
-        let err = db.format_relation(&relation).expect_err("tuple");
-        assert_eq!(err.kind, ErrorKind::Unsupported("dump"));
-        assert_eq!(err.message, "a tuple or relation value has no literal");
+        let literal = db.format_relation(&relation).expect("tuple");
+        assert_eq!(
+            literal,
+            "RELATION { t TUPLE { a Int } } { TUPLE { t TUPLE { a 1 } } }"
+        );
+        match &db
+            .execute_script(&format!("{literal};"))
+            .expect("reload tuple")[..]
+        {
+            [Outcome::Relation(reloaded)] => assert_eq!(reloaded, &relation),
+            other => panic!("tuple literal, got {other:?}"),
+        }
+        let empty_inner = Heading::try_new(vec![(
+            Ident::new("a").expect("a"),
+            TypeRef::named(Ident::new("Int").expect("int")),
+        )])
+        .expect("empty inner");
+        let rel_heading = Heading::try_new(vec![(
+            Ident::new("r").expect("r"),
+            TypeRef::Relation(empty_inner.clone()),
+        )])
+        .expect("rel heading");
+        let empty_rel = RelationValue::try_new(empty_inner, []).expect("empty");
+        let nested =
+            RelationValue::try_new(rel_heading, [Tuple::new(vec![Value::Relation(empty_rel)])])
+                .expect("nested");
+        let nested_lit = db.format_relation(&nested).expect("nested");
+        assert_eq!(
+            nested_lit,
+            "RELATION { r RELATION { a Int } } { TUPLE { r RELATION { a Int } { } } }"
+        );
+        match &db
+            .execute_script(&format!("{nested_lit};"))
+            .expect("reload nested")[..]
+        {
+            [Outcome::Relation(reloaded)] => assert_eq!(reloaded, &nested),
+            other => panic!("relation literal, got {other:?}"),
+        }
+        assert!(script.contains("0.0000000000000000001"));
+        assert!(script.contains("CAST("));
         drop(loaded);
         drop(db);
     }

@@ -23,9 +23,10 @@ use crate::error::{Error, ErrorKind, LimitKind, Result};
 use crate::limits::{MAX_KEY_ATTRIBUTES, MAX_TYPE_APP_DEPTH, MAX_TYPE_PARAMS};
 use crate::value::{Heading, Ident, TypeRef};
 
-/// Nested calls past this return a parse error. Debug test threads overflow
-/// on a deeper parenthesis chain, so three hundred parentheses stay a parse error.
-const MAX_PARSE_DEPTH: u32 = 64;
+/// Nested calls past this return a parse error. A debug test thread has a
+/// 2 MiB stack, and depth 64 overflows it, so three hundred parentheses stay
+/// a parse error.
+const MAX_PARSE_DEPTH: u32 = 48;
 
 impl Program {
     /// Parse a script. Each statement ends with `;`.
@@ -749,6 +750,13 @@ impl<'a> Parser<'a> {
                 relational: true,
             });
         }
+        if self.at_current_tuple() {
+            self.bump()?;
+            return Ok(RelParsed {
+                expr: RelExpr::Current,
+                relational: true,
+            });
+        }
         if self.eat_punct(TokenKind::LParen)? {
             let inner = self.parse_rel()?;
             self.expect_punct(TokenKind::RParen)?;
@@ -807,9 +815,12 @@ impl<'a> Parser<'a> {
     fn parse_tuple(&mut self) -> Result<TupleLit> {
         self.expect_kw(Kw::Tuple)?;
         self.expect_punct(TokenKind::LBrace)?;
-        let mut fields = vec![self.parse_field_init()?];
-        while self.eat_punct(TokenKind::Comma)? {
+        let mut fields = Vec::new();
+        if !self.at_punct(TokenKind::RBrace) {
             fields.push(self.parse_field_init()?);
+            while self.eat_punct(TokenKind::Comma)? {
+                fields.push(self.parse_field_init()?);
+            }
         }
         self.expect_punct(TokenKind::RBrace)?;
         Ok(TupleLit { fields })
@@ -890,7 +901,7 @@ impl<'a> Parser<'a> {
             self.bump()?;
             return Ok(BoolExpr::Lit(value));
         }
-        if self.forced_rel() || self.name_starts_relation()? {
+        if self.forced_rel() || self.at_current_tuple() || self.name_starts_relation()? {
             let rel = self.parse_rel()?;
             return self.finish_rel_predicate(rel);
         }
@@ -987,14 +998,21 @@ impl<'a> Parser<'a> {
     fn finish_scalar_predicate(&mut self, left: ScalarExpr) -> Result<BoolExpr> {
         if self.eat_kw(Kw::Is)? {
             let pred = self.parse_is_tail(left)?;
-            if self.cur.kind.is_cmp() || self.at_kw(Kw::Is) {
+            if self.cur.kind.is_cmp() || self.at_kw(Kw::Is) || self.at_kw(Kw::StartsWith) {
                 return Err(self.error("comparisons are not associative"));
             }
             return Ok(pred);
         }
+        if self.eat_kw(Kw::StartsWith)? {
+            let right = self.parse_scalar()?;
+            if self.cur.kind.is_cmp() || self.at_kw(Kw::Is) || self.at_kw(Kw::StartsWith) {
+                return Err(self.error("comparisons are not associative"));
+            }
+            return Ok(BoolExpr::StartsWith(left, right));
+        }
         let op = self.expect_cmp()?;
         let right = self.parse_scalar()?;
-        if self.cur.kind.is_cmp() || self.at_kw(Kw::Is) {
+        if self.cur.kind.is_cmp() || self.at_kw(Kw::Is) || self.at_kw(Kw::StartsWith) {
             return Err(self.error("comparisons are not associative"));
         }
         Ok(BoolExpr::Cmp(left, op, right))
@@ -1100,6 +1118,23 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_scalar_primary(&mut self) -> Result<ScalarExpr> {
+        if self.at_kw(Kw::Tuple) && self.peek_punct(TokenKind::LBrace) {
+            let tuple = self.parse_tuple()?;
+            return Ok(ScalarExpr::Tuple(tuple.fields));
+        }
+        if self.at_current_tuple() || self.forced_rel() || self.name_starts_relation()? {
+            let rel = self.parse_rel()?;
+            return Ok(ScalarExpr::Rel(Box::new(rel.expr)));
+        }
+        if self.at_punct(TokenKind::LParen) {
+            let mark = self.mark();
+            if let Ok(rel) = self.parse_rel()
+                && rel.relational
+            {
+                return Ok(ScalarExpr::Rel(Box::new(rel.expr)));
+            }
+            self.restore(mark);
+        }
         if self.at_kw(Kw::Case) {
             return self.parse_scalar_case();
         }
@@ -1135,6 +1170,20 @@ impl<'a> Parser<'a> {
             let value = self.at_kw(Kw::True);
             self.bump()?;
             return Ok(ScalarExpr::Lit(Literal::Bool(value)));
+        }
+        if let TokenKind::Dec {
+            minor,
+            precision,
+            scale,
+        } = &self.cur.kind
+        {
+            let lit = Literal::Dec {
+                minor: *minor,
+                precision: *precision,
+                scale: *scale,
+            };
+            self.bump()?;
+            return Ok(ScalarExpr::Lit(lit));
         }
         if let TokenKind::Int(value) = self.cur.kind {
             let literal =
@@ -1470,6 +1519,10 @@ impl<'a> Parser<'a> {
         Ok(ident)
     }
 
+    fn at_current_tuple(&self) -> bool {
+        self.at_kw(Kw::Tuple) && !self.peek_punct(TokenKind::LBrace)
+    }
+
     fn forced_rel(&self) -> bool {
         self.at_kw(Kw::TableDee)
             || self.at_kw(Kw::TableDum)
@@ -1781,6 +1834,7 @@ impl<'a> Parser<'a> {
             TokenKind::Ident(name) => format!("identifier `{name}`"),
             TokenKind::Kw(kw) => format!("keyword {}", kw_name(*kw)),
             TokenKind::Int(value) => format!("integer {value}"),
+            TokenKind::Dec { .. } => "decimal".to_owned(),
             TokenKind::Text(_) => "text".to_owned(),
             TokenKind::Bytes(_) => "bytes".to_owned(),
             TokenKind::Wild => "`_`".to_owned(),
@@ -1866,6 +1920,7 @@ fn kw_name(kw: Kw) -> &'static str {
         Kw::Rename => "RENAME",
         Kw::Set => "SET",
         Kw::Sort => "SORT",
+        Kw::StartsWith => "STARTS_WITH",
         Kw::Subset => "SUBSET",
         Kw::SubsetOf => "SUBSET_OF",
         Kw::Sum => "SUM",
@@ -1926,6 +1981,7 @@ fn punct_name(kind: &TokenKind) -> String {
         TokenKind::Ident(name) => format!("identifier `{name}`"),
         TokenKind::Kw(kw) => kw_name(*kw).to_owned(),
         TokenKind::Int(value) => value.to_string(),
+        TokenKind::Dec { .. } => "decimal".to_owned(),
         TokenKind::Text(_) => "text".to_owned(),
         TokenKind::Bytes(_) => "bytes".to_owned(),
     }

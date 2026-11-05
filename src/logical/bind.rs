@@ -212,6 +212,10 @@ impl<'a> Ctx<'a> {
             RelExpr::Var(name) => self.bind_var(name, depth),
             RelExpr::Dee => Ok(finished(Heading::empty(), BoundKind::Dee)),
             RelExpr::Dum => Ok(finished(Heading::empty(), BoundKind::Dum)),
+            RelExpr::Current => {
+                let heading = self.current_heading()?;
+                Ok(finished(heading, BoundKind::Image))
+            }
             RelExpr::Literal { heading, tuples } => {
                 self.bind_literal(heading.as_ref(), tuples, depth)
             }
@@ -903,6 +907,18 @@ impl<'a> Ctx<'a> {
         result
     }
 
+    fn current_heading(&self) -> Result<Heading> {
+        if let Some(heading) = &self.heading {
+            return Ok(heading.clone());
+        }
+        for outer in self.outers.iter().rev() {
+            if let Some(heading) = &outer.heading {
+                return Ok(heading.clone());
+            }
+        }
+        Err(type_err("TUPLE needs a current tuple"))
+    }
+
     fn bind_scalar(&mut self, expr: &ScalarExpr, depth: u32) -> Result<(BoundScalar, TypeRef)> {
         let depth = deepen(depth)?;
         match expr {
@@ -914,7 +930,7 @@ impl<'a> Ctx<'a> {
                 Ok((BoundScalar::Attr(attr), ty))
             }
             ScalarExpr::Lit(lit) => {
-                let (value, ty) = lit_value(lit);
+                let (value, ty) = lit_value(lit)?;
                 Ok((BoundScalar::Lit(value), ty))
             }
             ScalarExpr::ParamPos(index) => {
@@ -1022,7 +1038,50 @@ impl<'a> Ctx<'a> {
                     result,
                 ))
             }
+            ScalarExpr::Tuple(fields) => self.bind_tuple_scalar(fields, depth),
+            ScalarExpr::Rel(expr) => {
+                let bound = self.bind_nested_rel(expr, depth)?;
+                let ty = TypeRef::Relation(bound.heading.clone());
+                Ok((BoundScalar::Rel(Box::new(bound)), ty))
+            }
         }
+    }
+
+    fn bind_tuple_scalar(
+        &mut self,
+        fields: &[(Ident, ScalarExpr)],
+        depth: u32,
+    ) -> Result<(BoundScalar, TypeRef)> {
+        if fields.is_empty() {
+            let heading = Heading::empty();
+            return Ok((
+                BoundScalar::Tuple {
+                    heading: heading.clone(),
+                    fields: Vec::new(),
+                },
+                TypeRef::Tuple(heading),
+            ));
+        }
+        let mut seen = BTreeSet::new();
+        let mut attrs = Vec::with_capacity(fields.len());
+        let mut bound_fields = Vec::with_capacity(fields.len());
+        for (name, expr) in fields {
+            if !seen.insert(name.clone()) {
+                return Err(type_err(format!("duplicate attribute `{name}`")));
+            }
+            let (scalar, ty) = self.bind_scalar(expr, depth)?;
+            attrs.push((name.clone(), ty));
+            bound_fields.push(scalar);
+        }
+        let heading = Heading::try_new(attrs)?;
+        self.types.intern_heading(&heading)?;
+        Ok((
+            BoundScalar::Tuple {
+                heading: heading.clone(),
+                fields: bound_fields,
+            },
+            TypeRef::Tuple(heading),
+        ))
     }
 
     fn bind_bool(&mut self, expr: &BoolExpr, depth: u32) -> Result<BoundBool> {
@@ -1039,6 +1098,18 @@ impl<'a> Ctx<'a> {
                 Box::new(self.bind_bool(right, depth)?),
             )),
             BoolExpr::Cmp(left, op, right) => self.bind_cmp(left, *op, right, depth),
+            BoolExpr::StartsWith(left, right) => {
+                let (left, left_ty) = self.bind_scalar(left, depth)?;
+                let (right, right_ty) = self.bind_scalar(right, depth)?;
+                let text = builtin("Text");
+                let bytes = builtin("Bytes");
+                if !((left_ty == text && right_ty == text)
+                    || (left_ty == bytes && right_ty == bytes))
+                {
+                    return Err(type_err("STARTS_WITH expects Text or Bytes"));
+                }
+                Ok(BoundBool::StartsWith(left, right))
+            }
             BoolExpr::RelCmp(_, _, _) | BoolExpr::Exists(_) if self.local => {
                 Err(type_err("a type constraint cannot reference a relation"))
             }
@@ -1886,8 +1957,8 @@ fn unpack_heading(input: &Heading, name: &Ident, relation: bool) -> Result<(Head
     Ok((Heading::try_new(attrs)?, found.ordinal))
 }
 
-fn lit_value(lit: &crate::ast::Literal) -> (crate::value::Value, TypeRef) {
-    match lit {
+fn lit_value(lit: &crate::ast::Literal) -> Result<(crate::value::Value, TypeRef)> {
+    Ok(match lit {
         crate::ast::Literal::Bool(value) => (crate::value::Value::Bool(*value), builtin("Bool")),
         crate::ast::Literal::Int(value) => (crate::value::Value::Int(*value), builtin("Int")),
         crate::ast::Literal::Text(value) => {
@@ -1896,7 +1967,15 @@ fn lit_value(lit: &crate::ast::Literal) -> (crate::value::Value, TypeRef) {
         crate::ast::Literal::Bytes(value) => {
             (crate::value::Value::Bytes(value.clone()), builtin("Bytes"))
         }
-    }
+        crate::ast::Literal::Dec {
+            minor,
+            precision,
+            scale,
+        } => (
+            crate::value::Value::dec(*minor, *precision, *scale)?,
+            TypeRef::dec(*precision, *scale)?,
+        ),
+    })
 }
 
 fn binary_ty(op: BinOp, left: &TypeRef, right: &TypeRef) -> Result<TypeRef> {
@@ -2037,7 +2116,7 @@ fn note_param(max: &mut Option<u32>, index: u32) {
 
 fn walk_rel(expr: &RelExpr, max: &mut Option<u32>) -> Result<()> {
     match expr {
-        RelExpr::Var(_) | RelExpr::Dee | RelExpr::Dum => Ok(()),
+        RelExpr::Var(_) | RelExpr::Dee | RelExpr::Dum | RelExpr::Current => Ok(()),
         RelExpr::Literal { tuples, .. } => {
             for tuple in tuples {
                 for (_, expr) in &tuple.fields {
@@ -2103,7 +2182,7 @@ fn walk_bool(expr: &BoolExpr, max: &mut Option<u32>) -> Result<()> {
             walk_bool(left, max)?;
             walk_bool(right, max)
         }
-        BoolExpr::Cmp(left, _, right) => {
+        BoolExpr::Cmp(left, _, right) | BoolExpr::StartsWith(left, right) => {
             walk_scalar(left, max)?;
             walk_scalar(right, max)
         }
@@ -2168,6 +2247,13 @@ fn walk_scalar(expr: &ScalarExpr, max: &mut Option<u32>) -> Result<()> {
             }
             Ok(())
         }
+        ScalarExpr::Tuple(fields) => {
+            for (_, expr) in fields {
+                walk_scalar(expr, max)?;
+            }
+            Ok(())
+        }
+        ScalarExpr::Rel(expr) => walk_rel(expr, max),
     }
 }
 

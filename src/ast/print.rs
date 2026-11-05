@@ -263,7 +263,11 @@ fn rel_prec(expr: &RelExpr) -> u8 {
         | RelExpr::Unwrap { .. }
         | RelExpr::Top { .. } => PREC_POSTFIX,
         RelExpr::Summarize { .. } => 4,
-        RelExpr::Var(_) | RelExpr::Dee | RelExpr::Dum | RelExpr::Literal { .. } => PREC_PRIMARY,
+        RelExpr::Var(_)
+        | RelExpr::Dee
+        | RelExpr::Dum
+        | RelExpr::Current
+        | RelExpr::Literal { .. } => PREC_PRIMARY,
     }
 }
 
@@ -272,6 +276,7 @@ fn print_rel_body(out: &mut String, expr: &RelExpr) {
         RelExpr::Var(name) => push_ident(out, name),
         RelExpr::Dee => out.push_str("TABLE_DEE"),
         RelExpr::Dum => out.push_str("TABLE_DUM"),
+        RelExpr::Current => out.push_str("TUPLE"),
         RelExpr::Literal { heading, tuples } => {
             out.push_str("RELATION");
             if let Some(heading) = heading {
@@ -465,6 +470,7 @@ fn bool_prec(expr: &BoolExpr) -> u8 {
         BoolExpr::Lit(_)
         | BoolExpr::Cmp(_, _, _)
         | BoolExpr::RelCmp(_, _, _)
+        | BoolExpr::StartsWith(_, _)
         | BoolExpr::Exists(_)
         | BoolExpr::Is { .. }
         | BoolExpr::Case { .. } => 3,
@@ -516,6 +522,11 @@ fn print_bool_body(out: &mut String, expr: &BoolExpr) {
             });
             out.push(' ');
             print_rel(out, right, PREC_WITH);
+        }
+        BoolExpr::StartsWith(left, right) => {
+            print_scalar(out, left, PREC_IF);
+            out.push_str(" STARTS_WITH ");
+            print_scalar(out, right, PREC_IF);
         }
         BoolExpr::Exists(expr) => {
             out.push_str("EXISTS(");
@@ -571,7 +582,9 @@ fn scalar_prec(expr: &ScalarExpr) -> u8 {
         | ScalarExpr::The(_)
         | ScalarExpr::Cast { .. }
         | ScalarExpr::Construct { .. }
-        | ScalarExpr::Case { .. } => PREC_SCALAR_PRIMARY,
+        | ScalarExpr::Case { .. }
+        | ScalarExpr::Tuple(_)
+        | ScalarExpr::Rel(_) => PREC_SCALAR_PRIMARY,
     }
 }
 
@@ -661,6 +674,11 @@ fn print_scalar_body(out: &mut String, expr: &ScalarExpr) {
             }
         }
         ScalarExpr::Case { scrutinee, arms } => print_case(out, scrutinee, arms),
+        ScalarExpr::Tuple(fields) => {
+            out.push_str("TUPLE");
+            brace(out, |out| print_inits(out, fields));
+        }
+        ScalarExpr::Rel(expr) => print_rel(out, expr, PREC_WITH),
     }
 }
 
@@ -668,6 +686,7 @@ fn scalar_starts_with_minus(expr: &ScalarExpr) -> bool {
     match expr {
         ScalarExpr::Unary { .. } => true,
         ScalarExpr::Lit(Literal::Int(n)) => *n < 0,
+        ScalarExpr::Lit(Literal::Dec { minor, .. }) => *minor < 0,
         ScalarExpr::Binary { .. }
         | ScalarExpr::If { .. }
         | ScalarExpr::Attr { .. }
@@ -678,7 +697,9 @@ fn scalar_starts_with_minus(expr: &ScalarExpr) -> bool {
         | ScalarExpr::The(_)
         | ScalarExpr::Cast { .. }
         | ScalarExpr::Construct { .. }
-        | ScalarExpr::Case { .. } => false,
+        | ScalarExpr::Case { .. }
+        | ScalarExpr::Tuple(_)
+        | ScalarExpr::Rel(_) => false,
     }
 }
 
@@ -757,6 +778,23 @@ fn print_lit(out: &mut String, lit: &Literal) {
             }
             out.push('\'');
         }
+        Literal::Dec { minor, scale, .. } => print_dec(out, *minor, *scale),
+    }
+}
+
+fn print_dec(out: &mut String, minor: i128, scale: u8) {
+    if minor < 0 {
+        out.push('-');
+    }
+    let digits = minor.unsigned_abs().to_string();
+    let scale = usize::from(scale);
+    let width = digits.len().max(scale.saturating_add(1));
+    let padded = format!("{digits:0>width$}");
+    let split = padded.len() - scale;
+    out.push_str(&padded[..split]);
+    if scale > 0 {
+        out.push('.');
+        out.push_str(&padded[split..]);
     }
 }
 
@@ -993,6 +1031,7 @@ pub(crate) fn is_keyword(name: &str) -> bool {
             | "RENAME"
             | "SET"
             | "SORT"
+            | "STARTS_WITH"
             | "SUBSET"
             | "SUBSET_OF"
             | "SUM"

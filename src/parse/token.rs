@@ -22,6 +22,15 @@ pub(crate) enum TokenKind {
     Kw(Kw),
     /// Unsigned integer that fits in `u64`.
     Int(u64),
+    /// `digits.digits`. Both sides are required. `1.` stays an integer and a dot.
+    Dec {
+        /// Unscaled integer.
+        minor: i128,
+        /// Smallest precision that holds `minor` at `scale`.
+        precision: u8,
+        /// Digits after the point.
+        scale: u8,
+    },
     /// Decoded text literal.
     Text(String),
     /// Decoded `X'…'` bytes.
@@ -102,6 +111,7 @@ pub(crate) enum Kw {
     Rename,
     Set,
     Sort,
+    StartsWith,
     Subset,
     SubsetOf,
     Sum,
@@ -192,6 +202,7 @@ impl Kw {
             "RENAME" => Self::Rename,
             "SET" => Self::Set,
             "SORT" => Self::Sort,
+            "STARTS_WITH" => Self::StartsWith,
             "SUBSET" => Self::Subset,
             "SUBSET_OF" => Self::SubsetOf,
             "SUM" => Self::Sum,
@@ -412,24 +423,63 @@ impl<'a> Lexer<'a> {
     }
 
     fn lex_int(&mut self) -> Result<TokenKind> {
-        let mut value: u64 = 0;
-        let mut digits = 0u32;
+        let mut digits = String::new();
         while let Some(ch) = self.peek_char() {
             if !ch.is_ascii_digit() {
                 break;
             }
-            digits += 1;
+            digits.push(ch);
+            self.bump_char();
+        }
+        if digits.is_empty() {
+            return Err(self.error("expected a digit"));
+        }
+        if self.peek_char() == Some('.') && self.second_char().is_some_and(|ch| ch.is_ascii_digit())
+        {
+            self.bump_char();
+            let mut frac = String::new();
+            while let Some(ch) = self.peek_char() {
+                if !ch.is_ascii_digit() {
+                    break;
+                }
+                frac.push(ch);
+                self.bump_char();
+            }
+            return self.decimal_token(&digits, &frac);
+        }
+        let mut value: u64 = 0;
+        for ch in digits.chars() {
             let digit = u64::from(ch as u8 - b'0');
             value = value
                 .checked_mul(10)
                 .and_then(|acc| acc.checked_add(digit))
                 .ok_or_else(|| self.error("integer does not fit in u64"))?;
-            self.bump_char();
-        }
-        if digits == 0 {
-            return Err(self.error("expected a digit"));
         }
         Ok(TokenKind::Int(value))
+    }
+
+    fn decimal_token(&self, whole: &str, frac: &str) -> Result<TokenKind> {
+        let scale =
+            u8::try_from(frac.len()).map_err(|_| self.error("decimal scale does not fit"))?;
+        let mut minor: i128 = 0;
+        for ch in whole.chars().chain(frac.chars()) {
+            let digit = i128::from(ch as u8 - b'0');
+            minor = minor
+                .checked_mul(10)
+                .and_then(|acc| acc.checked_add(digit))
+                .ok_or_else(|| self.error("decimal does not fit"))?;
+        }
+        let precision = scale.max(digit_count(minor));
+        if !(1..=38).contains(&precision) {
+            return Err(self.error(format!(
+                "Dec({precision}, {scale}) is outside precision 1..=38 and scale 0..=precision"
+            )));
+        }
+        Ok(TokenKind::Dec {
+            minor,
+            precision,
+            scale,
+        })
     }
 
     fn lex_text(&mut self) -> Result<TokenKind> {
@@ -607,4 +657,17 @@ impl<'a> Lexer<'a> {
     fn error_at(&self, line: u32, column: u32, message: impl Into<String>) -> Error {
         Error::new(ErrorKind::Parse { line, column }, message)
     }
+}
+
+fn digit_count(minor: i128) -> u8 {
+    let mut n = minor.unsigned_abs();
+    if n == 0 {
+        return 1;
+    }
+    let mut count = 0u8;
+    while n > 0 {
+        count += 1;
+        n /= 10;
+    }
+    count
 }

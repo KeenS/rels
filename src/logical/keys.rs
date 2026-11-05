@@ -27,7 +27,7 @@ pub(crate) fn infer_keys(kind: &BoundKind) -> Option<Vec<Vec<u16>>> {
         | BoundKind::Update { .. }
         | BoundKind::Assign { .. }
         | BoundKind::Writes { .. } => None,
-        BoundKind::Dee => Some(vec![vec![]]),
+        BoundKind::Dee | BoundKind::Image => Some(vec![vec![]]),
         BoundKind::Project { input, keep } => project_keys(&input.keys, keep),
         BoundKind::Restrict { input, .. }
         | BoundKind::Rename { input }

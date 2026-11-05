@@ -117,7 +117,7 @@ fn the_projection_reads_groups_and_writes_keep_the_counts() {
     let tmp = Temp::new();
     let mut db = created(&tmp.path("p.rels"));
     script(&mut db, PLACES);
-    assert_eq!(rel(&mut db, "sys.Indexes;").heading().len(), 6);
+    assert_eq!(rel(&mut db, "sys.Indexes;").heading().len(), 7);
 
     let projected = rel(&mut db, "Place { country };");
     assert_eq!(projected, rel(&mut db, "Mirror { country };"));
@@ -589,8 +589,8 @@ fn rejected_clauses_parse_or_fail_before_a_catalog_row() {
     absent(&mut db, "on_key");
 
     let err = fail(&mut db, r#"INDEX soon ON Missing { a } SORT BY "BTREE";"#);
-    assert_eq!(err.kind, ErrorKind::Unsupported("sort index"));
-    assert_eq!(err.message, "sort index is not implemented");
+    assert_eq!(err.kind, ErrorKind::Type);
+    assert_eq!(err.message, "unknown relation `Missing`");
     absent(&mut db, "soon");
 
     let err = fail(&mut db, r#"INDEX nope ON Place { country } BY "HASH";"#);
@@ -805,4 +805,130 @@ fn two_groups_spend_one_fuel_each() {
     )
     .expect("fuel 2");
     assert_eq!(rel(&mut enough, "Place { country };").len(), 2);
+}
+
+#[test]
+fn sort_btree_orders_scans_and_survives_dump() {
+    let tmp = Temp::new();
+    let mut db = created(&tmp.path("s.rels"));
+    script(
+        &mut db,
+        r#"
+        RELATION A { k TEXT, v INT } { KEY { v } };
+        RELATION B { k TEXT, n INT } { KEY { n } };
+        INDEX a_k ON A { k } SORT BY "BTREE";
+        INDEX b_k ON B { k } SORT BY "BTREE";
+        INDEX a_plain ON A { k };
+        INSERT A RELATION {
+          TUPLE { k "b", v 1 },
+          TUPLE { k "a", v 2 },
+          TUPLE { k "a", v 3 }
+        };
+        INSERT B RELATION {
+          TUPLE { k "a", n 9 },
+          TUPLE { k "c", n 8 }
+        };
+        "#,
+    );
+    assert_eq!(
+        rel(&mut db, r#"(sys.Indexes WHERE name = "a_k") { `sort` };"#),
+        rel(
+            &mut db,
+            "RELATION { `sort` Bool } { TUPLE { `sort` TRUE } };"
+        )
+    );
+    assert_eq!(
+        rel(
+            &mut db,
+            r#"(sys.Indexes WHERE name = "a_plain") { `sort` };"#
+        ),
+        rel(
+            &mut db,
+            "RELATION { `sort` Bool } { TUPLE { `sort` FALSE } };"
+        )
+    );
+    assert_eq!(
+        rel(&mut db, "SUMMARIZE A BY { k } : { n := COUNT() };"),
+        rel(
+            &mut db,
+            r#"RELATION { k Text, n Int } {
+                TUPLE { k "a", n 2 },
+                TUPLE { k "b", n 1 }
+            };"#
+        )
+    );
+    assert_plan(
+        &mut db,
+        "SUMMARIZE A BY { k } : { n := COUNT() };",
+        &["StreamAggregate"],
+        &["HashAggregate"],
+    );
+    assert_plan(
+        &mut db,
+        "SUMMARIZE B BY { k } : { n := COUNT() };",
+        &["StreamAggregate"],
+        &["HashAggregate"],
+    );
+    let joined = rel(&mut db, "(A JOIN B) { k, v, n };");
+    assert_eq!(
+        joined,
+        rel(
+            &mut db,
+            r#"RELATION { k Text, v Int, n Int } {
+                TUPLE { k "a", v 2, n 9 },
+                TUPLE { k "a", v 3, n 9 }
+            };"#
+        )
+    );
+    let joined_ops = operators(&mut db, "A JOIN B;");
+    assert!(
+        joined_ops
+            .iter()
+            .any(|op| op == "MergeJoin" || op == "IndexNestedLoop"),
+        "{joined_ops:?}"
+    );
+    assert!(
+        !joined_ops.iter().any(|op| op == "HashJoin"),
+        "{joined_ops:?}"
+    );
+    assert_eq!(
+        rel(&mut db, "A TOP 1 BY { k, v } { k, v };"),
+        rel(
+            &mut db,
+            r#"RELATION { k Text, v Int } { TUPLE { k "a", v 2 } };"#
+        )
+    );
+    let sort_id = index_cell(&mut db, "a_k");
+    let top = operators(&mut db, "A TOP 1 BY { k, v };");
+    assert!(top.iter().any(|op| op == "IndexScan"), "{top:?}");
+    let detail = rel(&mut db, "EXPLAIN A TOP 1 BY { k, v };");
+    assert!(
+        detail.iter().any(|tuple| {
+            matches!(tuple.values().get(3), Some(Value::Text(text)) if text.contains(&format!("index {sort_id} ")))
+        }),
+        "{detail:?}"
+    );
+
+    let dumped = db.dump().expect("dump");
+    assert!(dumped.contains("SORT BY \"BTREE\""), "{dumped}");
+    assert_eq!(dumped.matches("SORT BY \"BTREE\"").count(), 2, "{dumped}");
+    let mut loaded = created(&tmp.path("load.rels"));
+    script(&mut loaded, &dumped);
+    assert_plan(
+        &mut loaded,
+        "SUMMARIZE A BY { k } : { n := COUNT() };",
+        &["StreamAggregate"],
+        &["HashAggregate"],
+    );
+    assert_eq!(rel(&mut loaded, "(A JOIN B) { k, v, n };"), joined);
+    drop(loaded);
+    drop(db);
+}
+
+fn index_cell(db: &mut Database, name: &str) -> i64 {
+    let found = rel(db, &format!(r#"sys.Indexes WHERE name = "{name}";"#));
+    match found.iter().next().expect(name).values().get(1) {
+        Some(Value::Int(id)) => *id,
+        other => panic!("{name}: {other:?}"),
+    }
 }

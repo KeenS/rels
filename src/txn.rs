@@ -131,8 +131,8 @@ impl Default for OpenOptions {
 ///
 /// The file format is unstable before 0.2.0. A logical dump is the migration path.
 ///
-/// v1 enforces keys and inclusion dependencies. It stores a general boolean
-/// `CONSTRAINT` and does not evaluate it.
+/// Keys, inclusion dependencies, and every other stored `CONSTRAINT` hold after
+/// each successful statement. A false predicate restores that statement.
 ///
 /// Putting untrusted text in [`Database::execute_script`] `src` is injection.
 /// Pass scalars as parameters.
@@ -339,8 +339,8 @@ impl Database {
     ///
     /// The script is types, empty base relations, indexes, constraints, one
     /// assignment of every base relation in `rel_id` order, then views. Load it
-    /// with [`Self::execute_script`] on an empty database. A tuple or relation
-    /// value has no literal.
+    /// with [`Self::execute_script`] on an empty database. Nested tuples and
+    /// relations are literals. A decimal of scale 19 or more is `digits.digits`.
     pub fn dump(&mut self) -> Result<String> {
         self.guard()?;
         crate::dump::script(&mut self.pager)
@@ -349,7 +349,7 @@ impl Database {
     /// Canonical literal for `relation`. Sums and possreps use the open catalog.
     ///
     /// An empty heading is `TABLE_DEE` or `TABLE_DUM`. A tuple or relation field
-    /// has no literal.
+    /// is a literal.
     pub fn format_relation(&mut self, relation: &RelationValue) -> Result<String> {
         self.guard()?;
         crate::dump::format_relation(&mut self.pager, relation)
@@ -516,10 +516,10 @@ impl<'db> Txn<'db> {
     /// statement and leaves earlier statements applied. DDL reports zero rows.
     /// A query is collected into [`Outcome::Relation`]. A single-target write
     /// and a multiple assignment report how many tuples they inserted, deleted,
-    /// and updated. Inclusion dependencies are checked after each write is
-    /// installed. `CHECK DATABASE` returns a relation of faults. `EXPLAIN` of a
-    /// query or a write returns a relation of the plan. `EXPLAIN` of any other
-    /// statement is rejected. A general boolean `CONSTRAINT` is not evaluated.
+    /// and updated. Every stored constraint is checked after each write is
+    /// installed, and again when the constraint is created. `CHECK DATABASE`
+    /// returns a relation of faults. `EXPLAIN` of a query or a write returns a
+    /// relation of the plan. `EXPLAIN` of any other statement is rejected.
     pub fn execute_ast(&mut self, program: &Program) -> Result<Vec<Outcome>> {
         let mut outcomes = Vec::with_capacity(program.statements.len());
         for statement in &program.statements {
@@ -534,6 +534,15 @@ impl<'db> Txn<'db> {
             outcomes.push(outcome);
         }
         Ok(outcomes)
+    }
+
+    fn catalog(&mut self, statement: &Statement) -> Result<()> {
+        catalog::execute_statement(&mut self.db.pager, statement)?;
+        if matches!(statement, Statement::ConstraintDef { .. }) {
+            let snap = catalog::load_snapshot(&mut self.db.pager)?;
+            exec::enforce_constraints(&mut self.db.pager, &snap)?;
+        }
+        Ok(())
     }
 
     fn execute_one(&mut self, statement: &Statement) -> Result<Outcome> {
@@ -565,7 +574,7 @@ impl<'db> Txn<'db> {
                 Ok((Outcome::Relation(relation), 0))
             }
             other => {
-                catalog::execute_statement(&mut self.db.pager, other)?;
+                self.catalog(other)?;
                 Ok((Outcome::Ack { rows_written: 0 }, 0))
             }
         }
@@ -728,7 +737,7 @@ impl<'db> Txn<'db> {
                 Ok((Outcome::Relation(relation), 0))
             }
             PreparedBody::Catalog(statement) => {
-                catalog::execute_statement(&mut self.db.pager, statement)?;
+                self.catalog(statement)?;
                 Ok((Outcome::Ack { rows_written: 0 }, 0))
             }
         }
@@ -794,7 +803,9 @@ impl<'a> Cursor<'a> {
     ///
     /// A stored tuple, a literal row, or a join, set, aggregate, group, or ungroup
     /// output spends one unit of fuel. Extend, wrap, unwrap, sort, and a `WITH`
-    /// read do not spend it again. Zero fuel is [`ErrorKind::Limits`] with
+    /// read do not spend it again. An image tuple spends one unit when it is
+    /// placed in the result. An empty image spends none. `EXISTS` of an image
+    /// spends one unit only when a tuple is found. Zero fuel is [`ErrorKind::Limits`] with
     /// [`LimitKind::Fuel`]. A set cancel flag is [`ErrorKind::Aborted`].
     ///
     /// Named `next` by the query API. [`Iterator::next`] cannot return [`Result`].
@@ -1983,11 +1994,13 @@ mod tests {
                 Layout::Int,
                 Layout::Bool,
                 Layout::Bool,
+                Layout::Bool,
             ],
         );
         let index = named(&indexes, "sp_pno");
         assert!(!matches!(index.values().get(4), Some(Value::Bool(true))));
         assert!(!matches!(index.values().get(5), Some(Value::Bool(true))));
+        assert!(!matches!(index.values().get(6), Some(Value::Bool(true))));
 
         let root = db.pager.header().expect("header").roots.keys;
         let keys = rows_of(
@@ -2746,6 +2759,373 @@ mod tests {
         txn.rollback().expect("end");
     }
 
+    fn pages(db: &mut Database) -> u32 {
+        db.pager.header().expect("header").page_count
+    }
+
+    fn relation_root(db: &mut Database, name: &str) -> u32 {
+        let root = db.pager.header().expect("header").roots.relations;
+        let columns = [Layout::Text, Layout::Int, Layout::Text, Layout::Int];
+        for (_, payload) in btree::scan(&mut db.pager, root).expect("catalog") {
+            let tuple = decode_tuple(&payload, &columns).expect("tuple");
+            if cell_text(&tuple, 0) == name {
+                return u32::try_from(cell_int(&tuple, 3)).expect("root");
+            }
+        }
+        panic!("missing {name}");
+    }
+
+    fn clustered_payload(db: &mut Database, name: &str, key: i64) -> Vec<u8> {
+        let root = relation_root(db, name);
+        let encoded = crate::storage::codec::encode_tuple_key(&[Value::Int(key)]).expect("key");
+        btree::get(&mut db.pager, root, &encoded)
+            .expect("get")
+            .expect("payload")
+    }
+
+    fn text_parts(body: &str) -> Value {
+        Value::Relation(
+            RelationValue::try_new(
+                heading(vec![("body", text_ty())]),
+                [Tuple::new([Value::Text(body.to_owned())])],
+            )
+            .expect("parts"),
+        )
+    }
+
+    /// Smallest `n` for which `build(n)` does not fit inline, plus that tuple.
+    fn first_spilled(build: impl Fn(usize) -> Tuple) -> (Tuple, Tuple) {
+        let mut n = crate::limits::MAX_TUPLE_BYTES.saturating_sub(128);
+        loop {
+            let over = build(n);
+            if crate::storage::codec::encode_tuple(&over).is_err() {
+                let inline = build(n - 1);
+                assert!(
+                    crate::storage::codec::encode_tuple(&inline).is_ok(),
+                    "inline neighbor should fit"
+                );
+                return (inline, over);
+            }
+            n += 1;
+            assert!(n < crate::limits::MAX_TUPLE_BYTES, "no spill boundary");
+        }
+    }
+
+    #[test]
+    fn a_nested_relation_past_one_mib_is_its_own_tree() {
+        let (tmp, mut db) = fresh();
+        exec(
+            &mut db,
+            "RELATION N {
+                id Int,
+                parts RELATION { body Text },
+                extra RELATION { n Int }
+             } { KEY { id } };
+             RELATION T { id Int, body Text } { KEY { id } };",
+        );
+        let parts_heading = heading(vec![("body", text_ty())]);
+        let extra_heading = heading(vec![("n", int_ty())]);
+        let columns = vec![
+            Layout::Int,
+            Layout::Relation {
+                heading: parts_heading.clone(),
+                columns: vec![Layout::Text],
+            },
+            Layout::Relation {
+                heading: extra_heading.clone(),
+                columns: vec![Layout::Int],
+            },
+        ];
+        let empty = RelationValue::try_new(extra_heading.clone(), []).expect("empty");
+        let stored_heading = heading(vec![
+            ("id", int_ty()),
+            ("parts", TypeRef::Relation(parts_heading)),
+            ("extra", TypeRef::Relation(extra_heading)),
+        ]);
+        let (inline, over) = first_spilled(|n| {
+            Tuple::new([
+                Value::Int(1),
+                text_parts(&"x".repeat(n)),
+                Value::Relation(empty.clone()),
+            ])
+        });
+        assert!(matches!(
+            crate::storage::codec::encode_tuple(&over)
+                .expect_err("over")
+                .kind,
+            ErrorKind::TupleTooLarge { .. }
+        ));
+
+        {
+            let mut txn = db.begin().expect("begin");
+            txn.insert("N", &inline).expect("inline");
+            let payload = clustered_payload(txn.db, "N", 1);
+            assert_eq!(
+                payload,
+                crate::storage::codec::encode_tuple(&inline).expect("image")
+            );
+            let mut refs = Vec::new();
+            crate::storage::codec::collect_rel_refs(&payload, &columns, &mut refs).expect("refs");
+            assert!(refs.is_empty());
+            txn.delete_key("N", &[Value::Int(1)]).expect("delete");
+            txn.commit().expect("commit");
+        }
+
+        let before = pages(&mut db);
+        {
+            let mut txn = db.begin().expect("begin");
+            txn.insert("N", &over).expect("spill");
+            assert!(pages(txn.db) > before);
+            txn.rollback().expect("rollback");
+        }
+        assert_eq!(pages(&mut db), before);
+        assert!(
+            db.begin()
+                .expect("begin")
+                .scan("N")
+                .expect("empty")
+                .is_empty()
+        );
+
+        db.transaction(|txn| txn.insert("N", &over))
+            .expect("commit spill");
+        let payload = clustered_payload(&mut db, "N", 1);
+        assert!(payload.len() <= crate::limits::MAX_TUPLE_BYTES);
+        assert!(crate::storage::codec::decode_tuple(&payload, &columns).is_err());
+        let mut refs = Vec::new();
+        crate::storage::codec::collect_rel_refs(&payload, &columns, &mut refs).expect("refs");
+        assert_eq!(refs.len(), 2);
+        assert_eq!(
+            btree::tuple_count(&mut db.pager, refs[0].0).expect("parts"),
+            1
+        );
+        assert_eq!(
+            btree::tuple_count(&mut db.pager, refs[1].0).expect("extra"),
+            0
+        );
+
+        let path = tmp.0.join("foo.rels");
+        db.close().expect("close");
+        let mut db = Database::open(&path, OpenOptions::default()).expect("reopen");
+        {
+            let mut txn = db.begin().expect("begin");
+            assert_eq!(txn.scan("N").expect("scan"), vec![over.clone()]);
+            let queried = txn.query("N").expect("query").collect().expect("rows");
+            let expected =
+                RelationValue::try_new(stored_heading, [over.clone()]).expect("expected");
+            assert_eq!(queried, expected);
+            txn.rollback().expect("end");
+        }
+
+        let moved = Tuple::new([
+            Value::Int(2),
+            over.values()[1].clone(),
+            over.values()[2].clone(),
+        ]);
+        let after_insert = pages(&mut db);
+        db.transaction(|txn| txn.update("N", &[Value::Int(1)], &moved))
+            .expect("update");
+        assert_eq!(pages(&mut db), after_insert);
+        {
+            let mut txn = db.begin().expect("begin");
+            assert_eq!(txn.scan("N").expect("moved"), vec![moved.clone()]);
+            txn.rollback().expect("end");
+        }
+
+        let replaced = Tuple::new([
+            Value::Int(4),
+            moved.values()[1].clone(),
+            moved.values()[2].clone(),
+        ]);
+        db.transaction(|txn| {
+            crate::catalog::replace_relation(&mut txn.db.pager, "N", &[replaced.clone()])?;
+            txn.db.pager.stmt_success();
+            Ok(())
+        })
+        .expect("replace");
+        {
+            let mut txn = db.begin().expect("begin");
+            assert_eq!(txn.scan("N").expect("replaced"), vec![replaced.clone()]);
+            txn.rollback().expect("end");
+        }
+
+        let held = pages(&mut db);
+        let again = Tuple::new([
+            Value::Int(3),
+            replaced.values()[1].clone(),
+            replaced.values()[2].clone(),
+        ]);
+        db.transaction(|txn| {
+            txn.delete_key("N", &[Value::Int(4)])?;
+            txn.insert("N", &again)?;
+            Ok(())
+        })
+        .expect("reuse");
+        assert_eq!(pages(&mut db), held);
+
+        let before_drop = pages(&mut db);
+        exec(&mut db, "DROP RELATION N;");
+        exec(
+            &mut db,
+            "RELATION M {
+                id Int,
+                parts RELATION { body Text },
+                extra RELATION { n Int }
+             } { KEY { id } };",
+        );
+        db.transaction(|txn| txn.insert("M", &again))
+            .expect("reuse after drop");
+        let after_drop = pages(&mut db);
+        assert!(
+            after_drop < before_drop + 40,
+            "drop leaked pages: {before_drop} -> {after_drop}"
+        );
+
+        let before_text = pages(&mut db);
+        let err = db
+            .transaction(|txn| {
+                txn.insert(
+                    "T",
+                    &Tuple::new([
+                        Value::Int(1),
+                        Value::Text("y".repeat(crate::limits::MAX_TUPLE_BYTES)),
+                    ]),
+                )
+            })
+            .expect_err("text");
+        assert!(matches!(err.kind, ErrorKind::TupleTooLarge { .. }));
+        assert_eq!(pages(&mut db), before_text);
+    }
+
+    #[test]
+    fn a_relation_inside_a_tuple_or_another_relation_spills() {
+        let (_tmp, mut db) = fresh();
+        exec(
+            &mut db,
+            "RELATION W { id Int, item TUPLE { parts RELATION { body Text } } } { KEY { id } };
+             RELATION D {
+                id Int,
+                parts RELATION { n Int, notes RELATION { body Text } }
+             } { KEY { id } };",
+        );
+        let parts_heading = heading(vec![("body", text_ty())]);
+        let (_inline_w, over_w) = first_spilled(|n| {
+            Tuple::new([
+                Value::Int(1),
+                Value::Tuple(Tuple::new([text_parts(&"x".repeat(n))])),
+            ])
+        });
+        db.transaction(|txn| txn.insert("W", &over_w))
+            .expect("wrap");
+        let wrap_columns = vec![
+            Layout::Int,
+            Layout::Tuple(vec![Layout::Relation {
+                heading: parts_heading.clone(),
+                columns: vec![Layout::Text],
+            }]),
+        ];
+        let payload = clustered_payload(&mut db, "W", 1);
+        let mut refs = Vec::new();
+        crate::storage::codec::collect_rel_refs(&payload, &wrap_columns, &mut refs).expect("refs");
+        assert_eq!(refs.len(), 1);
+        assert!(payload.len() <= crate::limits::MAX_TUPLE_BYTES);
+        {
+            let mut txn = db.begin().expect("begin");
+            assert_eq!(txn.scan("W").expect("scan"), vec![over_w]);
+            txn.rollback().expect("end");
+        }
+
+        let notes_heading = heading(vec![("body", text_ty())]);
+        let nested_heading = heading(vec![
+            ("n", int_ty()),
+            ("notes", TypeRef::Relation(notes_heading.clone())),
+        ]);
+        let (_inline_inner, over_inner) = first_spilled(|n| {
+            let notes = RelationValue::try_new(
+                notes_heading.clone(),
+                [Tuple::new([Value::Text("y".repeat(n))])],
+            )
+            .expect("notes");
+            Tuple::new([Value::Int(7), Value::Relation(notes)])
+        });
+        let parts = RelationValue::try_new(nested_heading.clone(), [over_inner]).expect("parts");
+        let over_d = Tuple::new([Value::Int(1), Value::Relation(parts)]);
+        db.transaction(|txn| txn.insert("D", &over_d))
+            .expect("nested");
+        let nested_columns = vec![
+            Layout::Int,
+            Layout::Relation {
+                heading: nested_heading,
+                columns: vec![
+                    Layout::Int,
+                    Layout::Relation {
+                        heading: notes_heading,
+                        columns: vec![Layout::Text],
+                    },
+                ],
+            },
+        ];
+        let payload = clustered_payload(&mut db, "D", 1);
+        let mut refs = Vec::new();
+        crate::storage::codec::collect_rel_refs(&payload, &nested_columns, &mut refs)
+            .expect("refs");
+        assert_eq!(refs.len(), 1);
+        let records = btree::scan(&mut db.pager, refs[0].0).expect("parts tree");
+        assert_eq!(records.len(), 1);
+        let mut inner = Vec::new();
+        crate::storage::codec::collect_rel_refs(&records[0].1, &refs[0].1, &mut inner)
+            .expect("inner");
+        assert_eq!(inner.len(), 1);
+        assert_eq!(
+            btree::tuple_count(&mut db.pager, inner[0].0).expect("notes"),
+            1
+        );
+        {
+            let mut txn = db.begin().expect("begin");
+            assert_eq!(txn.scan("D").expect("scan"), vec![over_d]);
+            txn.rollback().expect("end");
+        }
+    }
+
+    #[test]
+    fn a_too_deep_relation_is_not_spilled() {
+        let (_tmp, mut db) = fresh();
+        let before = pages(&mut db);
+        let mut n = crate::limits::MAX_TUPLE_BYTES.saturating_sub(64);
+        let parent = loop {
+            let big = Tuple::new([Value::Text("x".repeat(n))]);
+            let mut deep = Value::Int(1);
+            for _ in 0..3 {
+                deep = Value::Relation(
+                    RelationValue::try_new(heading(vec![("a", int_ty())]), [Tuple::new([deep])])
+                        .expect("nest"),
+                );
+            }
+            let relation =
+                RelationValue::try_new(heading(vec![("a", text_ty())]), [big, Tuple::new([deep])])
+                    .expect("relation");
+            let parent = Tuple::new([Value::Relation(relation)]);
+            match crate::storage::codec::encode_tuple(&parent) {
+                Err(err) if matches!(err.kind, ErrorKind::TupleTooLarge { .. }) => break parent,
+                Err(err)
+                    if matches!(err.kind, ErrorKind::Limits(crate::error::LimitKind::Depth)) =>
+                {
+                    n += 1;
+                }
+                Err(err) => panic!("unexpected {err:?}"),
+                Ok(_) => n += 1,
+            }
+            assert!(n < crate::limits::MAX_TUPLE_BYTES, "no boundary");
+        };
+        let err = db
+            .transaction(|txn| {
+                crate::storage::spill::encode_stored_tuple(&mut txn.db.pager, &parent)
+            })
+            .expect_err("depth");
+        assert_eq!(err.kind, ErrorKind::Limits(crate::error::LimitKind::Depth));
+        assert_eq!(pages(&mut db), before);
+    }
+
     #[test]
     fn hash_memory_stops_a_group() {
         let tmp = TempDir::new();
@@ -3160,7 +3540,7 @@ mod tests {
              RELATION T { id Int } { KEY { id } };
              RELATION P { sno Int, city Int } { KEY { sno } };
              RELATION U { id Int, city Text } { KEY { id }, KEY { city } };
-             CONSTRAINT never FALSE;",
+             CONSTRAINT holds TRUE;",
         );
         let mut txn = db.begin().expect("begin");
         assert_eq!(
@@ -3679,26 +4059,40 @@ mod tests {
     }
 
     #[test]
-    fn a_general_boolean_constraint_does_not_block_a_write() {
+    fn a_general_boolean_constraint_rejects_a_false_database() {
         let (_tmp, mut db) = fresh();
+        let err = exec_err(
+            &mut db,
+            "RELATION S { sno Text } { KEY { sno } };
+             CONSTRAINT never FALSE;",
+        );
+        assert_eq!(
+            err.kind,
+            ErrorKind::Constraint {
+                name: "never".to_owned(),
+                kind: ConstraintKind::Database,
+            }
+        );
         exec(
             &mut db,
             "RELATION S { sno Text } { KEY { sno } };
              RELATION SP { sno Text } { KEY { sno } };
-             CONSTRAINT never FALSE;
              CONSTRAINT same (S { sno }) EQ (SP { sno });
-             CONSTRAINT proper (SP { sno }) SUBSET (S { sno });
              CONSTRAINT wrapped ((S { sno }) SUBSET_OF (SP { sno })) AND TRUE;
              CONSTRAINT filtered (S WHERE sno = \"S1\") SUBSET_OF (SP);
-             INSERT S RELATION { TUPLE { sno \"S1\" } };
-             INSERT SP RELATION { TUPLE { sno \"S1\" } };
-             INSERT S RELATION { TUPLE { sno \"S2\" } };",
+             INSERT S RELATION { TUPLE { sno \"S1\" } },
+             INSERT SP RELATION { TUPLE { sno \"S1\" } };",
+        );
+        let err = exec_err(&mut db, "INSERT S RELATION { TUPLE { sno \"S2\" } };");
+        assert_eq!(
+            err.kind,
+            ErrorKind::Constraint {
+                name: "same".to_owned(),
+                kind: ConstraintKind::Database,
+            }
         );
         let mut txn = db.begin().expect("begin");
-        assert_eq!(
-            txn.scan("S").expect("S"),
-            vec![text_row("S1"), text_row("S2")]
-        );
+        assert_eq!(txn.scan("S").expect("S"), vec![text_row("S1")]);
         txn.rollback().expect("end");
     }
 
@@ -3719,16 +4113,15 @@ mod tests {
     }
 
     #[test]
-    fn a_constraint_added_over_bad_data_fails_the_next_write() {
+    fn a_constraint_added_over_bad_data_is_rejected() {
         let (_tmp, mut db) = fresh();
         exec(
             &mut db,
             "RELATION S { id Int } { KEY { id } };
              RELATION T { id Int } { KEY { id } };
-             INSERT S RELATION { TUPLE { id 1 } };
-             CONSTRAINT fk (S { id }) SUBSET_OF (T { id });",
+             INSERT S RELATION { TUPLE { id 1 } };",
         );
-        let err = exec_err(&mut db, "INSERT S RELATION { TUPLE { id 2 } };");
+        let err = exec_err(&mut db, "CONSTRAINT fk (S { id }) SUBSET_OF (T { id });");
         assert_inclusion(&err, "fk");
         let mut txn = db.begin().expect("begin");
         assert_eq!(txn.scan("S").expect("S"), vec![int_row(1)]);
@@ -3737,10 +4130,16 @@ mod tests {
         assert_eq!(
             exec(
                 &mut db,
-                "INSERT T RELATION { TUPLE { id 1 }, TUPLE { id 2 } },
+                "INSERT T RELATION { TUPLE { id 1 } };
+                 CONSTRAINT fk (S { id }) SUBSET_OF (T { id });
+                 INSERT T RELATION { TUPLE { id 2 } },
                  INSERT S RELATION { TUPLE { id 2 } };"
             ),
-            vec![Outcome::Ack { rows_written: 3 }]
+            vec![
+                Outcome::Ack { rows_written: 1 },
+                Outcome::Ack { rows_written: 0 },
+                Outcome::Ack { rows_written: 2 },
+            ]
         );
     }
 
@@ -3965,7 +4364,7 @@ mod tests {
             "RELATION S { id Int } { KEY { id } };
              RELATION T { id Int } { KEY { id } };
              CONSTRAINT fk (S { id }) SUBSET_OF (T { id });
-             CONSTRAINT never FALSE;
+             CONSTRAINT never TRUE;
              RELATION P { id Int, city Text } { KEY { id } };
              RELATION R { id Int, city Text } { KEY { id } };
              CONSTRAINT cities (P { city }) SUBSET_OF (R { city });",
@@ -4001,6 +4400,38 @@ mod tests {
                 assert!(!rows.iter().any(|(_, detail)| detail.contains("never")));
             }
             other => panic!("check, got {other:?}"),
+        }
+        {
+            let mut txn = db.begin().expect("begin");
+            let rows = crate::catalog::catalog_rows(&mut txn.db.pager, "sys.Constraints")
+                .expect("constraints");
+            let mut values = rows
+                .into_iter()
+                .find(|row| matches!(row.values().first(), Some(Value::Text(name)) if name == "never"))
+                .expect("never")
+                .values()
+                .to_vec();
+            values[2] = Value::Bytes(
+                crate::logical::encode_pred(&crate::logical::BoundBool::Lit(false)).expect("blob"),
+            );
+            values[3] = Value::Text("FALSE".to_owned());
+            crate::catalog::catalog_replace_row(&mut txn.db.pager, "sys.Constraints", values)
+                .expect("plant");
+            match &txn.execute_script("CHECK DATABASE;").expect("check")[..] {
+                [Outcome::Relation(rel)] => {
+                    assert!(rel.iter().any(|tuple| {
+                        matches!(
+                            tuple.values(),
+                            [
+                                Value::Text(kind),
+                                Value::Text(detail),
+                            ] if kind == "constraint" && detail == "never"
+                        )
+                    }));
+                }
+                other => panic!("check, got {other:?}"),
+            }
+            txn.rollback().expect("end");
         }
 
         exec(

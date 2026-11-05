@@ -56,11 +56,16 @@ rels> City { country };
 RELATION { country Text } { TUPLE { country "France" }, TUPLE { country "UK" } }
 ```
 
-`WHERE` keeps the tuples that make the condition true. `AND` binds tighter than `OR`. `NOT` binds tighter than `AND`.
+`WHERE` keeps the tuples that make the condition true. `AND` binds tighter than `OR`. `NOT` binds tighter than `AND`. `STARTS_WITH` tests a byte prefix of `TEXT` or `BYTES`. An empty prefix matches every value.
 
 ```shell
 rels> City WHERE country = "France" AND name >= "L" AND name < "M";
 RELATION { name Text, country Text } { TUPLE { name "Lyon", country "France" } }
+```
+
+```shell
+rels> City WHERE name STARTS_WITH "L";
+RELATION { name Text, country Text } { TUPLE { name "London", country "UK" }, TUPLE { name "Lyon", country "France" } }
 ```
 
 `{ ALL BUT country }` is the other attributes. `RENAME` changes names in one step, so the two names in a swap do not collide:
@@ -86,7 +91,7 @@ rels> RELATION Item { id INT, `where` TEXT } { KEY { id } };
 
 ## Values
 
-The built-in scalars are `BOOL`, `INT`, `TEXT`, `BYTES`, and `DEC(precision, scale)`. Precision is 1 to 38. Scale is 0 to the precision. There is no decimal literal and no implicit cast. `status >= 20` type-checks when `status` is `INT`. Comparing an `INT` with a nominal quantity is a type error.
+The built-in scalars are `BOOL`, `INT`, `TEXT`, `BYTES`, and `DEC(precision, scale)`. Precision is 1 to 38. Scale is 0 to the precision. A decimal literal is digits, a point, and digits, as in `1.50`. There is no implicit cast. `status >= 20` type-checks when `status` is `INT`. Comparing an `INT` with a nominal quantity is a type error.
 
 An integer literal is a non-negative integer that fits in `i64`. A negative number is unary minus. The most negative `i64` is written as a subtraction, because `9223372036854775808` does not fit in a positive `i64` literal. Text uses double quotes. The escapes are `\\`, `\"`, `\n`, `\r`, `\t`, and `\u{...}` with one to six hex digits. Bytes are an even number of hex digits in `X'...'`.
 
@@ -136,7 +141,7 @@ rels> Empty EXTEND { x := 1 / 0 };
 RELATION { name Text, x Int } { }
 ```
 
-A decimal is a `CAST`. Both sides of `+`, `-`, `*`, and `/` need the same precision and scale. Decimal division has to land on a multiple of the scale. `12345 / 100` at `DEC(10, 2)` is the value 123.45. The shell spells that value as exact arithmetic, because a dump has to reload without a decimal literal. `1 / 2` at scale 0 does not land on a representable value.
+A chosen precision is a `CAST`. A bare `1.50` has precision 3 and scale 2. Both sides of `+`, `-`, `*`, and `/` need the same precision and scale. Decimal division has to land on a multiple of the scale. `12345 / 100` at `DEC(10, 2)` is the value 123.45. The shell spells scale 0 through 18 as exact arithmetic. Scale 19 and above is a decimal literal. `1 / 2` at scale 0 does not land on a representable value.
 
 ```shell
 rels> TABLE_DEE EXTEND {
@@ -328,7 +333,7 @@ The union wrote nothing: both tuples were already stored equal. The minus remove
 
 ## An index is an access path
 
-`INDEX name ON relation { attributes }` is a non-unique secondary index. It is not a constraint. Creating it copies the tuples that are already stored, so a later equality sees those tuples. Dropping an index changes which plan is chosen.
+`INDEX name ON relation { attributes }` is a non-unique secondary index. It is not a constraint. Creating it copies the tuples that are already stored, so a later equality sees those tuples. `SORT BY "BTREE"` keeps that tree in the listed order so `TOP`, a merge join, and a stream aggregate can walk it. Dropping an index changes which plan is chosen.
 
 ```shell
 rels> INDEX sp_pno ON SP { pno };
@@ -405,7 +410,7 @@ RELATION { sno Sno } { TUPLE { sno Sno("S1") }, TUPLE { sno Sno("S3") } }
 
 Both remaining shipments are S1. The projection drops `pno` and `qty`, so the two tuples become one.
 
-A `CONSTRAINT` that is not an inclusion of this shape is stored and is not checked. In this version a passing statement is not evidence that an arbitrary boolean constraint holds. The reference says which shapes are checked.
+A `CONSTRAINT` of any other shape is checked too. A false predicate restores the statement. The reference says which inclusion shapes use an index probe.
 
 ## Missing information
 
@@ -491,7 +496,14 @@ rels> Drawing EXTEND {
 rels: division by zero
 ```
 
-A scalar has no literal for a nested tuple or a nested relation. `GROUP` is how a query builds a relation-valued attribute, and `WRAP` is how it builds a tuple-valued one. `GROUP` only emits keys that occur, so a supplier who ships nothing is not in `SP GROUP { pno, qty } AS parts`. That supplier is the `NOT MATCHING` result above. An empty inner relation, when you do have one, disappears on `UNGROUP`: the outer tuple contributes nothing.
+A nested tuple is `TUPLE { … }` and a nested relation is `RELATION { … } { … }`, including an empty one. `GROUP` builds a relation-valued attribute from flat attributes, and `WRAP` builds a tuple-valued one. `GROUP` only emits keys that occur, so a supplier who ships nothing is not in `SP GROUP { pno, qty } AS parts`. That supplier is the `NOT MATCHING` result above. An empty inner relation, when you do have one, disappears on `UNGROUP`: the outer tuple contributes nothing.
+
+`TUPLE` where a relation is expected is the tuple currently in scope. `SP MATCHING TUPLE` is that supplier's shipments. Blake's image is empty, and the supplier stays.
+
+```shell
+rels> S EXTEND { shipments := (SP MATCHING TUPLE) { pno, qty } };
+RELATION { sno Sno, sname Text, status Int, city Text, shipments RELATION { pno Text, qty Qty } } { TUPLE { sno Sno("S1"), sname "Smith", status 20, city "London", shipments RELATION { pno Text, qty Qty } { TUPLE { pno "P1", qty Qty(300) }, TUPLE { pno "P2", qty Qty(200) } } }, TUPLE { sno Sno("S3"), sname "Blake", status 30, city "Paris", shipments RELATION { pno Text, qty Qty } { } } }
+```
 
 `GROUP` packs the listed attributes into one relation-valued attribute. `UNGROUP` unpacks it. `WRAP` and `UNWRAP` do the same with a tuple.
 
@@ -536,7 +548,7 @@ rels exec --db learn.rels --param 20 --param '"London"' \
   '(S WHERE status >= $1 AND city = :city) { sno, sname };'
 ```
 
-`CHECK DATABASE` returns `{ kind TEXT, detail TEXT }`. An empty result means the check found nothing. It reports structural faults, an inclusion that has to scan, and a thin index. A distinct index whose counts disagree with its relation is a structural fault. It does not evaluate a general boolean constraint, and it does not repair anything. `shipper` starts from `S.sno`, which is the clustered key, so the inclusion has a leading index.
+`CHECK DATABASE` returns `{ kind TEXT, detail TEXT }`. An empty result means the check found nothing. It reports structural faults, an inclusion that has to scan, a thin index, and a false general predicate. A distinct index whose counts disagree with its relation is a structural fault. It does not repair anything. `shipper` starts from `S.sno`, which is the clustered key, so the inclusion has a leading index.
 
 ```shell
 rels> CHECK DATABASE;
@@ -550,7 +562,7 @@ RELATION { kind Text, detail Text } { }
 | You might reach for | The Rel spelling |
 | --- | --- |
 | `NULL` | A missing relation, an `Option`, or a sum |
-| `LEFT JOIN` | `NOT MATCHING` for the unmatched tuples. `GROUP` nests the matches. A scalar has no literal for an empty nested relation |
+| `LEFT JOIN` | `NOT MATCHING` for the unmatched tuples. `GROUP` nests the matches. An empty nested relation is `RELATION { … } { }` |
 | `SELECT DISTINCT` | Projection, which is already a set |
 | `WHERE a IN (SELECT ...)` | `MATCHING` |
 | `GROUP BY` | `SUMMARIZE ... BY { ... }` |

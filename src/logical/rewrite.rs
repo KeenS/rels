@@ -263,14 +263,18 @@ fn rewrite_op(op: &Op) -> Result<Op> {
         }
         OpKind::Ungroup { input, attr } => {
             let input = rewrite_op(input)?;
-            Ok(stamp(Op {
+            let built = Op {
                 heading: op.heading.clone(),
                 keys: None,
                 kind: OpKind::Ungroup {
                     input: Box::new(input),
                     attr: *attr,
                 },
-            }))
+            };
+            if let Some(joined) = super::image::ungroup_image(&built)? {
+                return rewrite_op(&joined);
+            }
+            Ok(stamp(built))
         }
         OpKind::Wrap { input, cols } => {
             let input = rewrite_op(input)?;
@@ -971,6 +975,11 @@ fn fold_scalar(expr: &BoundScalar) -> BoundScalar {
             scrutinee: Box::new(fold_scalar(scrutinee)),
             arms: arms.iter().map(fold_arm).collect(),
         },
+        BoundScalar::Tuple { heading, fields } => BoundScalar::Tuple {
+            heading: heading.clone(),
+            fields: fields.iter().map(fold_scalar).collect(),
+        },
+        BoundScalar::Rel(bound) => BoundScalar::Rel(Box::new(fold_bound(bound))),
     }
 }
 
@@ -1099,10 +1108,35 @@ fn fold_bool(pred: &BoundBool) -> BoundBool {
             type_id: *type_id,
             variant_ord: *variant_ord,
         },
+        BoundBool::StartsWith(left, right) => {
+            let left = fold_scalar(left);
+            let right = fold_scalar(right);
+            if let (BoundScalar::Lit(left_value), BoundScalar::Lit(right_value)) = (&left, &right)
+                && let Some(value) = fold_prefix(left_value, right_value)
+            {
+                return BoundBool::Lit(value);
+            }
+            let empty_prefix = matches!(&right, BoundScalar::Lit(Value::Text(prefix)) if prefix.is_empty())
+                || matches!(&right, BoundScalar::Lit(Value::Bytes(prefix)) if prefix.is_empty());
+            if empty_prefix && !scalar_can_fail(&left) {
+                return BoundBool::Lit(true);
+            }
+            BoundBool::StartsWith(left, right)
+        }
         BoundBool::Case { scrutinee, arms } => BoundBool::Case {
             scrutinee: fold_scalar(scrutinee),
             arms: arms.iter().map(fold_arm).collect(),
         },
+    }
+}
+
+fn fold_prefix(value: &Value, prefix: &Value) -> Option<bool> {
+    match (value, prefix) {
+        (Value::Text(value), Value::Text(prefix)) => {
+            Some(value.as_bytes().starts_with(prefix.as_bytes()))
+        }
+        (Value::Bytes(value), Value::Bytes(prefix)) => Some(value.starts_with(prefix)),
+        _ => None,
     }
 }
 
@@ -1136,6 +1170,7 @@ fn fold_bound_kind(kind: &BoundKind) -> BoundKind {
         },
         BoundKind::Dee => BoundKind::Dee,
         BoundKind::Dum => BoundKind::Dum,
+        BoundKind::Image => BoundKind::Image,
         BoundKind::WithRef { slot } => BoundKind::WithRef { slot: *slot },
         BoundKind::Let { value, body } => BoundKind::Let {
             value: Box::new(fold_bound(value)),
@@ -1390,7 +1425,9 @@ fn collect_bool(pred: &BoundBool, ords: &mut Vec<u16>) -> bool {
         BoundBool::And(left, right) | BoundBool::Or(left, right) => {
             collect_bool(left, ords) && collect_bool(right, ords)
         }
-        BoundBool::Cmp(left, _, right) => collect_scalar(left, ords) && collect_scalar(right, ords),
+        BoundBool::Cmp(left, _, right) | BoundBool::StartsWith(left, right) => {
+            collect_scalar(left, ords) && collect_scalar(right, ords)
+        }
         BoundBool::RelCmp(_, _, _) | BoundBool::Exists(_) => true,
         BoundBool::Is { scrutinee, .. } => collect_scalar(scrutinee, ords),
         BoundBool::Case { scrutinee, arms } => {
@@ -1445,6 +1482,8 @@ fn collect_scalar(expr: &BoundScalar, ords: &mut Vec<u16>) -> bool {
                         }
                 })
         }
+        BoundScalar::Tuple { fields, .. } => fields.iter().all(|field| collect_scalar(field, ords)),
+        BoundScalar::Rel(_) => true,
     }
 }
 
@@ -1462,6 +1501,9 @@ fn remap_bool(pred: &BoundBool, map: &dyn Fn(u16) -> Option<u16>) -> Option<Boun
         ),
         BoundBool::Cmp(left, op, right) => {
             BoundBool::Cmp(remap_scalar(left, map)?, *op, remap_scalar(right, map)?)
+        }
+        BoundBool::StartsWith(left, right) => {
+            BoundBool::StartsWith(remap_scalar(left, map)?, remap_scalar(right, map)?)
         }
         BoundBool::RelCmp(left, op, right) => BoundBool::RelCmp(left.clone(), *op, right.clone()),
         BoundBool::Exists(inner) => BoundBool::Exists(inner.clone()),
@@ -1546,6 +1588,14 @@ fn remap_scalar(expr: &BoundScalar, map: &dyn Fn(u16) -> Option<u16>) -> Option<
                 .map(|arm| remap_arm(arm, map))
                 .collect::<Option<Vec<_>>>()?,
         },
+        BoundScalar::Tuple { heading, fields } => BoundScalar::Tuple {
+            heading: heading.clone(),
+            fields: fields
+                .iter()
+                .map(|field| remap_scalar(field, map))
+                .collect::<Option<Vec<_>>>()?,
+        },
+        BoundScalar::Rel(bound) => BoundScalar::Rel(bound.clone()),
     })
 }
 
@@ -1569,6 +1619,8 @@ fn scalar_can_fail(expr: &BoundScalar) -> bool {
         BoundScalar::Case { scrutinee, arms } => {
             scalar_can_fail(scrutinee) || arms.iter().any(arm_can_fail)
         }
+        BoundScalar::Tuple { fields, .. } => fields.iter().any(scalar_can_fail),
+        BoundScalar::Rel(bound) => bound_can_fail(bound),
     }
 }
 
@@ -1602,7 +1654,9 @@ fn bool_can_fail(pred: &BoundBool) -> bool {
             BoundBool::Lit(false) => bool_can_fail(right),
             _ => bool_can_fail(left) || bool_can_fail(right),
         },
-        BoundBool::Cmp(left, _, right) => scalar_can_fail(left) || scalar_can_fail(right),
+        BoundBool::Cmp(left, _, right) | BoundBool::StartsWith(left, right) => {
+            scalar_can_fail(left) || scalar_can_fail(right)
+        }
         BoundBool::RelCmp(left, _, right) => bound_can_fail(left) || bound_can_fail(right),
         BoundBool::Exists(inner) => bound_can_fail(inner),
         BoundBool::Is { scrutinee, .. } => scalar_can_fail(scrutinee),
@@ -1614,9 +1668,11 @@ fn bool_can_fail(pred: &BoundBool) -> bool {
 
 fn bound_can_fail(bound: &Bound) -> bool {
     match &bound.kind {
-        BoundKind::Get { .. } | BoundKind::Dee | BoundKind::Dum | BoundKind::WithRef { .. } => {
-            false
-        }
+        BoundKind::Get { .. }
+        | BoundKind::Dee
+        | BoundKind::Dum
+        | BoundKind::Image
+        | BoundKind::WithRef { .. } => false,
         BoundKind::Literal { rows } => rows.iter().flatten().any(scalar_can_fail),
         BoundKind::Let { value, body } => bound_can_fail(value) || bound_can_fail(body),
         BoundKind::Project { input, .. }

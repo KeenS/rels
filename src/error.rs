@@ -66,7 +66,7 @@ pub enum ConstraintKind {
     Key,
     /// Inclusion dependency.
     Inclusion,
-    /// Stored boolean database constraint. Not evaluated in v1.
+    /// Stored boolean database constraint.
     Database,
 }
 

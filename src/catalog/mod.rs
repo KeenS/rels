@@ -8,6 +8,8 @@ mod ddl;
 mod layout;
 mod mutate;
 
+#[cfg_attr(not(test), allow(unused_imports))]
+pub(crate) use bootstrap::catalog_replace_row;
 pub(crate) use bootstrap::{bootstrap, catalog_rows};
 pub(crate) use ddl::execute_statement;
 pub(crate) use ddl::load_snapshot;

@@ -5,6 +5,9 @@
 //! compares raw bytes. A sum key leads with a fixed-width variant ordinal and omits the
 //! type id. Index keys are capped at [`crate::limits::MAX_ENCODED_KEY`] by the tree; this
 //! module does not, because a hash key uses the same bytes.
+//!
+//! Tag 10 is a nested relation's root page. [`decode_tuple`] rejects it. The spill path
+//! resolves it with the pager. Keys stay the inline encoding.
 
 use crate::error::{Error, ErrorKind, LimitKind, Result};
 use crate::limits::{MAX_ATTRIBUTES, MAX_TUPLE_BYTES, MAX_VALUE_NESTING};
@@ -19,6 +22,8 @@ const TAG_TUPLE: u8 = 6;
 const TAG_RELATION: u8 = 7;
 const TAG_NOMINAL: u8 = 8;
 const TAG_SUM: u8 = 9;
+/// A relation stored in its own tree. The next `u32` is that tree's root page.
+pub(crate) const TAG_REL_REF: u8 = 10;
 
 const REL_START: u8 = 0x01;
 const REL_END: u8 = 0x00;
@@ -126,28 +131,93 @@ pub(crate) fn fits(layout: &Layout, value: &Value) -> bool {
     }
 }
 
-/// Leaf payload. No leading tag. Fails above 64 KiB or nesting 5.
+/// Leaf payload. No leading tag. Fails above 1 MiB or nesting 5.
+///
+/// Nested relations are inline. A stored tuple that does not fit spills them
+/// through [`encode_tuple_at`].
 pub(crate) fn encode_tuple(tuple: &Tuple) -> Result<Vec<u8>> {
-    let mut buf = Buf::new();
     let depth = deepen(0)?;
-    write_tuple_image(&mut buf, tuple, depth)?;
+    encode_tuple_at(tuple, depth, &mut |_, _| Ok(None))
+}
+
+/// Leaf payload whose values sit at `depth`.
+///
+/// `spill` sees each relation after that relation has taken a nesting level.
+/// `Ok(None)` writes the relation inline. `Ok(Some(root))` writes [`TAG_REL_REF`]
+/// and that root. `depth` is the parent depth of this tuple's values.
+pub(crate) fn encode_tuple_at<F>(tuple: &Tuple, depth: u32, spill: &mut F) -> Result<Vec<u8>>
+where
+    F: FnMut(&RelationValue, u32) -> Result<Option<u32>>,
+{
+    let mut buf = Buf::new();
+    write_tuple_image(&mut buf, tuple, depth, spill)?;
     Ok(buf.bytes)
 }
 
+/// Depth of a stored tuple's values. Nested spill starts from the relation's own depth.
+pub(crate) fn stored_tuple_depth() -> Result<u32> {
+    deepen(0)
+}
+
 /// Decode a leaf payload. `columns` are the heading's layouts in ordinal order.
+///
+/// A relation reference is rejected. The spill path passes a [`RelLoader`].
 pub(crate) fn decode_tuple(bytes: &[u8], columns: &[Layout]) -> Result<Tuple> {
+    decode_tuple_with(bytes, columns, &mut RejectRefs)
+}
+
+pub(crate) fn decode_tuple_with<L: RelLoader>(
+    bytes: &[u8],
+    columns: &[Layout],
+    loader: &mut L,
+) -> Result<Tuple> {
+    let depth = stored_tuple_depth()?;
+    decode_tuple_at(bytes, columns, depth, loader)
+}
+
+/// Decode a tuple image whose values sit at `depth`.
+pub(crate) fn decode_tuple_at<L: RelLoader>(
+    bytes: &[u8],
+    columns: &[Layout],
+    depth: u32,
+    loader: &mut L,
+) -> Result<Tuple> {
     check_budget(bytes.len())?;
     let mut reader = Reader::new(bytes);
-    let depth = deepen(0)?;
-    let tuple = decode_tuple_image(&mut reader, columns, depth)?;
+    let tuple = decode_tuple_image(&mut reader, columns, depth, loader)?;
     reader.finish()?;
     Ok(tuple)
+}
+
+/// Resolves [`TAG_REL_REF`] into the relation's tuples. The tuples are not sorted.
+pub(crate) trait RelLoader {
+    /// When false, a relation reference is a bad tag and [`Self::load_relation`] is not called.
+    const RESOLVE: bool;
+
+    /// Tuples stored under `root`. `depth` is that relation's nesting level.
+    fn load_relation(&mut self, root: u32, columns: &[Layout], depth: u32) -> Result<Vec<Tuple>>;
+}
+
+/// Pure decode. Relation references stay a tag mismatch.
+pub(crate) struct RejectRefs;
+
+impl RelLoader for RejectRefs {
+    const RESOLVE: bool = false;
+
+    fn load_relation(
+        &mut self,
+        _root: u32,
+        _columns: &[Layout],
+        _depth: u32,
+    ) -> Result<Vec<Tuple>> {
+        Err(bad_tag(TAG_REL_REF))
+    }
 }
 
 /// Tagged encoding of one value, including a tuple or a relation.
 pub(crate) fn encode_value(value: &Value) -> Result<Vec<u8>> {
     let mut buf = Buf::new();
-    write_value(&mut buf, value, 0)?;
+    write_value(&mut buf, value, 0, &mut |_, _| Ok(None))?;
     Ok(buf.bytes)
 }
 
@@ -155,7 +225,7 @@ pub(crate) fn encode_value(value: &Value) -> Result<Vec<u8>> {
 pub(crate) fn decode_value(bytes: &[u8], layout: &Layout) -> Result<Value> {
     check_budget(bytes.len())?;
     let mut reader = Reader::new(bytes);
-    let value = read_value(&mut reader, layout, 0)?;
+    let value = read_value(&mut reader, layout, 0, &mut RejectRefs)?;
     reader.finish()?;
     Ok(value)
 }
@@ -186,7 +256,10 @@ pub(crate) fn decode_tuple_key(bytes: &[u8], columns: &[Layout]) -> Result<Vec<V
     Ok(values)
 }
 
-fn write_value(buf: &mut Buf, value: &Value, parent: u32) -> Result<()> {
+fn write_value<F>(buf: &mut Buf, value: &Value, parent: u32, spill: &mut F) -> Result<()>
+where
+    F: FnMut(&RelationValue, u32) -> Result<Option<u32>>,
+{
     match value {
         Value::Bool(value) => {
             check_here(parent)?;
@@ -217,17 +290,22 @@ fn write_value(buf: &mut Buf, value: &Value, parent: u32) -> Result<()> {
             check_here(parent)?;
             buf.u8(TAG_NOMINAL)?;
             buf.u32(*type_id)?;
-            write_value(buf, rep, parent)?;
+            write_value(buf, rep, parent, spill)?;
         }
         Value::Tuple(tuple) => {
             let depth = deepen(parent)?;
             buf.u8(TAG_TUPLE)?;
-            write_tuple_image(buf, tuple, depth)?;
+            write_tuple_image(buf, tuple, depth, spill)?;
         }
         Value::Relation(relation) => {
             let depth = deepen(parent)?;
-            buf.u8(TAG_RELATION)?;
-            write_relation(buf, relation, depth)?;
+            if let Some(root) = spill(relation, depth)? {
+                buf.u8(TAG_REL_REF)?;
+                buf.u32(root)?;
+            } else {
+                buf.u8(TAG_RELATION)?;
+                write_relation(buf, relation, depth, spill)?;
+            }
         }
         Value::Sum {
             type_id,
@@ -246,14 +324,17 @@ fn write_value(buf: &mut Buf, value: &Value, parent: u32) -> Result<()> {
             })?;
             buf.u16(count)?;
             for field in fields.iter() {
-                write_value(buf, field, depth)?;
+                write_value(buf, field, depth, spill)?;
             }
         }
     }
     Ok(())
 }
 
-fn write_tuple_image(buf: &mut Buf, tuple: &Tuple, depth: u32) -> Result<()> {
+fn write_tuple_image<F>(buf: &mut Buf, tuple: &Tuple, depth: u32, spill: &mut F) -> Result<()>
+where
+    F: FnMut(&RelationValue, u32) -> Result<Option<u32>>,
+{
     if tuple.len() > MAX_ATTRIBUTES {
         return Err(too_wide(tuple.len()));
     }
@@ -265,19 +346,27 @@ fn write_tuple_image(buf: &mut Buf, tuple: &Tuple, depth: u32) -> Result<()> {
     })?;
     buf.u16(count)?;
     for value in tuple.values() {
-        write_value(buf, value, depth)?;
+        write_value(buf, value, depth, spill)?;
     }
     Ok(())
 }
 
-fn write_relation(buf: &mut Buf, relation: &RelationValue, depth: u32) -> Result<()> {
+fn write_relation<F>(
+    buf: &mut Buf,
+    relation: &RelationValue,
+    depth: u32,
+    spill: &mut F,
+) -> Result<()>
+where
+    F: FnMut(&RelationValue, u32) -> Result<Option<u32>>,
+{
     let mark = buf.bytes.len();
     buf.u32(0)?;
     buf.u32(0)?;
     let start = buf.bytes.len();
     let mut count = 0u32;
     for tuple in relation.iter() {
-        write_tuple_image(buf, tuple, depth)?;
+        write_tuple_image(buf, tuple, depth, spill)?;
         count = count.checked_add(1).ok_or_else(|| {
             Error::new(
                 ErrorKind::Internal("relation cardinality"),
@@ -302,8 +391,16 @@ fn write_bytes(buf: &mut Buf, bytes: &[u8]) -> Result<()> {
     buf.bytes_slice(bytes)
 }
 
-fn read_value(reader: &mut Reader<'_>, layout: &Layout, parent: u32) -> Result<Value> {
+fn read_value<L: RelLoader>(
+    reader: &mut Reader<'_>,
+    layout: &Layout,
+    parent: u32,
+    loader: &mut L,
+) -> Result<Value> {
     let tag = reader.u8()?;
+    if tag == TAG_REL_REF {
+        return read_rel_ref(reader, layout, parent, loader);
+    }
     if tag != tag_of(layout) {
         return Err(bad_tag(tag));
     }
@@ -338,7 +435,7 @@ fn read_value(reader: &mut Reader<'_>, layout: &Layout, parent: u32) -> Result<V
             if found != *type_id {
                 return Err(corrupt("nominal type id does not match the layout"));
             }
-            let rep = read_value(reader, rep, parent)?;
+            let rep = read_value(reader, rep, parent, loader)?;
             Ok(Value::Nominal {
                 type_id: found,
                 rep: Box::new(rep),
@@ -346,7 +443,7 @@ fn read_value(reader: &mut Reader<'_>, layout: &Layout, parent: u32) -> Result<V
         }
         Layout::Tuple(columns) => {
             let depth = deepen(parent)?;
-            let tuple = decode_tuple_image(reader, columns, depth)?;
+            let tuple = decode_tuple_image(reader, columns, depth, loader)?;
             Ok(Value::Tuple(tuple))
         }
         Layout::Relation { heading, columns } => {
@@ -357,10 +454,8 @@ fn read_value(reader: &mut Reader<'_>, layout: &Layout, parent: u32) -> Result<V
                     "heading width does not match the column layouts",
                 ));
             }
-            let tuples = read_relation(reader, columns, depth)?;
-            RelationValue::try_new(heading.clone(), tuples)
-                .map(Value::Relation)
-                .map_err(|_| corrupt("relation tuple width"))
+            let tuples = read_relation(reader, columns, depth, loader)?;
+            relation_value(heading, tuples)
         }
         Layout::Sum { type_id, variants } => {
             let depth = deepen(parent)?;
@@ -384,7 +479,7 @@ fn read_value(reader: &mut Reader<'_>, layout: &Layout, parent: u32) -> Result<V
             }
             let mut fields = Vec::with_capacity(count);
             for field in fields_layout {
-                fields.push(read_value(reader, field, depth)?);
+                fields.push(read_value(reader, field, depth, loader)?);
             }
             Ok(Value::Sum {
                 type_id: found,
@@ -395,7 +490,49 @@ fn read_value(reader: &mut Reader<'_>, layout: &Layout, parent: u32) -> Result<V
     }
 }
 
-fn decode_tuple_image(reader: &mut Reader<'_>, columns: &[Layout], depth: u32) -> Result<Tuple> {
+fn read_rel_ref<L: RelLoader>(
+    reader: &mut Reader<'_>,
+    layout: &Layout,
+    parent: u32,
+    loader: &mut L,
+) -> Result<Value> {
+    let Layout::Relation { heading, columns } = layout else {
+        return Err(bad_tag(TAG_REL_REF));
+    };
+    if !L::RESOLVE {
+        return Err(bad_tag(TAG_REL_REF));
+    }
+    if heading.len() != columns.len() {
+        return Err(Error::new(
+            ErrorKind::Internal("relation layout"),
+            "heading width does not match the column layouts",
+        ));
+    }
+    let depth = deepen(parent)?;
+    let root = reader.u32()?;
+    if root == 0 {
+        return Err(corrupt("relation tree root is zero"));
+    }
+    let tuples = loader.load_relation(root, columns, depth)?;
+    relation_value(heading, tuples)
+}
+
+fn relation_value(heading: &Heading, tuples: Vec<Tuple>) -> Result<Value> {
+    let len = tuples.len();
+    let relation = RelationValue::try_new(heading.clone(), tuples)
+        .map_err(|_| corrupt("relation tuple width"))?;
+    if relation.len() != len {
+        return Err(corrupt("relation is not a sorted set"));
+    }
+    Ok(Value::Relation(relation))
+}
+
+fn decode_tuple_image<L: RelLoader>(
+    reader: &mut Reader<'_>,
+    columns: &[Layout],
+    depth: u32,
+    loader: &mut L,
+) -> Result<Tuple> {
     let count = usize::from(reader.u16()?);
     if count > MAX_ATTRIBUTES {
         return Err(corrupt("tuple is wider than 64 attributes"));
@@ -405,12 +542,17 @@ fn decode_tuple_image(reader: &mut Reader<'_>, columns: &[Layout], depth: u32) -
     }
     let mut values = Vec::with_capacity(count);
     for column in columns {
-        values.push(read_value(reader, column, depth)?);
+        values.push(read_value(reader, column, depth, loader)?);
     }
     Ok(Tuple::new(values))
 }
 
-fn read_relation(reader: &mut Reader<'_>, columns: &[Layout], depth: u32) -> Result<Vec<Tuple>> {
+fn read_relation<L: RelLoader>(
+    reader: &mut Reader<'_>,
+    columns: &[Layout],
+    depth: u32,
+    loader: &mut L,
+) -> Result<Vec<Tuple>> {
     let nbytes =
         usize::try_from(reader.u32()?).map_err(|_| corrupt("relation length does not fit"))?;
     let ntuples =
@@ -427,7 +569,7 @@ fn read_relation(reader: &mut Reader<'_>, columns: &[Layout], depth: u32) -> Res
     let mut tuples = Vec::with_capacity(ntuples);
     let mut previous: Option<Tuple> = None;
     for _ in 0..ntuples {
-        let tuple = decode_tuple_image(&mut inner, columns, depth)?;
+        let tuple = decode_tuple_image(&mut inner, columns, depth, loader)?;
         if previous.as_ref().is_some_and(|prev| tuple <= *prev) {
             return Err(corrupt("relation is not a sorted set"));
         }
@@ -436,6 +578,166 @@ fn read_relation(reader: &mut Reader<'_>, columns: &[Layout], depth: u32) -> Res
     }
     inner.finish()?;
     Ok(tuples)
+}
+
+/// Relation roots stored in this tuple image, in walk order.
+///
+/// Each entry is `(root, columns of that relation)`. Nested references inside a
+/// referenced tree are not followed; the caller scans that tree.
+pub(crate) fn collect_rel_refs(
+    bytes: &[u8],
+    columns: &[Layout],
+    out: &mut Vec<(u32, Vec<Layout>)>,
+) -> Result<()> {
+    check_budget(bytes.len())?;
+    let mut reader = Reader::new(bytes);
+    let depth = stored_tuple_depth()?;
+    collect_tuple(&mut reader, columns, depth, out)?;
+    reader.finish()?;
+    Ok(())
+}
+
+fn collect_tuple(
+    reader: &mut Reader<'_>,
+    columns: &[Layout],
+    depth: u32,
+    out: &mut Vec<(u32, Vec<Layout>)>,
+) -> Result<()> {
+    let count = usize::from(reader.u16()?);
+    if count > MAX_ATTRIBUTES {
+        return Err(corrupt("tuple is wider than 64 attributes"));
+    }
+    if count != columns.len() {
+        return Err(corrupt("tuple width does not match the layout"));
+    }
+    for column in columns {
+        collect_value(reader, column, depth, out)?;
+    }
+    Ok(())
+}
+
+fn collect_value(
+    reader: &mut Reader<'_>,
+    layout: &Layout,
+    parent: u32,
+    out: &mut Vec<(u32, Vec<Layout>)>,
+) -> Result<()> {
+    let tag = reader.u8()?;
+    if tag == TAG_REL_REF {
+        let Layout::Relation { heading, columns } = layout else {
+            return Err(bad_tag(tag));
+        };
+        if heading.len() != columns.len() {
+            return Err(Error::new(
+                ErrorKind::Internal("relation layout"),
+                "heading width does not match the column layouts",
+            ));
+        }
+        let _depth = deepen(parent)?;
+        let root = reader.u32()?;
+        if root == 0 {
+            return Err(corrupt("relation tree root is zero"));
+        }
+        out.push((root, columns.clone()));
+        return Ok(());
+    }
+    if tag != tag_of(layout) {
+        return Err(bad_tag(tag));
+    }
+    match layout {
+        Layout::Bool => {
+            check_here(parent)?;
+            read_bool(reader)?;
+        }
+        Layout::Int => {
+            check_here(parent)?;
+            reader.i64()?;
+        }
+        Layout::Text => {
+            check_here(parent)?;
+            read_len_bytes(reader)?;
+        }
+        Layout::Bytes => {
+            check_here(parent)?;
+            read_len_bytes(reader)?;
+        }
+        Layout::Dec { .. } => {
+            check_here(parent)?;
+            reader.i128()?;
+        }
+        Layout::Nominal { type_id, rep } => {
+            check_here(parent)?;
+            let found = reader.u32()?;
+            if found != *type_id {
+                return Err(corrupt("nominal type id does not match the layout"));
+            }
+            collect_value(reader, rep, parent, out)?;
+        }
+        Layout::Tuple(columns) => {
+            let depth = deepen(parent)?;
+            collect_tuple(reader, columns, depth, out)?;
+        }
+        Layout::Relation { heading, columns } => {
+            let depth = deepen(parent)?;
+            if heading.len() != columns.len() {
+                return Err(Error::new(
+                    ErrorKind::Internal("relation layout"),
+                    "heading width does not match the column layouts",
+                ));
+            }
+            collect_relation(reader, columns, depth, out)?;
+        }
+        Layout::Sum { type_id, variants } => {
+            let depth = deepen(parent)?;
+            let found = reader.u32()?;
+            if found != *type_id {
+                return Err(corrupt("sum type id does not match the layout"));
+            }
+            let variant_ord = reader.u32()?;
+            let declared = usize::try_from(variant_ord)
+                .ok()
+                .and_then(|index| variants.get(index));
+            let Some(fields_layout) = declared else {
+                return Err(corrupt("variant ordinal is outside the layout"));
+            };
+            let count = usize::from(reader.u16()?);
+            if count != fields_layout.len() {
+                return Err(corrupt("sum field count does not match the layout"));
+            }
+            if count > reader.remaining() {
+                return Err(corrupt("truncated value"));
+            }
+            for field in fields_layout {
+                collect_value(reader, field, depth, out)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn collect_relation(
+    reader: &mut Reader<'_>,
+    columns: &[Layout],
+    depth: u32,
+    out: &mut Vec<(u32, Vec<Layout>)>,
+) -> Result<()> {
+    let nbytes =
+        usize::try_from(reader.u32()?).map_err(|_| corrupt("relation length does not fit"))?;
+    let ntuples =
+        usize::try_from(reader.u32()?).map_err(|_| corrupt("relation count does not fit"))?;
+    if nbytes > reader.remaining() {
+        return Err(corrupt("truncated value"));
+    }
+    if ntuples > 0 && nbytes / 2 < ntuples {
+        return Err(corrupt("relation declares more tuples than its bytes hold"));
+    }
+    let window = reader.take(nbytes)?;
+    let mut inner = Reader::new(window);
+    for _ in 0..ntuples {
+        collect_tuple(&mut inner, columns, depth, out)?;
+    }
+    inner.finish()?;
+    Ok(())
 }
 
 fn read_bool(reader: &mut Reader<'_>) -> Result<bool> {
@@ -1303,8 +1605,9 @@ mod tests {
     }
 
     #[test]
-    fn a_tuple_past_64_kib_is_too_large_and_the_boundary_fits() {
-        let payload = 65529;
+    fn a_tuple_past_one_mib_is_too_large_and_the_boundary_fits() {
+        // u16 width, text tag, u32 length.
+        let payload = MAX_TUPLE_BYTES - 7;
         let fitting = Tuple::new([Value::Text("a".repeat(payload))]);
         let image = encode_tuple(&fitting).expect("boundary");
         assert_eq!(image.len(), MAX_TUPLE_BYTES);
@@ -1317,9 +1620,10 @@ mod tests {
             }
         );
 
-        let mut huge = vec![TAG_TEXT, 0x70, 0x11, 0x01, 0x00];
-        huge.extend(std::iter::repeat_n(b'a', 70_000));
-        let err = decode_value(&huge, &Layout::Text).expect_err("70kib");
+        let claimed = u32::try_from(MAX_TUPLE_BYTES + 1).expect("cap");
+        let mut huge = vec![TAG_TEXT];
+        huge.extend_from_slice(&claimed.to_le_bytes());
+        let err = decode_value(&huge, &Layout::Text).expect_err("over cap");
         assert!(matches!(err.kind, ErrorKind::TupleTooLarge { bytes } if bytes > MAX_TUPLE_BYTES));
     }
 
@@ -1341,11 +1645,16 @@ mod tests {
             decode_value(&[TAG_TEXT, 1, 0, 0, 0, 0xFF], &Layout::Text).expect_err("utf8"),
             ErrorKind::Corruption { page_id: None },
         );
+        let claimed = u32::try_from(MAX_TUPLE_BYTES + 1).expect("cap");
+        let mut over = vec![TAG_TEXT];
+        over.extend_from_slice(&claimed.to_le_bytes());
         assert_eq!(
-            decode_value(&[TAG_TEXT, 0x70, 0x11, 0x01, 0x00], &Layout::Text)
+            decode_value(&over, &Layout::Text)
                 .expect_err("claimed")
                 .kind,
-            ErrorKind::TupleTooLarge { bytes: 70_000 }
+            ErrorKind::TupleTooLarge {
+                bytes: MAX_TUPLE_BYTES + 1
+            }
         );
         assert_kind(
             decode_value(&[TAG_TEXT, 8, 0, 0, 0, b'a'], &Layout::Text).expect_err("short text"),
@@ -1357,6 +1666,16 @@ mod tests {
         );
         assert_kind(
             decode_value(&[10], &Layout::Int).expect_err("unknown"),
+            ErrorKind::Corruption { page_id: None },
+        );
+        let mut referenced = vec![1, 0, TAG_REL_REF];
+        referenced.extend_from_slice(&7u32.to_le_bytes());
+        let relation = Layout::Relation {
+            heading: heading(vec![("n", named("Int"))]),
+            columns: vec![Layout::Int],
+        };
+        assert_kind(
+            decode_tuple(&referenced, &[relation]).expect_err("relation reference"),
             ErrorKind::Corruption { page_id: None },
         );
         let mut trailed = encode_value(&Value::Int(1)).expect("int");

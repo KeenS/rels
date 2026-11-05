@@ -20,13 +20,11 @@ An identifier matches `[A-Za-z_][A-Za-z0-9_]*`, is at most 64 bytes, and is not 
 
 `sys` is reserved. `sys.Relations` is one name. The qualifier is case-insensitive and is stored as lowercase `sys`. A user name that starts with `sys.` is rejected.
 
-Integer literals are unsigned and have to fit in `i64`. Unary minus is the negative form. `i64::MIN` is `-9223372036854775807 - 1`. Text literals use double quotes and cannot contain a raw newline. Escapes are `\\`, `\"`, `\n`, `\r`, `\t`, and `\u{hex}` with 1 to 6 hex digits, producing one Unicode scalar. Bytes literals are `X'` or `x'` plus an even number of hex digits and a closing `'`.
-
-There is no decimal literal.
+Integer literals are unsigned and have to fit in `i64`. Unary minus is the negative form. `i64::MIN` is `-9223372036854775807 - 1`. A decimal literal is `digits.digits`, with at least one digit on each side of the point. `1.` is an integer and a dot. The scale is the number of fraction digits. The precision is the wider of that scale and the digit count of the unscaled integer, and it has to be 1 through 38. More than 38 digits is a parse error. Text literals use double quotes and cannot contain a raw newline. Escapes are `\\`, `\"`, `\n`, `\r`, `\t`, and `\u{hex}` with 1 to 6 hex digits, producing one Unicode scalar. Bytes literals are `X'` or `x'` plus an even number of hex digits and a closing `'`.
 
 ### Keywords
 
-`ALL`, `AND`, `AS`, `BOOL`, `BUT`, `BY`, `BYTES`, `CASE`, `CAST`, `CHECK`, `CONSTRAINT`, `COUNT`, `DATABASE`, `DEC`, `DELETE`, `DISTINCT`, `DROP`, `ELSE`, `END`, `EQ`, `EXISTS`, `EXPLAIN`, `EXTEND`, `FALSE`, `GROUP`, `IF`, `INDEX`, `INSERT`, `INT`, `INTERSECT`, `IS`, `JOIN`, `KEY`, `MATCHING`, `MAX`, `MIN`, `MINUS`, `NE`, `NOT`, `ON`, `OR`, `POSSREP`, `RELATION`, `RENAME`, `SET`, `SORT`, `SUBSET`, `SUBSET_OF`, `SUM`, `SUMMARIZE`, `SUPERSET`, `SUPERSET_OF`, `SYS`, `TABLE_DEE`, `TABLE_DUM`, `TEXT`, `THE`, `THEN`, `TIMES`, `TO`, `TOP`, `TRUE`, `TUPLE`, `TYPE`, `UNGROUP`, `UNION`, `UNWRAP`, `UPDATE`, `USER_VERSION`, `VIEW`, `WHEN`, `WHERE`, `WITH`, `WRAP`.
+`ALL`, `AND`, `AS`, `BOOL`, `BUT`, `BY`, `BYTES`, `CASE`, `CAST`, `CHECK`, `CONSTRAINT`, `COUNT`, `DATABASE`, `DEC`, `DELETE`, `DISTINCT`, `DROP`, `ELSE`, `END`, `EQ`, `EXISTS`, `EXPLAIN`, `EXTEND`, `FALSE`, `GROUP`, `IF`, `INDEX`, `INSERT`, `INT`, `INTERSECT`, `IS`, `JOIN`, `KEY`, `MATCHING`, `MAX`, `MIN`, `MINUS`, `NE`, `NOT`, `ON`, `OR`, `POSSREP`, `RELATION`, `RENAME`, `SET`, `SORT`, `STARTS_WITH`, `SUBSET`, `SUBSET_OF`, `SUM`, `SUMMARIZE`, `SUPERSET`, `SUPERSET_OF`, `SYS`, `TABLE_DEE`, `TABLE_DUM`, `TEXT`, `THE`, `THEN`, `TIMES`, `TO`, `TOP`, `TRUE`, `TUPLE`, `TYPE`, `UNGROUP`, `UNION`, `UNWRAP`, `UPDATE`, `USER_VERSION`, `VIEW`, `WHEN`, `WHERE`, `WITH`, `WRAP`.
 
 ## Grammar
 
@@ -88,7 +86,7 @@ postfix_tail   := "WHERE" bool_expr
                 | "WRAP" "{" attr_list "}" "AS" ident
                 | "UNWRAP" ident
                 | "TOP" scalar [ "TO" scalar ] "BY" "{" attr_list "}" [ "AS" ident ]
-primary        := name | "TABLE_DEE" | "TABLE_DUM"
+primary        := name | "TABLE_DEE" | "TABLE_DUM" | "TUPLE"
                 | "RELATION" heading "{" [ tuple ("," tuple)* ] "}"
                 | "RELATION" "{" tuple ("," tuple)* "}"
                 | "(" rel_expr ")"
@@ -108,6 +106,7 @@ bool_atom      := "(" bool_expr ")"
                 | "CASE" scalar bool_arm+ "END"
                 | rel_expr rel_cmp_op rel_expr
                 | scalar "IS" ident [ type_args ] "::" ident
+                | scalar "STARTS_WITH" scalar
                 | scalar cmp_op scalar
 bool_arm       := "WHEN" pat [ "IF" bool_expr ] "THEN" bool_expr
 cmp_op         := "=" | "<>" | "<" | "<=" | ">" | ">="
@@ -126,7 +125,9 @@ scalar_primary := "CASE" scalar case_arm+ "END"
                 | "(" scalar ")"
                 | "$" pos_int
                 | ":" ident
-                | "TRUE" | "FALSE" | int | text | bytes
+                | "TRUE" | "FALSE" | int | decimal | text | bytes
+                | "TUPLE" "{" [ field_init ("," field_init)* ] "}"
+                | relation_scalar
                 | construct
                 | ident [ "." ident ]
                 | ident "(" scalar ")"
@@ -143,7 +144,11 @@ type_ref       := ident [ type_args ]
                 | "RELATION" "{" attr ("," attr)* "}"
                 | "TUPLE" "{" attr ("," attr)* "}"
 pos_int        := a decimal integer from 1 upward
+decimal        := digits "." digits
+relation_scalar := a relation expression in scalar position
 ```
+
+`relation_scalar` is a relation expression whose first token is `TABLE_DEE`, `TABLE_DUM`, `RELATION`, `WITH`, or `SUMMARIZE`, a name that continues as a relation, a bare `TUPLE`, or a parenthesized relation expression. Bare `TUPLE` is the current tuple as a one-tuple relation. `TUPLE` followed by `{` is the tuple literal. A tuple literal's fields are scalars, so a field may itself be a tuple or a relation.
 
 The `=` / `<>` choice is made from tokens, before the catalog is consulted:
 
@@ -162,7 +167,7 @@ Precedence, tightest first:
 | Boolean | `NOT`, then `AND`, then `OR` |
 | Relation | postfix (`WHERE`, project, `RENAME`, `EXTEND`, `GROUP`, `UNGROUP`, `WRAP`, `UNWRAP`, `TOP`), then `JOIN` `TIMES` `MATCHING` `NOT MATCHING`, then `UNION` `INTERSECT` `MINUS`, and `WITH` around that |
 
-`a || b + c` is `a || (b + c)`. Comparisons do not associate: chain them with `AND`. Postfix binds to one primary, so `S WHERE a = 1 UNION S WHERE b = 2` is `(S WHERE a = 1) UNION (S WHERE b = 2)`.
+`a || b + c` is `a || (b + c)`. Comparisons and `STARTS_WITH` do not associate: chain them with `AND`. Postfix binds to one primary, so `S WHERE a = 1 UNION S WHERE b = 2` is `(S WHERE a = 1) UNION (S WHERE b = 2)`.
 
 ## Types
 
@@ -170,7 +175,7 @@ Built-in scalar types are `BOOL`, `INT` (`i64`), `TEXT` (UTF-8), `BYTES`, and `D
 
 Headings are sets of `(name, type)` pairs. Two attributes in one heading cannot share a name. A heading has at most 64 attributes. A name has at most 64 bytes. Equality of headings ignores order.
 
-`RELATION { ... }` and `TUPLE { ... }` are anonymous types and are legal attribute types. Nested tuple, relation, and sum values are stored in the tuple, up to 4 levels and 64 KiB. Depth 5 is `Limits(Depth)`. There is no second per-attribute cap. No index reaches inside a nested value.
+`RELATION { ... }` and `TUPLE { ... }` are anonymous types and are legal attribute types. Nested tuple, relation, and sum values go up to 4 levels. Depth 5 is `Limits(Depth)`. An inline tuple is at most 1 MiB. There is no second per-attribute cap. No index reaches inside a nested value. A nested relation whose inline encoding would pass 1 MiB is stored in its own tree; the parent tuple keeps that tree's root. A decoder without the pager rejects that reference. A non-relation value past 1 MiB is `TupleTooLarge`.
 
 There is no implicit cast. `CAST(expr AS T)` is exact between `INT` and `DEC`: a fractional `DEC` does not become an `INT`. `CAST` to a possrep runs that possrep's selector. `CAST` does not convert a sum to its payload.
 
@@ -257,6 +262,7 @@ No implicit casts. Overflow, division by zero, and inexact `DEC` division are `A
 | `/` | `INT` truncates toward zero. `DEC` requires equal precision and scale, and an exact quotient at the left scale |
 | `\|\|` | `TEXT × TEXT → TEXT`. A result that does not fit in the tuple budget is `TupleTooLarge` |
 | comparisons | Both sides the same type. Result `BOOL` |
+| `STARTS_WITH` | Both sides `TEXT`, or both `BYTES`. True when the left bytes begin with the right bytes. An empty prefix is true when the left side cannot fail |
 | `IF` | The condition is `BOOL`. Both branches have the same type. Only the chosen branch is evaluated |
 | `AND` `OR` | Only the side that can change the result is evaluated |
 | `COUNT()` | `INT`, including 0 on an empty grand group |
@@ -272,7 +278,7 @@ An empty relation's `EXTEND` does not evaluate the expressions. A non-empty inpu
 
 `TABLE_DEE` has heading `{}` and one tuple. `TABLE_DUM` has heading `{}` and no tuples. `r JOIN TABLE_DEE` is `r`. `r JOIN TABLE_DUM` is the empty relation of `r`'s heading. Projecting every attribute away yields `TABLE_DEE` when the input is non-empty and `TABLE_DUM` when it is empty.
 
-A relation literal `RELATION { TUPLE { ... }, ... }` infers the heading from the first tuple and needs at least one tuple. Later tuples match that heading. `RELATION { a INT, b TEXT } { }` is the explicit-heading form and may be empty. The value is a set. Fields of a tuple literal are scalars. There is no literal for a nested tuple or a nested relation. Build those with `WRAP` and `GROUP`.
+A relation literal `RELATION { TUPLE { ... }, ... }` infers the heading from the first tuple and needs at least one tuple. Later tuples match that heading. `RELATION { a INT, b TEXT } { }` is the explicit-heading form and may be empty. The value is a set. A tuple literal is `TUPLE { name expr, … }`, and `TUPLE { }` is the empty tuple. A field expression may be a nested tuple or a nested relation. `WRAP` and `GROUP` still build those values from flat attributes.
 
 | Operator | Heading | Rows |
 | --- | --- | --- |
@@ -283,7 +289,7 @@ A relation literal `RELATION { TUPLE { ... }, ... }` infers the heading from the
 | `EXTEND { n := expr }` | The input, then the new names | One output tuple per input tuple. New names do not see each other |
 | `JOIN` | Left attributes, then right-only attributes | Natural join on the shared names. Shared types have to match |
 | `TIMES` | Left, then right | Cartesian product. A shared name is a type error |
-| `MATCHING` | The left input | Left tuples that join at least once |
+| `MATCHING` | The left input | Left tuples that join at least once. `MATCHING TUPLE` joins to the current tuple |
 | `NOT MATCHING` | The left input | Left tuples that join never |
 | `UNION` | The left input | Set union. Headings equal |
 | `MINUS` | The left input | Set difference. Headings equal |
@@ -303,7 +309,7 @@ Join attributes keep the left attribute's slot. Disjoint `JOIN` is a Cartesian p
 
 `SUM`, `MIN`, `MAX`, `AND`, and `OR` on the single group of an empty input are arithmetic errors. `COUNT()` of that group is 0. Aggregates see the pre-summarize tuple.
 
-A qualified attribute such as `SP.sno` is parsed and rejected. The message says to use `MATCHING`. `EXISTS` of a relation that reads an outer tuple is rejected the same way. Uncorrelated `EXISTS (r)` is true when `r` is non-empty.
+A qualified attribute such as `SP.sno` is parsed and rejected (`qualified attribute is not implemented`). A name that exists only on an outer tuple is rejected with `correlation is not implemented`. Bare `TUPLE` is legal in an `EXTEND` value, a `WHERE` condition, and an aggregate argument, and it is a type error when no tuple is in scope. `SP MATCHING TUPLE` keeps the shipments that share names with the current supplier. A supplier with no shipments gets the empty relation and stays in the result. One `EXTEND` item that does not read `TUPLE` is computed once. Uncorrelated `EXISTS (r)` is true when `r` is non-empty. `EXISTS (SP MATCHING TUPLE)` is true when that image has a tuple.
 
 Recursive `WITH` does not parse. A recursive view is a type error. View inlining deeper than 16 is `Limits(PlanNodes)`.
 
@@ -373,8 +379,8 @@ Any other `name := expr` builds a new tree and swaps it in when the keys hold. `
 | --- | --- |
 | Selector and `CAST` | The possrep or sum constraint. Kind `Type` |
 | While applying a write | Candidate keys and unique indexes. The error carries at most 16 offending tuples |
-| After every arm of the statement is installed | Inclusion, against the post-statement database. A false inclusion restores the statement. Kind `Inclusion` |
-| `CHECK DATABASE` | Structural faults, `sequential inclusion`, and `low fanout`. Not a proof that a predicate holds |
+| After every arm of the statement is installed, and when the constraint is created | Inclusion and every other stored predicate, against the post-statement database. A false predicate restores the statement. Kind `Inclusion` or `Database` |
+| `CHECK DATABASE` | Structural faults, `sequential inclusion`, `low fanout`, and a false general predicate (`kind = "constraint"`) |
 
 An inclusion that is checked has this shape, after views are inlined. Each side is a base relation, a projection of one, or a rename of one:
 
@@ -384,7 +390,7 @@ An inclusion that is checked has this shape, after views are inlined. Each side 
 (R RENAME { a AS c } { c }) SUBSET_OF (S { c })
 ```
 
-`SUBSET`, `SUPERSET`, `EQ`, `NE`, a `WHERE`, a join, or any other operator on a side is stored and is not evaluated. A constraint that is not an inclusion is stored and is not evaluated. `ConstraintKind::Database` is that unevaluated case. Creating a constraint does not scan the rows already stored. The next write checks inclusion. A constraint added over data that already violates it succeeds; the following write fails and leaves the old tuples.
+`SUBSET`, `SUPERSET`, `EQ`, `NE`, a `WHERE`, a join, or any other operator is evaluated with the inclusions. Kind `Database` is that predicate. Creating a constraint scans the rows already stored. A false result restores the statement, so a constraint added over data that already violates it is not stored.
 
 The inclusion probe uses an index when the shared names are a leading prefix of that index, in index order. Otherwise it scans, and `CHECK DATABASE` returns a row `kind = "sequential inclusion"` whose `detail` is the constraint name. The library does not create the index for you. At most 16 offenders are reported.
 
@@ -403,14 +409,22 @@ INSERT Child RELATION { TUPLE { id 2, n 1 } };
 ```rel
 RELATION Left { id INT } { KEY { id } };
 RELATION Right { id INT } { KEY { id } };
-INSERT Left RELATION { TUPLE { id 1 } };
 CONSTRAINT same_rows Left EQ Right;
-INSERT Left RELATION { TUPLE { id 2 } };
 ```
 
-`Left EQ Right` is false after the first insert, and it is not an inclusion, so it is stored and the later insert still succeeds. Do not use a general `CONSTRAINT` as a guarantee in this version.
+```rel-fail
+INSERT Left RELATION { TUPLE { id 1 } };
+```
 
-An index is a physical access path. Dropping it changes the plan. Creating it fills the index from the tuples already stored before the statement returns. Equality on a leading prefix can use an ordinary index. A selector of a literal or of a parameter, such as `sno = Sno("S1")` or `sno = Sno($1)`, is a bound and can be a lookup. `IS` stays a filter over a scan.
+```rel-fail
+DROP CONSTRAINT same_rows;
+INSERT Left RELATION { TUPLE { id 1 } };
+CONSTRAINT same_rows Left EQ Right;
+```
+
+`Left EQ Right` holds for two empty relations. The insert makes it false and restores that statement. Adding the same predicate after the row is already stored fails the same way, and the constraint is not kept.
+
+An index is a physical access path. Dropping it changes the plan. Creating it fills the index from the tuples already stored before the statement returns. Equality on a leading prefix can use an ordinary index. A selector of a literal or of a parameter, such as `sno = Sno("S1")` or `sno = Sno($1)`, is a bound and can be a lookup. `name STARTS_WITH "Lon"` is a range when `name` is the next attribute of an index and the prefix is a `TEXT` or `BYTES` literal. A parameter prefix stays a per-tuple test. A prefix whose bytes are all `0xFF` has no exclusive end, so the scan starts at the prefix and the test remains. `IS` stays a filter over a scan.
 
 The clustered index is unique on the first `KEY`. Its name is `{relation}_key_0`. Further keys are unique secondary indexes named `key_1` and so on. A user `INDEX` with no clause is non-unique. Its key in the tree is the listed attributes followed by the clustered key.
 
@@ -422,7 +436,7 @@ INDEX name ON rel { attrs } [DISTINCT | SORT] BY "method"
 
 `DISTINCT BY "HASH"` stores one group for each distinct value of the listed attributes, and how many stored tuples share it. The attributes are known, none is repeated, and the list does not contain every attribute of a declared key. A projection onto exactly those attributes reads the groups. `SUMMARIZE` reads them when `BY` lists exactly those attributes and every aggregate is `COUNT()`. `UNION`, `INTERSECT`, `MINUS`, `MATCHING`, and `NOT MATCHING` can probe the groups when one side is that projection. `WHERE` keeps using the clustered index or an ordinary secondary index. `DROP INDEX` frees the groups.
 
-`SORT BY "BTREE"` parses. This version returns `sort index is not implemented` and creates nothing. `DISTINCT BY "BTREE"` and `SORT BY "HASH"` are type errors. `BY "HASH"`, `BY "BTREE"`, and any other method, including `"B+TREE"`, return `index representation` and create nothing. A property with no `BY`, or `BY` without a text literal, is a parse error. A bare `HASH` token is a parse error.
+`SORT BY "BTREE"` is a non-unique B+tree on the listed attributes followed by the clustered key. `sort` in `sys.Indexes` is true. `TOP`, a merge join, and a stream aggregate walk that tree when its order starts with the key they need, and a full relation read stays on the clustered tree. `DISTINCT BY "BTREE"` and `SORT BY "HASH"` are type errors. `BY "HASH"`, `BY "BTREE"`, and any other method, including `"B+TREE"`, return `index representation` and create nothing. A property with no `BY`, or `BY` without a text literal, is a parse error. A bare `HASH` token is a parse error.
 
 A distinct index whose stored counts disagree with the base tuples is a `CHECK DATABASE` row with `kind = "structural"`.
 
@@ -469,7 +483,7 @@ These relations are readable. They are not base relations, so a write is rejecte
 | `sys.TypeConstraints` | `type_name TEXT`, `bound BYTES`, `src TEXT` | `type_name` |
 | `sys.Keys` | `rel_name TEXT`, `key_name TEXT`, `clustered BOOL`, `position INT` | `rel_name`, `key_name` |
 | `sys.KeyAttrs` | `rel_name TEXT`, `key_name TEXT`, `position INT`, `attr_name TEXT` | `rel_name`, `key_name`, `position` |
-| `sys.Indexes` | `name TEXT`, `index_id INT`, `rel_name TEXT`, `root_page INT`, `unique BOOL`, `clustered BOOL` | `name` |
+| `sys.Indexes` | `name TEXT`, `index_id INT`, `rel_name TEXT`, `root_page INT`, `unique BOOL`, `clustered BOOL`, `` `sort` BOOL `` | `name` |
 | `sys.IndexAttrs` | `index_name TEXT`, `position INT`, `attr_name TEXT` | `index_name`, `position` |
 | `sys.Constraints` | `name TEXT`, `constraint_id INT`, `bound BYTES`, `src TEXT` | `name` |
 | `sys.Views` | `name TEXT`, `bound BYTES`, `src TEXT` | `name` |
@@ -492,7 +506,7 @@ Built-in type ids below 100 are reserved. `Option` is type id 10.
 | `Constraint { kind: Key }` | A candidate key or unique index rejected a tuple |
 | `Constraint { kind: Inclusion }` | An inclusion is false after the statement |
 | `Arithmetic` | Overflow, division by zero, an empty `SUM` / `MIN` / `MAX` / `AND` / `OR`, or inexact `DEC` division |
-| `TupleTooLarge { bytes }` | The encoded tuple exceeds 64 KiB |
+| `TupleTooLarge { bytes }` | The tuple still does not fit in 1 MiB after a nested relation is stored in its own tree. A non-relation value past 1 MiB is this error |
 | `Limits(Fuel)` | The statement read or produced more tuples than the fuel budget. The default is 10 000 000 |
 | `Limits(Memory)` | Hash, sort, spill, or the buffer pool hit its cap |
 | `Limits(Depth)` | A value is nested deeper than 4, or a type application deeper than 8 |
@@ -501,7 +515,8 @@ Built-in type ids below 100 are reserved. `Option` is type id 10.
 | `Limits(ScriptBytes)` | `execute_script` source is larger than 1 MiB |
 | `Limits(Tuples)` | A heading or a tuple has more than 64 attributes |
 | `Unsupported("explain")` | `EXPLAIN` of something other than a query or a write |
-| `Unsupported("qualified attribute")` | `SP.sno`, or a correlated `EXISTS` |
+| `Unsupported("qualified attribute")` | `SP.sno` |
+| `Unsupported("correlation")` | A name that is not on the current tuple and is on an outer tuple |
 | `Unsupported("read-only")` | A read-only open was asked to write, commit, checkpoint, back up, or sync |
 | `SchemaChanged` | A prepared plan was executed after the schema changed |
 | `Aborted` | A cancel token was observed between tuples |
@@ -509,7 +524,7 @@ Built-in type ids below 100 are reserved. `Option` is type id 10.
 | `NeedsRecovery` | A read-only open found a non-empty log |
 | `Corruption` | The file is not a readable database image |
 
-Fuel is charged once per produced tuple of a stored scan, a literal, a join, a set operator, an aggregate, or a group or ungroup. Extend, wrap, unwrap, sort, `TOP`, and a `WITH` read do not charge it again. A `TOP` reads the tuples it ranks. An ordered index stops after the end bound, so the tail is not charged.
+Fuel is charged once per produced tuple of a stored scan, a literal, a join, a set operator, an aggregate, or a group or ungroup. Extend, wrap, unwrap, sort, `TOP`, and a `WITH` read do not charge it again. An image tuple is charged when it is placed in the result, after duplicates collapse. An empty image is not charged. `EXISTS` of an image is charged once when a tuple is found, and a miss is not charged. A `TOP` reads the tuples it ranks. An ordered index stops after the end bound, so the tail is not charged.
 
 ## Running it
 
@@ -560,7 +575,7 @@ Dot commands are recognized only as a whole line at the start of a statement. A 
 
 `--param` before the prompt appends to the same list. The shell does not keep a history and does not edit lines itself. The terminal's canonical line editing applies to the line being typed. `.help` in the middle of a continued statement is source text, not a command.
 
-`dump` emits types in dependency order, then empty base relations, then non-clustered indexes whose names are not the synthesized `{relation}_key_N`, then constraints, then one assignment of every base relation, then views. An empty database dumps the empty string. `SET USER_VERSION` is omitted. A decimal scale of 19 or more has no literal (`Unsupported("dump")`). A nested tuple or relation value has no literal either.
+`dump` emits types in dependency order, then empty base relations, then non-clustered indexes whose names are not the synthesized `{relation}_key_N`, then constraints, then one assignment of every base relation, then views. An empty database dumps the empty string. `SET USER_VERSION` is omitted. A decimal of scale 0 through 18 is spelled as integer arithmetic inside `CAST`. Scale 19 and above is a decimal literal, wrapped in `CAST(... AS DEC(p, s))` when the declared precision is wider than the literal's precision. A nested tuple or relation is a literal.
 
 The same open options are `OpenOptions` in Rust. `Database::execute_script` and `Txn::execute_script` run a script. Inside an open `Txn`, `Txn::format_relation` prints a value with that transaction's catalog. The default sync mode is `Full`.
 

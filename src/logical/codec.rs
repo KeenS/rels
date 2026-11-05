@@ -7,7 +7,7 @@
 //! `DEC(p, s)` and a possrep have no catalog type id on the cast node.
 //!
 //! The predicate tags cover comparison, `AND` / `OR` / `NOT`, uncorrelated `EXISTS`,
-//! relation comparison, `CASE`, and `IS`. v1 does not evaluate a database constraint.
+//! relation comparison, `STARTS_WITH`, `CASE`, and `IS`. A database constraint uses this blob.
 
 #![cfg_attr(not(test), allow(dead_code))]
 
@@ -491,6 +491,7 @@ impl W {
                 self.bound(input, depth)?;
                 self.u16(*attr);
             }
+            BoundKind::Image => self.u8(29),
             BoundKind::Top {
                 input,
                 from,
@@ -580,6 +581,11 @@ impl W {
                 self.u8(7);
                 self.bound(inner, depth)?;
             }
+            BoundBool::StartsWith(left, right) => {
+                self.u8(10);
+                self.scalar(left, depth)?;
+                self.scalar(right, depth)?;
+            }
             BoundBool::Is {
                 scrutinee,
                 type_id,
@@ -660,6 +666,22 @@ impl W {
                 self.u8(11);
                 self.scalar(scrutinee, depth)?;
                 self.arms(arms, depth)?;
+            }
+            BoundScalar::Tuple { heading, fields } => {
+                self.u8(12);
+                if fields.len() != heading.len() {
+                    return Err(corrupt("tuple field"));
+                }
+                self.u32(len_u32(fields.len())?);
+                for (attr, field) in heading.attrs().iter().zip(fields) {
+                    self.text(attr.name.as_str())?;
+                    self.ty(&attr.ty, depth)?;
+                    self.scalar(field, depth)?;
+                }
+            }
+            BoundScalar::Rel(inner) => {
+                self.u8(13);
+                self.bound(inner, depth)?;
             }
         }
         Ok(())
@@ -1213,6 +1235,7 @@ impl R<'_> {
                 input: Box::new(self.bound(depth)?),
                 attr: self.u16()?,
             }),
+            29 => Ok(BoundKind::Image),
             28 => Ok(BoundKind::Top {
                 input: Box::new(self.bound(depth)?),
                 from: self.scalar(depth)?,
@@ -1273,6 +1296,10 @@ impl R<'_> {
                 Box::new(self.bound(depth)?),
             )),
             7 => Ok(BoundBool::Exists(Box::new(self.bound(depth)?))),
+            10 => Ok(BoundBool::StartsWith(
+                self.scalar(depth)?,
+                self.scalar(depth)?,
+            )),
             8 => Ok(BoundBool::Is {
                 scrutinee: self.scalar(depth)?,
                 type_id: self.u32()?,
@@ -1327,6 +1354,20 @@ impl R<'_> {
                 scrutinee: Box::new(self.scalar(depth)?),
                 arms: self.arms(depth)?,
             }),
+            12 => {
+                let n = self.count()?;
+                let mut attrs = Vec::with_capacity(n);
+                let mut fields = Vec::with_capacity(n);
+                for _ in 0..n {
+                    let name = Ident::new(self.text()?).map_err(|_| corrupt("tuple field"))?;
+                    let ty = self.ty(depth)?;
+                    attrs.push((name, ty));
+                    fields.push(self.scalar(depth)?);
+                }
+                let heading = Heading::try_new(attrs).map_err(|_| corrupt("tuple heading"))?;
+                Ok(BoundScalar::Tuple { heading, fields })
+            }
+            13 => Ok(BoundScalar::Rel(Box::new(self.bound(depth)?))),
             _ => Err(corrupt("scalar tag")),
         }
     }

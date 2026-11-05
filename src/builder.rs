@@ -1454,6 +1454,9 @@ fn infer_scalar(heading: &Heading, expr: &ScalarExpr) -> Result<TypeRef> {
         ScalarExpr::Lit(crate::ast::Literal::Int(_)) => Ok(builtin("Int")),
         ScalarExpr::Lit(crate::ast::Literal::Text(_)) => Ok(builtin("Text")),
         ScalarExpr::Lit(crate::ast::Literal::Bytes(_)) => Ok(builtin("Bytes")),
+        ScalarExpr::Lit(crate::ast::Literal::Dec {
+            precision, scale, ..
+        }) => TypeRef::dec(*precision, *scale),
         ScalarExpr::ParamPos(_) | ScalarExpr::ParamNamed(_) => {
             Err(Error::type_error("ambiguous parameter; cast it"))
         }
@@ -1545,6 +1548,23 @@ fn infer_scalar(heading: &Heading, expr: &ScalarExpr) -> Result<TypeRef> {
             }
             result.ok_or_else(|| Error::type_error("CASE needs an arm"))
         }
+        ScalarExpr::Tuple(fields) => {
+            if fields.is_empty() {
+                return Ok(TypeRef::Tuple(Heading::empty()));
+            }
+            let mut seen = BTreeSet::new();
+            let mut attrs = Vec::with_capacity(fields.len());
+            for (name, expr) in fields {
+                if !seen.insert(name.clone()) {
+                    return Err(Error::type_error(format!("duplicate attribute `{name}`")));
+                }
+                attrs.push((name.clone(), infer_scalar(heading, expr)?));
+            }
+            Ok(TypeRef::Tuple(Heading::try_new(attrs)?))
+        }
+        ScalarExpr::Rel(_) => Err(Error::type_error(
+            "the builder does not check a relation inside a scalar; prepare does",
+        )),
     }
 }
 
@@ -1592,6 +1612,16 @@ fn check_bool_closed(heading: &Heading, expr: &BoolExpr) -> Result<()> {
         BoolExpr::RelCmp(_, _, _) | BoolExpr::Exists(_) => Err(Error::type_error(
             "the builder does not check a relation inside a scalar; prepare does",
         )),
+        BoolExpr::StartsWith(left, right) => {
+            let left_ty = infer_scalar(heading, left)?;
+            let right_ty = infer_scalar(heading, right)?;
+            let text = builtin("Text");
+            let bytes = builtin("Bytes");
+            if !((left_ty == text && right_ty == text) || (left_ty == bytes && right_ty == bytes)) {
+                return Err(Error::type_error("STARTS_WITH expects Text or Bytes"));
+            }
+            Ok(())
+        }
         BoolExpr::Is { scrutinee, .. } => {
             let _ = infer_scalar(heading, scrutinee)?;
             Ok(())
@@ -1648,6 +1678,47 @@ fn scalar_refs(expr: &ScalarExpr, names: &BTreeSet<Ident>) -> bool {
                         }
                 })
         }
+        ScalarExpr::Tuple(fields) => fields.iter().any(|(_, expr)| scalar_refs(expr, names)),
+        ScalarExpr::Rel(expr) => rel_refs(expr, names),
+    }
+}
+
+fn rel_refs(expr: &RelExpr, names: &BTreeSet<Ident>) -> bool {
+    match expr {
+        RelExpr::Var(_) | RelExpr::Dee | RelExpr::Dum | RelExpr::Current => false,
+        RelExpr::Literal { tuples, .. } => tuples.iter().any(|tuple| {
+            tuple
+                .fields
+                .iter()
+                .any(|(_, expr)| scalar_refs(expr, names))
+        }),
+        RelExpr::Let { value, body, .. } => rel_refs(value, names) || rel_refs(body, names),
+        RelExpr::Project { input, .. }
+        | RelExpr::Rename { input, .. }
+        | RelExpr::Group { input, .. }
+        | RelExpr::Ungroup { input, .. }
+        | RelExpr::Wrap { input, .. }
+        | RelExpr::Unwrap { input, .. } => rel_refs(input, names),
+        RelExpr::Restrict { input, pred } => rel_refs(input, names) || bool_refs(pred, names),
+        RelExpr::Join(left, right)
+        | RelExpr::Times(left, right)
+        | RelExpr::Union(left, right)
+        | RelExpr::Minus(left, right)
+        | RelExpr::Intersect(left, right)
+        | RelExpr::Matching(left, right)
+        | RelExpr::NotMatching(left, right) => rel_refs(left, names) || rel_refs(right, names),
+        RelExpr::Extend { input, items } => {
+            rel_refs(input, names) || items.iter().any(|(_, expr)| scalar_refs(expr, names))
+        }
+        RelExpr::Summarize { input, aggs, .. } => {
+            rel_refs(input, names)
+                || aggs
+                    .iter()
+                    .any(|agg| agg.arg.as_ref().is_some_and(|arg| scalar_refs(arg, names)))
+        }
+        RelExpr::Top {
+            input, from, to, ..
+        } => rel_refs(input, names) || scalar_refs(from, names) || scalar_refs(to, names),
     }
 }
 
@@ -1658,7 +1729,9 @@ fn bool_refs(expr: &BoolExpr, names: &BTreeSet<Ident>) -> bool {
         BoolExpr::And(left, right) | BoolExpr::Or(left, right) => {
             bool_refs(left, names) || bool_refs(right, names)
         }
-        BoolExpr::Cmp(left, _, right) => scalar_refs(left, names) || scalar_refs(right, names),
+        BoolExpr::Cmp(left, _, right) | BoolExpr::StartsWith(left, right) => {
+            scalar_refs(left, names) || scalar_refs(right, names)
+        }
         BoolExpr::RelCmp(_, _, _) | BoolExpr::Exists(_) => false,
         BoolExpr::Is { scrutinee, .. } => scalar_refs(scrutinee, names),
         BoolExpr::Case { scrutinee, arms } => {

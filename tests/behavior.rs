@@ -493,9 +493,8 @@ fn dump_skips_user_version_and_format_relation_roundtrips_a_flat_result() {
     let dee = rel(&mut db, "TABLE_DEE;");
     assert_eq!(db.format_relation(&dee).expect("dee"), "TABLE_DEE");
     let grouped = rel(&mut db, "R GROUP { city } AS g;");
-    let err = db.format_relation(&grouped).expect_err("nested");
-    assert_eq!(err.kind, ErrorKind::Unsupported("dump"));
-    assert!(err.message.contains("tuple or relation"), "{}", err.message);
+    let literal = db.format_relation(&grouped).expect("nested");
+    assert_eq!(rel(&mut db, &format!("{literal};")), grouped);
     drop(db);
 
     let mut empty = created(&tmp.path("empty.rels"));
@@ -682,6 +681,134 @@ fn wal(path: &Path) -> PathBuf {
     let mut name = path.file_name().expect("name").to_os_string();
     name.push("-wal");
     path.with_file_name(name)
+}
+
+#[test]
+fn a_literal_prefix_is_a_bounded_scan() {
+    let tmp = Temp::new();
+    let mut db = created(&tmp.path("prefix.rels"));
+    script(
+        &mut db,
+        r#"RELATION Word { word TEXT } { KEY { word } };
+           INSERT Word RELATION {
+             TUPLE { word "a" },
+             TUPLE { word "ab" },
+             TUPLE { word "abc" },
+             TUPLE { word "ac" },
+             TUPLE { word "b" },
+             TUPLE { word "a\u{0}b" },
+             TUPLE { word "a\u{FF}" },
+             TUPLE { word "a\u{FF}b" },
+             TUPLE { word "\u{FF}" },
+             TUPLE { word "\u{FF}b" }
+           };
+           RELATION Raw { b BYTES } { KEY { b } };
+           INSERT Raw RELATION {
+             TUPLE { b X'61' },
+             TUPLE { b X'6100' },
+             TUPLE { b X'6162' },
+             TUPLE { b X'61FF' },
+             TUPLE { b X'62' },
+             TUPLE { b X'FF' }
+           };
+           RELATION Tag { id INT, name TEXT } { KEY { id } };
+           INDEX tag_name ON Tag { name };
+           INSERT Tag RELATION {
+             TUPLE { id 1, name "London" },
+             TUPLE { id 2, name "Lyon" },
+             TUPLE { id 3, name "Paris" }
+           };"#,
+    );
+    let mut words = |src: &str| rel(&mut db, src);
+    assert_eq!(
+        words(r#"Word WHERE word STARTS_WITH "a" { word };"#),
+        words(
+            r#"RELATION { word Text } {
+                 TUPLE { word "a" }, TUPLE { word "a\u{0}b" }, TUPLE { word "a\u{FF}" },
+                 TUPLE { word "a\u{FF}b" }, TUPLE { word "ab" }, TUPLE { word "abc" },
+                 TUPLE { word "ac" }
+               };"#
+        )
+    );
+    assert_eq!(
+        words(r#"Word WHERE word STARTS_WITH "ab" { word };"#),
+        words(r#"RELATION { word Text } { TUPLE { word "ab" }, TUPLE { word "abc" } };"#)
+    );
+    assert_eq!(
+        words(r#"Word WHERE word STARTS_WITH "a\u{FF}" { word };"#),
+        words(r#"RELATION { word Text } { TUPLE { word "a\u{FF}" }, TUPLE { word "a\u{FF}b" } };"#)
+    );
+    assert_eq!(
+        words(r#"Word WHERE word STARTS_WITH "\u{FF}" { word };"#),
+        words(r#"RELATION { word Text } { TUPLE { word "\u{FF}" }, TUPLE { word "\u{FF}b" } };"#)
+    );
+    assert_eq!(words(r#"Word WHERE word STARTS_WITH "";"#), words("Word;"));
+    assert!(words(r#"Word WHERE word STARTS_WITH "z";"#).is_empty());
+    assert_eq!(
+        words(r#"Raw WHERE b STARTS_WITH X'61';"#),
+        words(
+            r#"RELATION { b Bytes } { TUPLE { b X'61' }, TUPLE { b X'6100' }, TUPLE { b X'6162' }, TUPLE { b X'61FF' } };"#
+        )
+    );
+    assert_eq!(
+        words(r#"Raw WHERE b STARTS_WITH X'FF';"#),
+        words(r#"RELATION { b Bytes } { TUPLE { b X'FF' } };"#)
+    );
+    assert_eq!(
+        words(r#"Tag WHERE name STARTS_WITH "L" { name };"#),
+        words(r#"RELATION { name Text } { TUPLE { name "London" }, TUPLE { name "Lyon" } };"#)
+    );
+
+    let closed = explain_detail(&mut db, r#"Word WHERE word STARTS_WITH "ab";"#);
+    assert!(
+        closed
+            .iter()
+            .any(|detail| detail.contains("start 1 incl true end 1 incl false")),
+        "{closed:?}"
+    );
+    assert!(
+        closed.iter().all(|detail| !detail.starts_with("pred ")),
+        "{closed:?}"
+    );
+
+    let open = explain_detail(&mut db, r#"Raw WHERE b STARTS_WITH X'FF';"#);
+    assert!(
+        open.iter()
+            .any(|detail| detail.contains("start 1 incl true end 0")),
+        "{open:?}"
+    );
+    assert!(
+        open.iter().any(|detail| detail == "pred prefix"),
+        "{open:?}"
+    );
+
+    let indexed = explain_detail(&mut db, r#"Tag WHERE name STARTS_WITH "L";"#);
+    let index_id = int_cell(&rel(&mut db, r#"sys.Indexes WHERE name = "tag_name";"#), 1);
+    let rel_id = int_cell(&rel(&mut db, r#"sys.Relations WHERE name = "Tag";"#), 1);
+    let needle = format!("rel {rel_id} index {index_id} start 1 incl true end 1 incl false");
+    assert!(
+        indexed.iter().any(|detail| detail == &needle),
+        "{indexed:?}"
+    );
+    drop(db);
+}
+
+fn explain_detail(db: &mut Database, src: &str) -> Vec<String> {
+    rel(db, &format!("EXPLAIN {src}"))
+        .iter()
+        .filter_map(|tuple| match tuple.values().get(3) {
+            Some(Value::Text(detail)) => Some(detail.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn int_cell(relation: &RelationValue, ordinal: usize) -> i64 {
+    let tuple = relation.iter().next().expect("row");
+    match tuple.values().get(ordinal) {
+        Some(Value::Int(value)) => *value,
+        other => panic!("int cell, got {other:?}"),
+    }
 }
 
 #[test]

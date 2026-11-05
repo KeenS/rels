@@ -63,10 +63,33 @@ impl Row<'static> {
     }
 }
 
+/// What an image probe returns. `Exists` stops at the first tuple.
+pub(crate) enum Hosted {
+    Rows(RelationValue),
+    Exists(bool),
+}
+
+/// Stored relations and image probes for one tuple. The executor implements this.
+pub(crate) trait RelHost {
+    fn image(
+        &mut self,
+        bound: &Bound,
+        heading: &Heading,
+        tuple: &Tuple,
+        exists_only: bool,
+    ) -> Result<Option<Hosted>>;
+    fn relation(&mut self, id: RelId, heading: &Heading) -> Result<RelationValue>;
+    fn with_rel(&mut self, slot: u16) -> Result<Option<RelationValue>>;
+    fn with_stack(&mut self) -> Vec<RelationValue>;
+}
+
 struct Eval<'a> {
     env: &'a mut Env,
     rels: &'a HashMap<RelId, RelationValue>,
     withs: Vec<RelationValue>,
+    /// Tuple in scope for `TUPLE` while a nested relation is evaluated.
+    image: Option<(Heading, Tuple)>,
+    host: Option<&'a mut dyn RelHost>,
 }
 
 impl Env {
@@ -126,6 +149,8 @@ pub fn interpret(env: &mut Env, expr: &RelExpr) -> Result<RelationValue> {
         env,
         rels: &by_id,
         withs: Vec::new(),
+        image: None,
+        host: None,
     };
     ev.eval_bound(&bound, 0)
 }
@@ -154,6 +179,8 @@ pub fn interpret_writes(env: &mut Env, writes: &[Write]) -> Result<RelationValue
             env,
             rels: &by_id,
             withs: Vec::new(),
+            image: None,
+            host: None,
         };
         ev.stage_statement(&op)?
     };
@@ -178,6 +205,8 @@ pub fn interpret_op(env: &mut Env, op: &Op) -> Result<RelationValue> {
         env,
         rels: &by_id,
         withs: Vec::new(),
+        image: None,
+        host: None,
     };
     ev.eval_op(op, 0)
 }
@@ -263,11 +292,97 @@ fn with_types<T>(
             env: &mut env,
             rels: &rels,
             withs: Vec::new(),
+            image: None,
+            host: None,
         };
         body(&mut ev)
     };
     std::mem::swap(&mut env.types, types);
     outcome
+}
+
+fn hosted<T>(
+    types: &mut TypeEnv,
+    params: &[Value],
+    withs: Vec<RelationValue>,
+    host: &mut dyn RelHost,
+    body: impl FnOnce(&mut Eval<'_>) -> Result<T>,
+) -> Result<T> {
+    let mut env = Env {
+        rels: HashMap::new(),
+        types: TypeEnv::new(),
+        params: params.to_vec(),
+    };
+    std::mem::swap(&mut env.types, types);
+    let rels = HashMap::new();
+    let outcome = {
+        let mut ev = Eval {
+            env: &mut env,
+            rels: &rels,
+            withs,
+            image: None,
+            host: Some(host),
+        };
+        body(&mut ev)
+    };
+    std::mem::swap(&mut env.types, types);
+    outcome
+}
+
+/// Evaluate `pred` against one tuple, loading relations and images through `host`.
+pub(crate) fn eval_bool_hosted(
+    types: &mut TypeEnv,
+    params: &[Value],
+    heading: &Heading,
+    tuple: &Tuple,
+    pred: &BoundBool,
+    host: &mut dyn RelHost,
+) -> Result<bool> {
+    let withs = host.with_stack();
+    hosted(types, params, withs, host, |ev| {
+        let row = Row {
+            heading: Some(heading),
+            tuple: Some(tuple),
+            binders: &[],
+        };
+        ev.eval_bool(&row, pred, 0)
+    })
+}
+
+/// Evaluate `expr` against one tuple, loading relations and images through `host`.
+pub(crate) fn eval_scalar_hosted(
+    types: &mut TypeEnv,
+    params: &[Value],
+    heading: &Heading,
+    tuple: &Tuple,
+    expr: &BoundScalar,
+    host: &mut dyn RelHost,
+) -> Result<Value> {
+    let withs = host.with_stack();
+    hosted(types, params, withs, host, |ev| {
+        let row = Row {
+            heading: Some(heading),
+            tuple: Some(tuple),
+            binders: &[],
+        };
+        Ok(ev.eval_scalar(&row, expr, 0)?.value)
+    })
+}
+
+/// One aggregate over `members`. Image arguments see each member through `host`.
+pub(crate) fn eval_aggregate_hosted(
+    types: &mut TypeEnv,
+    params: &[Value],
+    heading: &Heading,
+    agg: &BoundAgg,
+    ty: &TypeRef,
+    members: &[Tuple],
+    host: &mut dyn RelHost,
+) -> Result<Value> {
+    let withs = host.with_stack();
+    hosted(types, params, withs, host, |ev| {
+        ev.aggregate(heading, agg, ty, members, 0)
+    })
 }
 
 fn catalog(env: &Env) -> Result<(BTreeMap<Ident, StoredRel>, HashMap<RelId, RelationValue>)> {
@@ -302,6 +417,27 @@ fn catalog(env: &Env) -> Result<(BTreeMap<Ident, StoredRel>, HashMap<RelId, Rela
     Ok((rels, by_id))
 }
 
+/// A database constraint has no current tuple. `rels` holds each base relation the predicate reads.
+pub(crate) fn eval_closed_bool(
+    types: &TypeEnv,
+    rels: &HashMap<RelId, RelationValue>,
+    pred: &BoundBool,
+) -> Result<bool> {
+    let mut env = Env {
+        rels: HashMap::new(),
+        types: types.clone(),
+        params: Vec::new(),
+    };
+    let mut eval = Eval {
+        env: &mut env,
+        rels,
+        withs: Vec::new(),
+        image: None,
+        host: None,
+    };
+    eval.eval_bool(&Row::closed(), pred, 0)
+}
+
 fn param_types(env: &Env) -> Result<Vec<TypeRef>> {
     let mut types = Vec::with_capacity(env.params.len());
     for value in &env.params {
@@ -311,20 +447,73 @@ fn param_types(env: &Env) -> Result<Vec<TypeRef>> {
 }
 
 impl Eval<'_> {
+    fn ask_rows(
+        &mut self,
+        heading: &Heading,
+        tuple: &Tuple,
+        bound: &Bound,
+    ) -> Result<Option<RelationValue>> {
+        let Some(host) = self.host.as_mut() else {
+            return Ok(None);
+        };
+        match host.image(bound, heading, tuple, false)? {
+            Some(Hosted::Rows(relation)) => Ok(Some(relation)),
+            Some(Hosted::Exists(_)) => Err(internal("image")),
+            None => Ok(None),
+        }
+    }
+
+    fn ask_exists(&mut self, row: &Row<'_>, bound: &Bound) -> Result<Option<bool>> {
+        let (Some(heading), Some(tuple)) = (row.heading, row.tuple) else {
+            return Ok(None);
+        };
+        let Some(host) = self.host.as_mut() else {
+            return Ok(None);
+        };
+        match host.image(bound, heading, tuple, true)? {
+            Some(Hosted::Exists(hit)) => Ok(Some(hit)),
+            Some(Hosted::Rows(relation)) => Ok(Some(!relation.is_empty())),
+            None => Ok(None),
+        }
+    }
+
     fn eval_bound(&mut self, bound: &Bound, depth: u32) -> Result<RelationValue> {
         let depth = deepen(depth)?;
+        if self.host.is_some()
+            && let Some((heading, tuple)) = self.image.clone()
+            && let Some(rel) = self.ask_rows(&heading, &tuple, bound)?
+        {
+            return Ok(rel);
+        }
         let heading = &bound.heading;
         match &bound.kind {
-            BoundKind::Get { rel } => self
-                .rels
-                .get(rel)
-                .cloned()
-                .ok_or_else(|| internal("relation")),
+            BoundKind::Get { rel } => {
+                let id = *rel;
+                if self.host.is_some() {
+                    let stored = heading.clone();
+                    if let Some(host) = self.host.as_mut() {
+                        return host.relation(id, &stored);
+                    }
+                }
+                self.rels
+                    .get(&id)
+                    .cloned()
+                    .ok_or_else(|| internal("relation"))
+            }
             BoundKind::Literal { rows } => self.eval_literal(heading, rows, depth),
             BoundKind::Dee => {
                 RelationValue::try_new(Heading::empty(), [Tuple::new(Vec::<Value>::new())])
             }
             BoundKind::Dum => RelationValue::try_new(Heading::empty(), []),
+            BoundKind::Image => {
+                let Some((_, tuple)) = &self.image else {
+                    return Err(type_err("TUPLE needs a current tuple"));
+                };
+                if tuple.len() != heading.len() {
+                    return Err(internal("image tuple"));
+                }
+                RelationValue::try_new(heading.clone(), [tuple.clone()])
+            }
             BoundKind::Let { value, body } => {
                 let value = self.eval_bound(value, depth)?;
                 self.withs.push(value);
@@ -332,11 +521,18 @@ impl Eval<'_> {
                 self.withs.pop();
                 result
             }
-            BoundKind::WithRef { slot } => self
-                .withs
-                .get(usize::from(*slot))
-                .cloned()
-                .ok_or_else(|| internal("with")),
+            BoundKind::WithRef { slot } => {
+                let slot = *slot;
+                if let Some(value) = self.withs.get(usize::from(slot)).cloned() {
+                    return Ok(value);
+                }
+                if let Some(host) = self.host.as_mut()
+                    && let Some(value) = host.with_rel(slot)?
+                {
+                    return Ok(value);
+                }
+                Err(internal("with"))
+            }
             BoundKind::Project { input, keep } => {
                 let relation = self.eval_bound(input, depth)?;
                 let mut rows = Vec::new();
@@ -349,12 +545,16 @@ impl Eval<'_> {
                 let relation = self.eval_bound(input, depth)?;
                 let mut rows = Vec::new();
                 for tuple in relation.iter() {
+                    let saved = self.image.clone();
+                    self.image = Some((relation.heading().clone(), tuple.clone()));
                     let row = Row {
                         heading: Some(relation.heading()),
                         tuple: Some(tuple),
                         binders: &[],
                     };
-                    if self.eval_bool(&row, pred, depth)? {
+                    let keep = self.eval_bool(&row, pred, depth);
+                    self.image = saved;
+                    if keep? {
                         rows.push(tuple.clone());
                     }
                 }
@@ -901,7 +1101,39 @@ impl Eval<'_> {
             BoundScalar::Case { scrutinee, arms } => {
                 self.eval_case_scalar(row, scrutinee, arms, depth)
             }
+            BoundScalar::Tuple { heading, fields } => {
+                let mut values = Vec::with_capacity(fields.len());
+                for field in fields {
+                    values.push(self.eval_scalar(row, field, depth)?.value);
+                }
+                let value = Value::Tuple(Tuple::new(values));
+                check_nesting(&value)?;
+                Ok(Typed {
+                    value,
+                    ty: TypeRef::Tuple(heading.clone()),
+                })
+            }
+            BoundScalar::Rel(inner) => {
+                let relation = self.eval_nested(row, inner, depth)?;
+                let value = Value::Relation(relation.clone());
+                check_nesting(&value)?;
+                Ok(Typed {
+                    value,
+                    ty: TypeRef::Relation(relation.heading().clone()),
+                })
+            }
         }
+    }
+
+    /// Evaluate `bound` under `row`. `TUPLE` inside it sees that row.
+    fn eval_nested(&mut self, row: &Row<'_>, bound: &Bound, depth: u32) -> Result<RelationValue> {
+        let saved = self.image.clone();
+        if let (Some(heading), Some(tuple)) = (row.heading, row.tuple) {
+            self.image = Some((heading.clone(), tuple.clone()));
+        }
+        let result = self.eval_bound(bound, depth);
+        self.image = saved;
+        result
     }
 
     fn eval_selector(
@@ -1076,11 +1308,21 @@ impl Eval<'_> {
                 Ok(apply_cmp(*op, order))
             }
             BoundBool::RelCmp(left, op, right) => {
-                let left = self.eval_bound(left, depth)?;
-                let right = self.eval_bound(right, depth)?;
+                let left = self.eval_nested(row, left, depth)?;
+                let right = self.eval_nested(row, right, depth)?;
                 eval_relcmp(&left, *op, &right)
             }
-            BoundBool::Exists(inner) => Ok(!self.eval_bound(inner, depth)?.is_empty()),
+            BoundBool::Exists(inner) => {
+                if let Some(hit) = self.ask_exists(row, inner)? {
+                    return Ok(hit);
+                }
+                Ok(!self.eval_nested(row, inner, depth)?.is_empty())
+            }
+            BoundBool::StartsWith(left, right) => {
+                let left = self.eval_scalar(row, left, depth)?;
+                let right = self.eval_scalar(row, right, depth)?;
+                starts_with(&left.value, &right.value)
+            }
             BoundBool::Is {
                 scrutinee,
                 type_id,
@@ -1603,6 +1845,16 @@ fn lit_typed(value: &Value) -> Result<Typed> {
         value: value.clone(),
         ty,
     })
+}
+
+fn starts_with(value: &Value, prefix: &Value) -> Result<bool> {
+    match (value, prefix) {
+        (Value::Text(value), Value::Text(prefix)) => {
+            Ok(value.as_bytes().starts_with(prefix.as_bytes()))
+        }
+        (Value::Bytes(value), Value::Bytes(prefix)) => Ok(value.starts_with(prefix.as_slice())),
+        _ => Err(type_err("STARTS_WITH expects Text or Bytes")),
+    }
 }
 
 fn eval_relcmp(left: &RelationValue, op: RelCmpOp, right: &RelationValue) -> Result<bool> {

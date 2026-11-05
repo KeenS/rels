@@ -529,7 +529,7 @@ fn write_has_param(write: &AstWrite) -> bool {
 
 fn rel_has_param(expr: &RelExpr) -> bool {
     match expr {
-        RelExpr::Var(_) | RelExpr::Dee | RelExpr::Dum => false,
+        RelExpr::Var(_) | RelExpr::Dee | RelExpr::Dum | RelExpr::Current => false,
         RelExpr::Literal { tuples, .. } => tuples.iter().any(|tuple| {
             tuple
                 .fields
@@ -573,7 +573,9 @@ fn bool_has_param(expr: &BoolExpr) -> bool {
         BoolExpr::And(left, right) | BoolExpr::Or(left, right) => {
             bool_has_param(left) || bool_has_param(right)
         }
-        BoolExpr::Cmp(left, _, right) => scalar_has_param(left) || scalar_has_param(right),
+        BoolExpr::Cmp(left, _, right) | BoolExpr::StartsWith(left, right) => {
+            scalar_has_param(left) || scalar_has_param(right)
+        }
         BoolExpr::RelCmp(left, _, right) => rel_has_param(left) || rel_has_param(right),
         BoolExpr::Exists(inner) => rel_has_param(inner),
         BoolExpr::Is { scrutinee, .. } => scalar_has_param(scrutinee),
@@ -601,6 +603,8 @@ fn scalar_has_param(expr: &ScalarExpr) -> bool {
         ScalarExpr::Case { scrutinee, arms } => {
             scalar_has_param(scrutinee) || arms.iter().any(arm_has_param)
         }
+        ScalarExpr::Tuple(fields) => fields.iter().any(|(_, scalar)| scalar_has_param(scalar)),
+        ScalarExpr::Rel(expr) => rel_has_param(expr),
     }
 }
 

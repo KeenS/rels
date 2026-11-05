@@ -10,6 +10,7 @@
 
 mod bind;
 mod codec;
+mod image;
 mod keys;
 mod lower;
 mod rewrite;
@@ -20,6 +21,9 @@ pub(crate) use bind::{
     bind_writes_infer,
 };
 pub(crate) use codec::{decode_op, decode_pred, encode_op, encode_pred};
+pub(crate) use image::{
+    ImagePlan, image_plan, reads_stored_agg, reads_stored_bool, reads_stored_scalar,
+};
 pub(crate) use lower::lower;
 // The physical planner is the first non-test caller.
 #[cfg_attr(not(test), allow(unused_imports))]
@@ -73,6 +77,15 @@ pub(crate) enum BoundScalar {
         scrutinee: Box<BoundScalar>,
         arms: Vec<BoundCaseArm>,
     },
+    /// `TUPLE { … }` in heading order.
+    Tuple {
+        /// Field names and types.
+        heading: Heading,
+        /// One scalar per attribute.
+        fields: Vec<BoundScalar>,
+    },
+    /// A relation-valued scalar, including an image.
+    Rel(Box<Bound>),
 }
 
 /// One `CASE` arm. Binders in `pattern` are in scope for `guard` and `body` only.
@@ -120,6 +133,8 @@ pub(crate) enum BoundBool {
     Cmp(BoundScalar, CmpOp, BoundScalar),
     RelCmp(Box<Bound>, RelCmpOp, Box<Bound>),
     Exists(Box<Bound>),
+    /// `value STARTS_WITH prefix`.
+    StartsWith(BoundScalar, BoundScalar),
     Is {
         scrutinee: BoundScalar,
         type_id: u32,
@@ -226,6 +241,8 @@ pub(crate) enum BoundKind {
         input: Box<Bound>,
         attr: u16,
     },
+    /// `TUPLE` in relation position. The heading is the current tuple's heading.
+    Image,
     /// Positions `from + 1` through `to` of the order `by`. `ord` is the new attribute.
     Top {
         input: Box<Bound>,

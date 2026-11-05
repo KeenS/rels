@@ -27,6 +27,7 @@ fn lower_kind(bound: &Bound) -> Result<OpKind> {
         BoundKind::Literal { rows } => Ok(OpKind::Literal { rows: rows.clone() }),
         BoundKind::Dee => Ok(OpKind::Dee),
         BoundKind::Dum => Ok(OpKind::Dum),
+        BoundKind::Image => Err(Error::type_error("TUPLE needs a current tuple")),
         BoundKind::Let { value, body } => Ok(OpKind::Let {
             value: Box::new(lower(value)?),
             body: Box::new(lower(body)?),
