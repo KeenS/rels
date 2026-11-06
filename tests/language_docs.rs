@@ -1,4 +1,4 @@
-//! The tutorial and the reference examples run against an empty database.
+//! The tutorial, the reference, and `examples/todo.md` run against an empty database.
 //!
 //! A `shell` fence is one interactive session: `rels> ` starts a statement,
 //! `...> ` continues it, and the following lines are what the shell prints.
@@ -272,5 +272,11 @@ fn tutorial_examples_match_the_engine() {
 #[test]
 fn reference_examples_match_the_engine() {
     let src = include_str!("../docs/reference.md");
+    play(src);
+}
+
+#[test]
+fn todo_example_matches_the_engine() {
+    let src = include_str!("../examples/todo.md");
     play(src);
 }

@@ -4,7 +4,7 @@ rels is an embedded relational database. A relation is a set of named tuples. A 
 
 The crate is `rels` 0.1.0. The file format is unstable before 0.2.0. [`Database::dump`](src/txn.rs) writes a logical script, and that script is the migration path.
 
-The language is taught in [the tutorial](docs/tutorial.md) and specified in [the reference](docs/reference.md). `tests/language_docs.rs` runs the fenced examples.
+The language is taught in [the tutorial](docs/tutorial.md) and specified in [the reference](docs/reference.md). A TODO list is [examples/todo.md](examples/todo.md). `tests/language_docs.rs` runs the fenced examples.
 
 ## Library
 

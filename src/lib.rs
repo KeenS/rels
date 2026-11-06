@@ -1,6 +1,7 @@
 //! Embedded relational database. Relations are sets of named tuples.
 //!
 //! The query language is taught in `docs/tutorial.md` and specified in `docs/reference.md`.
+//! A TODO list is `examples/todo.md`.
 //!
 //! The file format is unstable before 0.2.0. A logical dump is the migration path.
 
