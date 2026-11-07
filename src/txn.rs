@@ -613,11 +613,22 @@ impl<'db> Txn<'db> {
 
     /// Run a plan from [`Self::prepare`]. `params[0]` is `$1`.
     ///
-    /// [`ErrorKind::SchemaChanged`] means the caller prepares again.
+    /// A failure restores this statement. A success keeps it until the
+    /// transaction rolls back. [`ErrorKind::SchemaChanged`] means the caller
+    /// prepares again.
     pub fn execute(&mut self, prepared: &Prepared, params: &[Value]) -> Result<Outcome> {
         let started = Instant::now();
         let result = self.execute_prepared(prepared, params);
-        self.finish_statement(started, result)
+        match self.finish_statement(started, result) {
+            Ok(outcome) => {
+                self.db.pager.stmt_success();
+                Ok(outcome)
+            }
+            Err(err) => {
+                self.db.pager.stmt_abort()?;
+                Err(err)
+            }
+        }
     }
 
     fn prepare_statement(&mut self, stmt: &Statement) -> Result<Prepared> {

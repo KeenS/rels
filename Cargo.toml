@@ -5,3 +5,7 @@ edition = "2024"
 description = "Embedded relational database"
 
 [dependencies]
+
+[[bench]]
+name = "queries"
+harness = false

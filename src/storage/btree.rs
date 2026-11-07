@@ -216,36 +216,141 @@ pub(crate) fn visit_prefix<S: Storage>(
     if prefix.is_empty() {
         return visit_records(pager, root, visit);
     }
-    let (_stack, first) = descend(pager, root, prefix)?;
-    let mut index = first
-        .records
-        .partition_point(|rec| rec.key.as_slice() < prefix);
-    let mut id = first.id;
-    let mut current = Some(first);
-    let mut seen = HashSet::new();
-    loop {
-        if !seen.insert(id) {
-            return Err(corrupt(id, "leaf chain cycles"));
-        }
-        let leaf = match current.take() {
-            Some(leaf) => leaf,
-            None => load_leaf(pager, id)?,
-        };
-        while index < leaf.records.len() {
-            let rec = &leaf.records[index];
-            if !rec.key.starts_with(prefix) {
-                return Ok(());
-            }
-            if !visit(&rec.key, &rec.payload)? {
-                return Ok(());
-            }
-            index += 1;
-        }
-        id = leaf.next;
-        if id == 0 {
+    let mut range = open_range(pager, root, Some(prefix), true, Some(prefix), true)?;
+    while let Some((key, payload)) = range.next(pager)? {
+        if !visit(&key, &payload)? {
             return Ok(());
         }
-        index = 0;
+    }
+    Ok(())
+}
+
+/// Leaf walk from `start` through `end`.
+///
+/// `None` is unbounded. An exclusive start skips a key that is below `start` or that
+/// has `start` as a byte prefix. An inclusive end keeps a key that has `end` as a
+/// byte prefix, which is how a leading attribute prefix matches a longer tuple key.
+/// The first key past `end` ends the walk. Later leaves are not read.
+pub(crate) struct Range {
+    leaf: Leaf,
+    index: usize,
+    start: Option<Vec<u8>>,
+    start_inclusive: bool,
+    end: Option<Vec<u8>>,
+    end_inclusive: bool,
+    /// The start bound has been satisfied. Later keys are at or past it.
+    primed: bool,
+    done: bool,
+    seen: HashSet<u32>,
+}
+
+/// Position a [`Range`] on the first leaf that can hold `start`.
+pub(crate) fn open_range<S: Storage>(
+    pager: &mut Pager<S>,
+    root: u32,
+    start: Option<&[u8]>,
+    start_inclusive: bool,
+    end: Option<&[u8]>,
+    end_inclusive: bool,
+) -> Result<Range> {
+    let leaf = if let Some(start) = start {
+        let (_stack, leaf) = descend(pager, root, start)?;
+        leaf
+    } else {
+        let id = leftmost(pager, root)?;
+        load_leaf(pager, id)?
+    };
+    let index = match start {
+        Some(start) => leaf
+            .records
+            .partition_point(|rec| rec.key.as_slice() < start),
+        None => 0,
+    };
+    let mut seen = HashSet::new();
+    seen.insert(leaf.id);
+    Ok(Range {
+        leaf,
+        index,
+        start: start.map(Vec::from),
+        start_inclusive,
+        end: end.map(Vec::from),
+        end_inclusive,
+        primed: start.is_none() || start_inclusive,
+        done: false,
+        seen,
+    })
+}
+
+impl Range {
+    /// The next in-range record, or `None` after the end bound.
+    pub(crate) fn next<S: Storage>(
+        &mut self,
+        pager: &mut Pager<S>,
+    ) -> Result<Option<(Vec<u8>, Vec<u8>)>> {
+        if self.done {
+            return Ok(None);
+        }
+        loop {
+            if self.index >= self.leaf.records.len() {
+                let id = self.leaf.next;
+                if id == 0 {
+                    self.done = true;
+                    return Ok(None);
+                }
+                if !self.seen.insert(id) {
+                    return Err(corrupt(id, "leaf chain cycles"));
+                }
+                self.leaf = load_leaf(pager, id)?;
+                self.index = 0;
+                continue;
+            }
+            let key = self.leaf.records[self.index].key.as_slice();
+            if !self.primed {
+                let skip = before_start(key, self.start.as_deref(), self.start_inclusive);
+                if skip {
+                    self.index += 1;
+                    continue;
+                }
+                self.primed = true;
+            }
+            let key = self.leaf.records[self.index].key.as_slice();
+            if past_end(key, self.end.as_deref(), self.end_inclusive) {
+                self.done = true;
+                return Ok(None);
+            }
+            let key = self.leaf.records[self.index].key.clone();
+            let payload = self.leaf.records[self.index].payload.clone();
+            self.index += 1;
+            return Ok(Some((key, payload)));
+        }
+    }
+
+    /// Leaves loaded so far, including one that held no selected key.
+    #[cfg(test)]
+    pub(crate) fn leaves(&self) -> usize {
+        self.seen.len()
+    }
+}
+
+fn before_start(key: &[u8], start: Option<&[u8]>, inclusive: bool) -> bool {
+    let Some(start) = start else {
+        return false;
+    };
+    if inclusive {
+        key < start
+    } else {
+        key < start || key.starts_with(start)
+    }
+}
+
+fn past_end(key: &[u8], end: Option<&[u8]>, inclusive: bool) -> bool {
+    let Some(end) = end else {
+        return false;
+    };
+    if inclusive {
+        !(key.starts_with(end) || key <= end)
+    } else {
+        key >= end
     }
 }
 
@@ -1868,5 +1973,67 @@ mod tests {
         assert!(scan(&mut pager, root).expect("empty").is_empty());
         check(&mut pager, root).expect("empty check");
         assert_eq!(kind_of(&mut pager, root).expect("leaf"), KIND_LEAF);
+    }
+
+    fn walk(
+        pager: &mut Pager<SimDisk>,
+        root: u32,
+        start: Option<&[u8]>,
+        start_inclusive: bool,
+        end: Option<&[u8]>,
+        end_inclusive: bool,
+    ) -> (Vec<Vec<u8>>, usize) {
+        let mut range =
+            open_range(pager, root, start, start_inclusive, end, end_inclusive).expect("range");
+        let mut keys = Vec::new();
+        while let Some((key, _)) = range.next(pager).expect("next") {
+            keys.push(key);
+        }
+        (keys, range.leaves())
+    }
+
+    #[test]
+    fn a_bounded_walk_seeks_and_stops() {
+        let mut pager = fresh();
+        let mut root = create(&mut pager).expect("root");
+        let big = vec![0xAB; 2000];
+        for n in 1..=6 {
+            root = insert_unique(&mut pager, root, &ikey(n), &big).expect("insert");
+        }
+        let (keys, leaves) = walk(&mut pager, root, None, true, None, true);
+        assert_eq!(keys, (1..=6).map(ikey).collect::<Vec<_>>());
+        assert!(leaves > 1, "full walk read {leaves} leaves");
+
+        let (keys, tail) = walk(&mut pager, root, Some(&ikey(6)), true, Some(&ikey(6)), true);
+        assert_eq!(keys, vec![ikey(6)]);
+        assert!(tail < leaves, "last key read {tail} of {leaves} leaves");
+
+        let (keys, low) = walk(&mut pager, root, None, true, Some(&ikey(2)), false);
+        assert_eq!(keys, vec![ikey(1)]);
+        assert!(low < leaves, "low range read {low} of {leaves} leaves");
+
+        let (keys, _) = walk(
+            &mut pager,
+            root,
+            Some(&ikey(2)),
+            false,
+            Some(&ikey(5)),
+            true,
+        );
+        assert_eq!(keys, vec![ikey(3), ikey(4), ikey(5)]);
+    }
+
+    #[test]
+    fn an_inclusive_end_keeps_a_key_extension() {
+        let mut pager = fresh();
+        let mut root = create(&mut pager).expect("root");
+        let payload = vec![0x11; 4];
+        for key in [b"a".as_slice(), b"ab", b"b", b"ba", b"c"] {
+            root = insert_unique(&mut pager, root, key, &payload).expect("insert");
+        }
+        let (keys, _) = walk(&mut pager, root, Some(b"b"), true, Some(b"b"), true);
+        assert_eq!(keys, vec![b"b".to_vec(), b"ba".to_vec()]);
+        let (keys, _) = walk(&mut pager, root, Some(b"b"), false, None, true);
+        assert_eq!(keys, vec![b"c".to_vec()]);
     }
 }

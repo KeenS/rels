@@ -11,8 +11,10 @@
 //! fuel. Extend, wrap, unwrap, sort, `TOP`, and a `WITH` read do not spend it
 //! again. An image tuple spends one unit when it is placed in the result. An
 //! empty image spends none. `EXISTS` of an image spends one unit only when a
-//! tuple is found. An ordered `TOP` stops its index scan after the end bound, so the
-//! tail is not read and is not charged. The heap path reads every input tuple
+//! tuple is found. An ordered `TOP` stops its index scan after the requested
+//! tuples, so the tail is not read and is not charged. A key bound seeks to the
+//! start and stops at the end, so leaves outside that range are not read. An
+//! index nested-loop probe seeks the same way. The heap path reads every input tuple
 //! and keeps at most the end bound, up to `sort_memory`, without spilling.
 //! Sort keeps encoded tuples up to `sort_memory`, then writes
 //! `{db}-tmp-{pid}-{seq}` runs and merges them. Dropping the cursor unlinks
@@ -121,11 +123,26 @@ struct ScanSpec {
     stop: Option<BoundScalar>,
 }
 
+/// One opened index range. `left` is the remaining `TOP` stop, when the plan has one.
+struct OpenScan {
+    range: btree::Range,
+    clustered: bool,
+    /// Clustered root. A secondary index payload is a key in this tree.
+    root: u32,
+    columns: Vec<Layout>,
+    left: Option<u64>,
+}
+
+enum ScanCursor {
+    Pending,
+    Open(OpenScan),
+    Done,
+}
+
 enum Node {
     Scan {
         spec: ScanSpec,
-        rows: Option<Vec<Tuple>>,
-        pos: usize,
+        cursor: ScanCursor,
     },
     Lookup {
         rel: RelId,
@@ -1057,8 +1074,7 @@ fn build(op: &PhysOp) -> Result<Node> {
                 end_inclusive: *end_inclusive,
                 stop: stop.clone(),
             },
-            rows: None,
-            pos: 0,
+            cursor: ScanCursor::Pending,
         },
         PhysKind::IndexLookup {
             rel, index, key, ..
@@ -1317,7 +1333,7 @@ fn build(op: &PhysOp) -> Result<Node> {
 fn step<S: Storage>(pager: &mut Pager<S>, ctx: &mut Ctx, node: &mut Node) -> Result<Option<Tuple>> {
     poll(ctx)?;
     match node {
-        Node::Scan { spec, rows, pos } => scan_next(pager, ctx, spec, rows, pos),
+        Node::Scan { spec, cursor } => scan_next(pager, ctx, spec, cursor),
         Node::Lookup {
             rel,
             index,
@@ -2271,12 +2287,16 @@ fn index_matches<S: Storage>(
         charge(ctx)?;
         return Ok(vec![tuple]);
     }
-    let records = btree::scan(pager, index.root)?;
+    let mut range = btree::open_range(
+        pager,
+        index.root,
+        Some(&encoded),
+        true,
+        Some(&encoded),
+        true,
+    )?;
     let mut rows = Vec::new();
-    for (key, payload) in records {
-        if !in_bounds(&key, Some(&encoded), true, Some(&encoded), true) {
-            continue;
-        }
+    while let Some((_key, payload)) = range.next(pager)? {
         let tuple = tuple_from(&rel, index.clustered, pager, &payload)?;
         charge(ctx)?;
         rows.push(tuple);
@@ -3273,20 +3293,58 @@ fn scan_next<S: Storage>(
     pager: &mut Pager<S>,
     ctx: &mut Ctx,
     spec: &ScanSpec,
-    rows: &mut Option<Vec<Tuple>>,
-    pos: &mut usize,
+    cursor: &mut ScanCursor,
 ) -> Result<Option<Tuple>> {
-    if rows.is_none() {
-        let loaded = load_scan(pager, ctx, spec)?;
-        *rows = Some(loaded);
+    if matches!(cursor, ScanCursor::Pending) {
+        let remaining = match &spec.stop {
+            Some(bound) => Some(top_limit(ctx, bound)?),
+            None => None,
+        };
+        if remaining == Some(0) {
+            *cursor = ScanCursor::Done;
+            return Ok(None);
+        }
+        let start = encode_bounds(ctx, &spec.start)?;
+        let end = encode_bounds(ctx, &spec.end)?;
+        let rel = stored(ctx, spec.rel)?;
+        let index = index_of(&rel, spec.index)?;
+        let range = btree::open_range(
+            pager,
+            index.root,
+            start.as_deref(),
+            spec.start_inclusive,
+            end.as_deref(),
+            spec.end_inclusive,
+        )?;
+        *cursor = ScanCursor::Open(OpenScan {
+            range,
+            clustered: index.clustered,
+            root: rel.root,
+            columns: rel.columns,
+            left: remaining,
+        });
     }
-    let table = rows.as_ref().ok_or_else(|| internal("scan"))?;
-    if *pos >= table.len() {
+    let ScanCursor::Open(open) = cursor else {
+        return Ok(None);
+    };
+    if open.left == Some(0) {
         return Ok(None);
     }
+    let Some((_key, payload)) = open.range.next(pager)? else {
+        return Ok(None);
+    };
+    let tuple = if open.clustered {
+        decode_stored_tuple(pager, &payload, &open.columns)?
+    } else {
+        let Some(body) = btree::get(pager, open.root, &payload)? else {
+            return Err(corrupt("index entry has no clustered tuple"));
+        };
+        decode_stored_tuple(pager, &body, &open.columns)?
+    };
+    if let Some(left) = open.left.as_mut() {
+        *left -= 1;
+    }
     charge(ctx)?;
-    let tuple = table[*pos].clone();
-    *pos += 1;
     Ok(Some(tuple))
 }
 
@@ -3311,52 +3369,6 @@ fn lookup_next<S: Storage>(
     charge(ctx)?;
     *state = Once::Done;
     Ok(Some(tuple))
-}
-
-fn load_scan<S: Storage>(
-    pager: &mut Pager<S>,
-    ctx: &mut Ctx,
-    spec: &ScanSpec,
-) -> Result<Vec<Tuple>> {
-    let start = encode_bounds(ctx, &spec.start)?;
-    let end = encode_bounds(ctx, &spec.end)?;
-    let mut remaining = match &spec.stop {
-        Some(bound) => Some(top_limit(ctx, bound)?),
-        None => None,
-    };
-    if remaining == Some(0) {
-        return Ok(Vec::new());
-    }
-    let rel = stored(ctx, spec.rel)?;
-    let index = index_of(&rel, spec.index)?;
-    let mut payloads = Vec::new();
-    btree::visit_records(pager, index.root, |key, payload| {
-        if !in_bounds(
-            key,
-            start.as_deref(),
-            spec.start_inclusive,
-            end.as_deref(),
-            spec.end_inclusive,
-        ) {
-            return Ok(true);
-        }
-        if remaining == Some(0) {
-            return Ok(false);
-        }
-        payloads.push(payload.to_vec());
-        if let Some(left) = remaining.as_mut() {
-            *left -= 1;
-            if *left == 0 {
-                return Ok(false);
-            }
-        }
-        Ok(true)
-    })?;
-    let mut rows = Vec::with_capacity(payloads.len());
-    for payload in payloads {
-        rows.push(tuple_from(&rel, index.clustered, pager, &payload)?);
-    }
-    Ok(rows)
 }
 
 fn load_lookup<S: Storage>(
@@ -3403,34 +3415,6 @@ fn encode_bounds(ctx: &mut Ctx, scalars: &[BoundScalar]) -> Result<Option<Vec<u8
         values.push(eval_scalar(&mut ctx.types, &ctx.params, scalar)?);
     }
     Ok(Some(encode_tuple_key(&values)?))
-}
-
-fn in_bounds(
-    key: &[u8],
-    start: Option<&[u8]>,
-    start_inclusive: bool,
-    end: Option<&[u8]>,
-    end_inclusive: bool,
-) -> bool {
-    if let Some(start) = start {
-        if start_inclusive {
-            if key < start {
-                return false;
-            }
-        } else if key.starts_with(start) || key < start {
-            return false;
-        }
-    }
-    if let Some(end) = end {
-        if end_inclusive {
-            if !(key.starts_with(end) || key <= end) {
-                return false;
-            }
-        } else if key >= end {
-            return false;
-        }
-    }
-    true
 }
 
 fn project(tuple: &Tuple, keep: &[u16]) -> Result<Tuple> {
