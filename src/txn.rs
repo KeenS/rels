@@ -355,6 +355,26 @@ impl Database {
         crate::dump::format_relation(&mut self.pager, relation)
     }
 
+    /// CSV for `relation`. Columns follow the heading's declaration order.
+    ///
+    /// Rows follow the same tuple order as [`Self::format_relation`]. An empty
+    /// heading is an error. `Text` and `Bytes` are the value itself. A tuple,
+    /// relation, possrep, or sum is a Rel literal.
+    pub fn format_csv(&mut self, relation: &RelationValue) -> Result<String> {
+        self.guard()?;
+        crate::csv::format_relation(&mut self.pager, relation)
+    }
+
+    /// Insert CSV rows into the base relation `name`.
+    ///
+    /// The whole file is one transaction. A failure inserts nothing. The first
+    /// record names the attributes. `Ok` is how many tuples the insert wrote.
+    /// A header with no data rows writes nothing.
+    pub fn import_csv(&mut self, name: &str, csv: &str) -> Result<u64> {
+        self.guard()?;
+        self.transaction(|txn| txn.import_csv(name, csv))
+    }
+
     /// Checkpoint, then copy the main file to `dest` with mode `0o600`.
     ///
     /// The WAL is not copied: checkpoint truncated it to length 0. Restoring
@@ -498,6 +518,32 @@ impl<'db> Txn<'db> {
     /// Uncommitted types and possreps in this transaction are visible.
     pub fn format_relation(&mut self, relation: &RelationValue) -> Result<String> {
         self.db.format_relation(relation)
+    }
+
+    /// [`Database::format_csv`] through this transaction's catalog.
+    pub fn format_csv(&mut self, relation: &RelationValue) -> Result<String> {
+        self.db.format_csv(relation)
+    }
+
+    /// Insert CSV rows into the base relation `name` in this transaction.
+    ///
+    /// This does not commit. The insert is one statement: a failure restores
+    /// only those rows. A header with no data rows writes nothing.
+    pub fn import_csv(&mut self, name: &str, csv: &str) -> Result<u64> {
+        let Some(statement) = crate::csv::insert_statement(&mut self.db.pager, name, csv)? else {
+            return Ok(0);
+        };
+        let program = Program {
+            statements: vec![statement],
+        };
+        let outcomes = self.execute_ast(&program)?;
+        match outcomes.as_slice() {
+            [Outcome::Ack { rows_written }] => Ok(*rows_written),
+            _ => Err(Error::new(
+                ErrorKind::Internal("csv"),
+                "import did not write",
+            )),
+        }
     }
 
     /// Run `src` in this transaction. This does not begin or commit.

@@ -56,17 +56,18 @@ RELATION { name Text, country Text } { TUPLE { name "Paris", country "France" } 
 
 ```text
 rels create --db PATH [open]
-rels exec --db PATH [open] [--param SCALAR]... SCRIPT
-rels check --db PATH [open]
+rels exec --db PATH [open] [--param SCALAR]... [--format rel|csv] SCRIPT
+rels check --db PATH [open] [--format rel|csv]
 rels checkpoint --db PATH [open]
 rels dump --db PATH [open]
 rels backup --db PATH DEST [open]
 rels sync --db PATH [open]
 rels close --db PATH [open]
-rels shell --db PATH [open] [--param SCALAR]...
+rels import --db PATH RELATION FILE [open]
+rels shell --db PATH [open] [--param SCALAR]... [--format rel|csv]
 ```
 
-`rels create` makes an empty file and refuses a path that already exists. `--create` does the same on the other commands. `SCRIPT` is the source text, not a path. Relation results print as canonical literals. An acknowledgement prints nothing. `check` prints the result and exits 1 when it is non-empty. `backup` checkpoints and copies the main file. `sync` syncs the log. `close` checkpoints and removes a zero-length log. Every command calls `Database::close` when it finishes, which does that too.
+`rels create` makes an empty file and refuses a path that already exists. `--create` does the same on the other commands. `SCRIPT` is the source text, not a path. Relation results print as canonical literals. `--format csv` prints each result as CSV instead. An acknowledgement prints nothing. `check` prints the result and exits 1 when it is non-empty. `import` inserts CSV rows into an existing base relation. `FILE` of `-` reads stdin. A failure inserts nothing. `backup` checkpoints and copies the main file. `sync` syncs the log. `close` checkpoints and removes a zero-length log. Every command calls `Database::close` when it finishes, which does that too.
 
 `open` flags are `--read-only`, `--page-size N`, `--sync full|normal|off`, `--busy-timeout MS`, `--buffer-pages N`, `--fuel N`, `--sort-memory BYTES`, `--hash-memory BYTES`, `--overlay-spill BYTES`, `--checkpoint-frames N`, `--allow-symlink`, and `--allow-insecure-permissions`. They are the fields of `OpenOptions`. Usage errors exit 2. Database errors print `rels: ...` and exit 1. The binary does not take `--version`.
 
@@ -74,7 +75,7 @@ rels shell --db PATH [open] [--param SCALAR]...
 
 `rels shell` prompts when stdin is a terminal. `rels> ` starts a statement and `...> ` continues it. A semicolon inside a string or a comment does not end the statement. Each finished statement is its own transaction until `.begin`. `.commit` and `.rollback` end that transaction. Leaving with it still open rolls it back. At a terminal, an error is printed and the shell stays open. The process exits 1 if any statement failed. A pipe has no prompt and stops at the first error.
 
-`.help`, `.quit`, `.exit`, `.begin`, `.commit`, `.rollback`, `.param`, and `.params clear` are recognized as a whole line at the start of a statement. `.param` appends one scalar and `.params clear` drops them. The shell keeps no history. The terminal edits the line you are typing.
+`.help`, `.quit`, `.exit`, `.begin`, `.commit`, `.rollback`, `.param`, `.params clear`, `.format rel`, `.format csv`, and `.import REL PATH` are recognized as a whole line at the start of a statement. `.param` appends one scalar and `.params clear` drops them. `.format` chooses how later results print. `.import` reads a CSV file and, inside `.begin`, joins that transaction. The shell keeps no history. The terminal edits the line you are typing.
 
 ## Build
 

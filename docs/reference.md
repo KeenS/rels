@@ -532,27 +532,32 @@ The CLI creates and opens a database file. It does not take `--version`. A host 
 
 ```text
 rels create --db PATH [open]
-rels exec --db PATH [open] [--param SCALAR]... SCRIPT
-rels check --db PATH [open]
+rels exec --db PATH [open] [--param SCALAR]... [--format rel|csv] SCRIPT
+rels check --db PATH [open] [--format rel|csv]
 rels checkpoint --db PATH [open]
 rels dump --db PATH [open]
 rels backup --db PATH DEST [open]
 rels sync --db PATH [open]
 rels close --db PATH [open]
-rels shell --db PATH [open] [--param SCALAR]...
+rels import --db PATH RELATION FILE [open]
+rels shell --db PATH [open] [--param SCALAR]... [--format rel|csv]
 ```
 
 `open` is zero or more of `--create`, `--read-only`, `--page-size N`, `--sync full|normal|off`, `--busy-timeout MS`, `--buffer-pages N`, `--fuel N`, `--sort-memory BYTES`, `--hash-memory BYTES`, `--overlay-spill BYTES`, `--checkpoint-frames N`, `--allow-symlink`, and `--allow-insecure-permissions`.
 
 `rels create` creates an empty file and refuses one that already exists. `--create` does the same on the other commands. `--page-size` is 4096, 8192, 16384, or 32768, and an existing file must already use that size. `--sync` is `full` (the default), `normal`, or `off`. The other numbers are the fields of `OpenOptions`. A value that is not a number is a usage error. A number the library rejects is a database error.
 
-`SCRIPT` is the source text. Relation results print as canonical literals. An acknowledgement prints nothing. `check` prints the result relation and exits 1 when it is non-empty, with no extra error line. `dump` prints a script and adds no extra newline when the script is empty. `backup` checkpoints, then copies the main file to `DEST` with mode `0o600`. `sync` calls `Database::sync`. `close` calls `Database::close`. Every command that opens a database calls `Database::close` before it exits. Close checkpoints and removes a zero-length log. Usage errors exit 2. Database errors print `rels: ...` and exit 1.
+`SCRIPT` is the source text. Relation results print as canonical literals. `--format csv` prints each result relation as CSV, and `--format rel` is the default. An acknowledgement prints nothing. `check` prints the result relation and exits 1 when it is non-empty, with no extra error line. `dump` prints a script and adds no extra newline when the script is empty. `backup` checkpoints, then copies the main file to `DEST` with mode `0o600`. `sync` calls `Database::sync`. `close` calls `Database::close`. Every command that opens a database calls `Database::close` before it exits. Close checkpoints and removes a zero-length log. Usage errors exit 2. Database errors print `rels: ...` and exit 1.
+
+`rels import` inserts CSV rows into an existing base relation. `FILE` may be `-`, which reads stdin. The first record is the attribute names, in any order, and each name once. Later records are tuples. Columns may be reordered. The insert is one transaction, so a failure inserts nothing. In the shell, `.import` joins the open transaction when `.begin` is in effect, and otherwise it is its own transaction.
+
+CSV columns of an export follow declaration order. Rows follow the same tuple order as the canonical literal. `Bool` is `TRUE` or `FALSE`, and import also accepts any letter case. `Int` is a decimal integer, with an optional leading minus. `Text` is the characters of the value. `Bytes` is an even number of hex digits, or an `X'...'` literal. `Dec` is digits, with a point when the scale is not zero. Extra fraction zeros are accepted. A tuple, a relation, a possrep, or a sum is one Rel scalar in the cell, with no parameter. A field that contains a comma, a quote, or a line break is quoted, and a quote inside it is written twice. A UTF-8 BOM is ignored on input. There is no null. An empty `Text` or `Bytes` cell is the empty value. An empty cell of any other type is an error. `TABLE_DEE` and `TABLE_DUM` have no CSV form. `Database::format_csv`, `Database::import_csv`, and the same methods on `Txn` are this path.
 
 `--param SCALAR` evaluates one Rel scalar in the open catalog and appends it. The text is not pasted into the script. `$1` is the first value. A named parameter takes the next value, in the order the names first appear. Quotes stay part of a text literal: `--param '"London"'`. A query or a write that mentions a parameter is prepared with that list. A statement that does not mention one runs with an empty list, so a script can mix DDL with a parameterized statement. `Txn::prepare` rejects `EXPLAIN`, so a parameter there is not substituted.
 
 ### Shell
 
-`rels shell --db PATH` reads Rel from stdin and executes each statement when its semicolon is seen. A semicolon inside a string or a comment is part of the statement. Prompts and errors go to stderr. Relation literals go to stdout.
+`rels shell --db PATH` reads Rel from stdin and executes each statement when its semicolon is seen. A semicolon inside a string or a comment is part of the statement. Prompts and errors go to stderr. Relation results go to stdout.
 
 When stdin is a terminal, the prompt is `rels> ` at the start of a statement and `...> ` while the statement continues. A failed statement is reported and the shell stays open. The exit status is 1 if any statement failed, including when you leave with `.quit`. End of input on an empty prompt exits. A fragment with no semicolon is executed as written, and the parser rejects it.
 
@@ -570,6 +575,9 @@ Dot commands are recognized only as a whole line at the start of a statement. A 
 | `.rollback` | Roll back the open transaction |
 | `.param SCALAR` | Evaluate one scalar and append it |
 | `.params clear` | Drop the parameter list |
+| `.format rel` | Print later relation results as Rel literals |
+| `.format csv` | Print later relation results as CSV |
+| `.import REL PATH` | Insert that CSV file into the base relation |
 | `.quit` | Leave the shell |
 | `.exit` | Leave the shell |
 
@@ -577,6 +585,6 @@ Dot commands are recognized only as a whole line at the start of a statement. A 
 
 `dump` emits types in dependency order, then empty base relations, then non-clustered indexes whose names are not the synthesized `{relation}_key_N`, then constraints, then one assignment of every base relation, then views. An empty database dumps the empty string. `SET USER_VERSION` is omitted. A decimal of scale 0 through 18 is spelled as integer arithmetic inside `CAST`. Scale 19 and above is a decimal literal, wrapped in `CAST(... AS DEC(p, s))` when the declared precision is wider than the literal's precision. A nested tuple or relation is a literal.
 
-The same open options are `OpenOptions` in Rust. `Database::execute_script` and `Txn::execute_script` run a script. Inside an open `Txn`, `Txn::format_relation` prints a value with that transaction's catalog. The default sync mode is `Full`.
+The same open options are `OpenOptions` in Rust. `Database::execute_script` and `Txn::execute_script` run a script. Inside an open `Txn`, `Txn::format_relation` and `Txn::format_csv` print a value with that transaction's catalog. The default sync mode is `Full`.
 
 The Rust query builder in `rels::builder` builds the same trees as the parser. `RelationValue::sorted` orders tuples for a host. It is not an operator in a script.

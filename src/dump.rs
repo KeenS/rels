@@ -7,7 +7,7 @@
 
 use std::collections::BTreeSet;
 
-use crate::ast::print::{expr_to_string, statement_to_string};
+use crate::ast::print::{expr_to_string, scalar_to_string, statement_to_string};
 use crate::ast::{
     AggItem, BinOp, BoolExpr, CaseArm, CaseBody, Literal, Pattern, RelExpr, RelationDef,
     ScalarExpr, Statement, TupleLit, TypeDef, UnaryOp, Write,
@@ -66,6 +66,11 @@ pub(crate) fn format_relation<S: Storage>(
 ) -> Result<String> {
     let env = load_type_env(pager)?;
     Ok(expr_to_string(&relation_expr(&env, relation)?))
+}
+
+/// Canonical scalar for one value. Sums and possreps use `env`.
+pub(crate) fn value_source(env: &TypeEnv, ty: &TypeRef, value: &Value) -> Result<String> {
+    Ok(scalar_to_string(&value_expr(env, ty, value)?))
 }
 
 fn push(out: &mut String, statement: &Statement) {

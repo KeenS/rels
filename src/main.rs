@@ -1,7 +1,7 @@
 //! Command-line client. `shell` is a prompt when stdin is a terminal.
 //! A finished command calls [`Database::close`].
 
-use std::io::{self, BufRead, IsTerminal, Write};
+use std::io::{self, BufRead, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
@@ -9,23 +9,25 @@ use std::time::Duration;
 use rels::ast::{
     BoolExpr, CaseArm, CaseBody, Program, RelExpr, ScalarExpr, Statement, Write as AstWrite,
 };
-use rels::{Database, Error, ErrorKind, OpenOptions, Outcome, SyncMode, Txn, Value};
+use rels::{Database, Error, ErrorKind, OpenOptions, Outcome, RelationValue, SyncMode, Txn, Value};
 
 const USAGE: &str = "\
 usage: rels create --db PATH [open]
-       rels exec --db PATH [open] [--param SCALAR]... SCRIPT
-       rels check --db PATH [open]
+       rels exec --db PATH [open] [--param SCALAR]... [--format rel|csv] SCRIPT
+       rels check --db PATH [open] [--format rel|csv]
        rels checkpoint --db PATH [open]
        rels dump --db PATH [open]
        rels backup --db PATH DEST [open]
        rels sync --db PATH [open]
        rels close --db PATH [open]
-       rels shell --db PATH [open] [--param SCALAR]...
+       rels import --db PATH RELATION FILE [open]
+       rels shell --db PATH [open] [--param SCALAR]... [--format rel|csv]
 
 open:  --create --read-only --page-size N --sync full|normal|off
        --busy-timeout MS --buffer-pages N --fuel N
        --sort-memory BYTES --hash-memory BYTES --overlay-spill BYTES
-       --checkpoint-frames N --allow-symlink --allow-insecure-permissions";
+       --checkpoint-frames N --allow-symlink --allow-insecure-permissions
+FILE of - reads stdin. The default format is rel.";
 
 const SEEN_PAGE: u16 = 1 << 0;
 const SEEN_SYNC: u16 = 1 << 1;
@@ -36,6 +38,7 @@ const SEEN_SORT: u16 = 1 << 5;
 const SEEN_HASH: u16 = 1 << 6;
 const SEEN_OVERLAY: u16 = 1 << 7;
 const SEEN_FRAMES: u16 = 1 << 8;
+const SEEN_FORMAT: u16 = 1 << 9;
 
 fn main() -> ExitCode {
     match real_main() {
@@ -76,6 +79,7 @@ fn real_main() -> Result<ExitCode, CliError> {
         "backup" => backup(&args[1..]),
         "sync" => sync(&args[1..]),
         "close" => close(&args[1..]),
+        "import" => import(&args[1..]),
         "shell" => shell(&args[1..]),
         _ => Err(CliError::Usage),
     }
@@ -105,13 +109,13 @@ fn exec(args: &[String]) -> Result<ExitCode, CliError> {
             })
             .map_err(CliError::Db)?
         };
-        print_outcomes(db, &outcomes)?;
+        print_outcomes(db, &outcomes, invocation.format)?;
         Ok(ExitCode::SUCCESS)
     })
 }
 
 fn check(args: &[String]) -> Result<ExitCode, CliError> {
-    let invocation = parse_args(args, Expect::Db)?;
+    let invocation = parse_args(args, Expect::Check)?;
     with_db(&invocation.path, invocation.options, |db| {
         let outcomes = db.execute_script("CHECK DATABASE;").map_err(CliError::Db)?;
         let relation = match outcomes.as_slice() {
@@ -123,7 +127,7 @@ fn check(args: &[String]) -> Result<ExitCode, CliError> {
                 )));
             }
         };
-        let text = db.format_relation(relation).map_err(CliError::Db)?;
+        let text = render_db(db, relation, invocation.format)?;
         let empty = relation.is_empty();
         println!("{text}");
         if empty {
@@ -177,6 +181,29 @@ fn close(args: &[String]) -> Result<ExitCode, CliError> {
     })
 }
 
+fn import(args: &[String]) -> Result<ExitCode, CliError> {
+    let invocation = parse_args(args, Expect::Import)?;
+    let (Some(relation), Some(file)) = (invocation.positional, invocation.file) else {
+        return Err(CliError::Usage);
+    };
+    let csv = read_csv(&file)?;
+    with_db(&invocation.path, invocation.options, |db| {
+        db.import_csv(&relation, &csv).map_err(CliError::Db)?;
+        Ok(ExitCode::SUCCESS)
+    })
+}
+
+fn read_csv(file: &str) -> Result<String, CliError> {
+    if file == "-" {
+        let mut text = String::new();
+        io::stdin()
+            .read_to_string(&mut text)
+            .map_err(CliError::Io)?;
+        return Ok(text);
+    }
+    std::fs::read_to_string(file).map_err(CliError::Io)
+}
+
 fn shell(args: &[String]) -> Result<ExitCode, CliError> {
     let invocation = parse_args(args, Expect::Shell)?;
     let interactive = io::stdin().is_terminal();
@@ -188,6 +215,7 @@ fn shell(args: &[String]) -> Result<ExitCode, CliError> {
             io::stderr().lock(),
             interactive,
             &invocation.params,
+            invocation.format,
         )
     })
 }
@@ -219,22 +247,55 @@ fn open(path: &Path, options: OpenOptions) -> Result<Database, CliError> {
     Database::open(path, options).map_err(CliError::Db)
 }
 
-fn print_outcomes(db: &mut Database, outcomes: &[Outcome]) -> Result<(), CliError> {
+fn print_outcomes(
+    db: &mut Database,
+    outcomes: &[Outcome],
+    format: OutputFormat,
+) -> Result<(), CliError> {
     for outcome in outcomes {
         if let Outcome::Relation(relation) = outcome {
-            let text = db.format_relation(relation).map_err(CliError::Db)?;
-            println!("{text}");
+            println!("{}", render_db(db, relation, format)?);
         }
     }
     Ok(())
 }
 
+fn render_db(
+    db: &mut Database,
+    relation: &RelationValue,
+    format: OutputFormat,
+) -> Result<String, CliError> {
+    match format {
+        OutputFormat::Rel => db.format_relation(relation).map_err(CliError::Db),
+        OutputFormat::Csv => db.format_csv(relation).map_err(CliError::Db),
+    }
+}
+
+fn render_txn(
+    txn: &mut Txn<'_>,
+    relation: &RelationValue,
+    format: OutputFormat,
+) -> Result<String, CliError> {
+    match format {
+        OutputFormat::Rel => txn.format_relation(relation).map_err(CliError::Db),
+        OutputFormat::Csv => txn.format_csv(relation).map_err(CliError::Db),
+    }
+}
+
 #[derive(Clone, Copy)]
 enum Expect {
     Db,
+    Check,
     Script,
     Dest,
     Shell,
+    Import,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OutputFormat {
+    Rel,
+    Csv,
 }
 
 struct Invocation {
@@ -242,6 +303,8 @@ struct Invocation {
     options: OpenOptions,
     params: Vec<String>,
     positional: Option<String>,
+    file: Option<String>,
+    format: OutputFormat,
 }
 
 struct Parse<'a> {
@@ -253,6 +316,8 @@ struct Parse<'a> {
     path: Option<PathBuf>,
     positionals: Vec<String>,
     allow_param: bool,
+    allow_format: bool,
+    format: OutputFormat,
 }
 
 fn parse_args(args: &[String], expect: Expect) -> Result<Invocation, CliError> {
@@ -265,23 +330,31 @@ fn parse_args(args: &[String], expect: Expect) -> Result<Invocation, CliError> {
         path: None,
         positionals: Vec::new(),
         allow_param: matches!(expect, Expect::Script | Expect::Shell),
+        allow_format: matches!(expect, Expect::Check | Expect::Script | Expect::Shell),
+        format: OutputFormat::Rel,
     };
     parse.scan()?;
     let Some(path) = parse.path else {
         return Err(CliError::Usage);
     };
-    let positional = match expect {
-        Expect::Db | Expect::Shell => {
+    let (positional, file) = match expect {
+        Expect::Db | Expect::Check | Expect::Shell => {
             if !parse.positionals.is_empty() {
                 return Err(CliError::Usage);
             }
-            None
+            (None, None)
         }
         Expect::Script | Expect::Dest => {
             let [positional] = parse.positionals.as_slice() else {
                 return Err(CliError::Usage);
             };
-            Some(positional.clone())
+            (Some(positional.clone()), None)
+        }
+        Expect::Import => {
+            let [relation, file] = parse.positionals.as_slice() else {
+                return Err(CliError::Usage);
+            };
+            (Some(relation.clone()), Some(file.clone()))
         }
     };
     Ok(Invocation {
@@ -289,6 +362,8 @@ fn parse_args(args: &[String], expect: Expect) -> Result<Invocation, CliError> {
         options: parse.options,
         params: parse.params,
         positional,
+        file,
+        format: parse.format,
     })
 }
 
@@ -323,6 +398,17 @@ impl Parse<'_> {
                 }
                 let value = self.value()?;
                 self.params.push(value);
+            }
+            "format" => {
+                if !self.allow_format {
+                    return Err(CliError::Usage);
+                }
+                self.mark(SEEN_FORMAT)?;
+                self.format = match self.value()?.as_str() {
+                    "rel" => OutputFormat::Rel,
+                    "csv" => OutputFormat::Csv,
+                    _ => return Err(CliError::Usage),
+                };
             }
             "create" => self.options.create = true,
             "read-only" => self.options.read_only = true,
@@ -623,14 +709,17 @@ Enter Rel statements. End each one with a semicolon.
 rels> starts a statement. ...> continues it.
 A semicolon inside a string or a comment does not end the statement.
 Each statement is its own transaction until .begin.
-.help          show this message
-.begin         hold later statements in one transaction
-.commit        commit that transaction
-.rollback      roll it back
-.param SCALAR  append one parameter scalar
-.params clear  drop the parameter list
-.quit          leave the shell
-.exit          leave the shell";
+.help             show this message
+.begin            hold later statements in one transaction
+.commit           commit that transaction
+.rollback         roll it back
+.param SCALAR     append one parameter scalar
+.params clear     drop the parameter list
+.format rel       print relation results as Rel literals
+.format csv       print relation results as CSV
+.import REL PATH  insert CSV rows into that base relation
+.quit             leave the shell
+.exit             leave the shell";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum After {
@@ -654,6 +743,9 @@ enum Step {
     Rollback,
     Param(String),
     ClearParams,
+    Format(OutputFormat),
+    Import { relation: String, path: String },
+    MetaError(&'static str),
     Eof,
 }
 
@@ -666,6 +758,7 @@ struct Console<R, W, E> {
     pending: std::collections::VecDeque<String>,
     failed: bool,
     params: Vec<Value>,
+    format: OutputFormat,
 }
 
 fn run_shell<R, W, E>(
@@ -675,6 +768,7 @@ fn run_shell<R, W, E>(
     err: E,
     interactive: bool,
     param_text: &[String],
+    format: OutputFormat,
 ) -> Result<ExitCode, CliError>
 where
     R: BufRead,
@@ -691,6 +785,7 @@ where
         pending: std::collections::VecDeque::new(),
         failed: false,
         params,
+        format,
     };
     loop {
         if console.step(db)? == After::Done {
@@ -731,6 +826,12 @@ impl<R: BufRead, W: Write, E: Write> Console<R, W, E> {
                 self.params.clear();
                 Ok(After::Continue)
             }
+            Step::Format(format) => {
+                self.format = format;
+                Ok(After::Continue)
+            }
+            Step::Import { relation, path } => self.import_db(db, &relation, &path),
+            Step::MetaError(message) => self.report(message),
             Step::Statement(src) => self.autocommit(db, &src),
         }
     }
@@ -781,6 +882,17 @@ impl<R: BufRead, W: Write, E: Write> Console<R, W, E> {
                     }
                 },
                 Step::ClearParams => self.params.clear(),
+                Step::Format(format) => self.format = format,
+                Step::Import { relation, path } => {
+                    if self.import_txn(txn, &relation, &path)? == After::Done {
+                        return Ok(End::Stop);
+                    }
+                }
+                Step::MetaError(message) => {
+                    if self.report(message)? == After::Done {
+                        return Ok(End::Stop);
+                    }
+                }
             }
         }
     }
@@ -811,7 +923,7 @@ impl<R: BufRead, W: Write, E: Write> Console<R, W, E> {
                 let mut lines = Vec::new();
                 for outcome in outcomes {
                     if let Outcome::Relation(relation) = outcome {
-                        lines.push(db.format_relation(&relation).map_err(CliError::Db)?);
+                        lines.push(render_db(db, &relation, self.format)?);
                     }
                 }
                 self.write_lines(&lines)?;
@@ -835,7 +947,7 @@ impl<R: BufRead, W: Write, E: Write> Console<R, W, E> {
         let mut lines = Vec::new();
         for outcome in outcomes {
             if let Outcome::Relation(relation) = outcome {
-                lines.push(txn.format_relation(&relation).map_err(CliError::Db)?);
+                lines.push(render_txn(txn, &relation, self.format)?);
             }
         }
         self.write_lines(&lines)
@@ -847,6 +959,38 @@ impl<R: BufRead, W: Write, E: Write> Console<R, W, E> {
         }
         self.out.flush().map_err(CliError::Io)?;
         Ok(())
+    }
+
+    fn import_db(
+        &mut self,
+        db: &mut Database,
+        relation: &str,
+        path: &str,
+    ) -> Result<After, CliError> {
+        let text = match std::fs::read_to_string(path) {
+            Ok(text) => text,
+            Err(err) => return self.report(&err.to_string()),
+        };
+        match db.import_csv(relation, &text) {
+            Ok(_) => Ok(After::Continue),
+            Err(err) => self.report(&err.to_string()),
+        }
+    }
+
+    fn import_txn(
+        &mut self,
+        txn: &mut Txn<'_>,
+        relation: &str,
+        path: &str,
+    ) -> Result<After, CliError> {
+        let text = match std::fs::read_to_string(path) {
+            Ok(text) => text,
+            Err(err) => return self.report(&err.to_string()),
+        };
+        match txn.import_csv(relation, &text) {
+            Ok(_) => Ok(After::Continue),
+            Err(err) => self.report(&err.to_string()),
+        }
     }
 
     fn help(&mut self) -> Result<(), CliError> {
@@ -915,6 +1059,12 @@ fn meta_command(line: &str) -> Option<Step> {
     if let Some(scalar) = param_scalar(text) {
         return Some(Step::Param(scalar));
     }
+    if let Some(step) = format_command(text) {
+        return Some(step);
+    }
+    if let Some(step) = import_command(text) {
+        return Some(step);
+    }
     let bare = without_trailing_semi(text);
     match bare {
         ".help" => Some(Step::Help),
@@ -925,6 +1075,41 @@ fn meta_command(line: &str) -> Option<Step> {
         ".params clear" => Some(Step::ClearParams),
         _ => None,
     }
+}
+
+fn dot_rest<'a>(text: &'a str, word: &str) -> Option<&'a str> {
+    let bare = without_trailing_semi(text);
+    let rest = bare.strip_prefix(word)?;
+    if rest.is_empty() {
+        return Some("");
+    }
+    if !rest.starts_with(|ch: char| ch.is_whitespace()) {
+        return None;
+    }
+    Some(rest.trim())
+}
+
+fn format_command(text: &str) -> Option<Step> {
+    let rest = dot_rest(text, ".format")?;
+    match rest {
+        "rel" => Some(Step::Format(OutputFormat::Rel)),
+        "csv" => Some(Step::Format(OutputFormat::Csv)),
+        _ => Some(Step::MetaError("format is rel or csv")),
+    }
+}
+
+fn import_command(text: &str) -> Option<Step> {
+    let rest = dot_rest(text, ".import")?;
+    let mut parts = rest.splitn(2, char::is_whitespace);
+    let relation = parts.next().unwrap_or("").trim();
+    let path = parts.next().unwrap_or("").trim();
+    if relation.is_empty() || path.is_empty() {
+        return Some(Step::MetaError("import needs a relation and a file"));
+    }
+    Some(Step::Import {
+        relation: relation.to_owned(),
+        path: path.to_owned(),
+    })
 }
 
 fn param_scalar(text: &str) -> Option<String> {
@@ -1170,6 +1355,7 @@ mod tests {
             &mut err,
             interactive,
             &owned,
+            OutputFormat::Rel,
         )
         .expect("shell");
         drop(db);
@@ -1202,6 +1388,7 @@ mod tests {
             &mut err,
             interactive,
             &[],
+            OutputFormat::Rel,
         )
         .expect("shell");
         let outcomes = db.execute_script("R;").expect("read");

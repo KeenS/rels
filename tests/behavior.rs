@@ -1132,3 +1132,135 @@ fn the_cli_shell_rolls_back_an_open_transaction_and_honors_open_flags() {
         stdout(&allowed)
     );
 }
+
+#[test]
+fn the_cli_imports_csv_and_prints_it_back() {
+    let tmp = Temp::new();
+    let path = tmp.path("rows.rels");
+    let path_s = path.to_str().expect("utf8");
+    let made = run(&[
+        "exec",
+        "--db",
+        path_s,
+        "--create",
+        "RELATION R { id INT, city TEXT } { KEY { id } }; \
+         INSERT R RELATION { TUPLE { id 1, city \"London\" } };",
+    ]);
+    assert_eq!(made.status.code(), Some(0), "{}", stderr(&made));
+
+    let literal = run(&["exec", "--db", path_s, "--format", "rel", "R;"]);
+    assert_eq!(literal.status.code(), Some(0), "{}", stderr(&literal));
+    assert!(stdout(&literal).contains("TUPLE"), "{}", stdout(&literal));
+
+    let file = tmp.path("more.csv");
+    std::fs::write(&file, "city,id\n\"York, ME\",2\n").expect("csv");
+    let loaded = run(&["import", "--db", path_s, "R", file.to_str().expect("utf8")]);
+    assert_eq!(loaded.status.code(), Some(0), "{}", stderr(&loaded));
+    assert!(stdout(&loaded).is_empty(), "{}", stdout(&loaded));
+
+    let exported = run(&["exec", "--db", path_s, "--format", "csv", "R;"]);
+    assert_eq!(exported.status.code(), Some(0), "{}", stderr(&exported));
+    assert_eq!(stdout(&exported), "id,city\n1,London\n2,\"York, ME\"\n");
+
+    let round = tmp.path("round.csv");
+    std::fs::write(&round, stdout(&exported)).expect("round");
+    let cleared = run(&["exec", "--db", path_s, "DELETE R;"]);
+    assert_eq!(cleared.status.code(), Some(0), "{}", stderr(&cleared));
+    let restored = run(&["import", "--db", path_s, "R", round.to_str().expect("utf8")]);
+    assert_eq!(restored.status.code(), Some(0), "{}", stderr(&restored));
+    let again = run(&["exec", "--db", path_s, "--format", "csv", "R;"]);
+    assert_eq!(stdout(&again), stdout(&exported));
+
+    let clash = tmp.path("clash.csv");
+    std::fs::write(&clash, "id,city\n1,again\n3,Paris\n").expect("clash");
+    let rejected = run(&["import", "--db", path_s, "R", clash.to_str().expect("utf8")]);
+    assert_eq!(rejected.status.code(), Some(1), "{}", stderr(&rejected));
+    assert_eq!(
+        stdout(&run(&["exec", "--db", path_s, "--format", "csv", "R;"])),
+        stdout(&exported)
+    );
+
+    let mut piped = Command::new(env!("CARGO_BIN_EXE_rels"))
+        .args(["import", "--db", path_s, "R", "-"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn");
+    {
+        use std::io::Write;
+        piped
+            .stdin
+            .take()
+            .expect("stdin")
+            .write_all(b"id,city\n3,Paris\n")
+            .expect("write");
+    }
+    let piped = piped.wait_with_output().expect("wait");
+    assert_eq!(piped.status.code(), Some(0), "{}", stderr(&piped));
+
+    let readonly = run(&[
+        "import",
+        "--db",
+        path_s,
+        "--read-only",
+        "R",
+        file.to_str().expect("utf8"),
+    ]);
+    assert_eq!(readonly.status.code(), Some(1), "{}", stderr(&readonly));
+    assert!(
+        stderr(&readonly).contains("read-only"),
+        "{}",
+        stderr(&readonly)
+    );
+
+    let usage = run(&["create", "--db", path_s, "--format", "csv"]);
+    assert_eq!(usage.status.code(), Some(2), "{}", stderr(&usage));
+    let bad = run(&["exec", "--db", path_s, "--format", "json", "R;"]);
+    assert_eq!(bad.status.code(), Some(2), "{}", stderr(&bad));
+    let dee = run(&["exec", "--db", path_s, "--format", "csv", "TABLE_DEE;"]);
+    assert_eq!(dee.status.code(), Some(1), "{}", stderr(&dee));
+    assert!(
+        stderr(&dee).contains("needs an attribute"),
+        "{}",
+        stderr(&dee)
+    );
+
+    let checked = run(&["check", "--db", path_s, "--format", "csv"]);
+    assert_eq!(checked.status.code(), Some(0), "{}", stderr(&checked));
+    assert_eq!(stdout(&checked), "kind,detail\n");
+
+    let hold = tmp.path("hold.csv");
+    std::fs::write(&hold, "city,id\nKept,8\n").expect("hold");
+    let mut shell = Command::new(env!("CARGO_BIN_EXE_rels"))
+        .args(["shell", "--db", path_s, "--format", "csv"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn");
+    {
+        use std::io::Write;
+        let mut stdin = shell.stdin.take().expect("stdin");
+        writeln!(
+            stdin,
+            "R WHERE id = 1;\n.format rel\nR WHERE id = 1;\n.begin\n.import R {}",
+            hold.to_str().expect("utf8")
+        )
+        .expect("write");
+    }
+    let shell = shell.wait_with_output().expect("wait");
+    assert_eq!(shell.status.code(), Some(0), "{}", stderr(&shell));
+    let text = stdout(&shell);
+    assert!(text.starts_with("id,city\n1,London\n"), "{text}");
+    assert!(text.contains("TUPLE"), "{text}");
+    assert!(
+        stderr(&shell).contains("rolled back the open transaction"),
+        "{}",
+        stderr(&shell)
+    );
+    let left = stdout(&run(&["exec", "--db", path_s, "--format", "csv", "R;"]));
+    assert!(left.contains("3,Paris"), "{left}");
+    assert!(left.contains("\"York, ME\""), "{left}");
+    assert!(!left.contains("8,Kept"), "{left}");
+}

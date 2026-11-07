@@ -8,6 +8,7 @@
 pub mod ast;
 pub mod builder;
 pub(crate) mod catalog;
+mod csv;
 mod dump;
 pub mod error;
 pub(crate) mod exec;
