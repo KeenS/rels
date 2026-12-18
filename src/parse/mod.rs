@@ -537,7 +537,44 @@ impl<'a> Parser<'a> {
         if self.eat_kw(Kw::Summarize)? {
             return self.parse_summarize();
         }
+        if self.eat_kw(Kw::TClose)? {
+            return self.parse_tclose();
+        }
         self.parse_primary()
+    }
+
+    fn parse_tclose(&mut self) -> Result<RelParsed> {
+        let mut input = self.parse_primary()?;
+        while self.starts_tclose_postfix() {
+            input.expr = self.one_postfix(input.expr)?;
+            input.relational = true;
+        }
+        let names = self.parse_brace_names()?;
+        if names.len() != 2 {
+            return Err(self.error("TCLOSE needs exactly two attributes"));
+        }
+        Ok(RelParsed {
+            expr: RelExpr::TClose {
+                input: Box::new(input.expr),
+                from: names[0].clone(),
+                to: names[1].clone(),
+            },
+            relational: true,
+        })
+    }
+
+    /// Postfix operators that can sit between `TCLOSE` and its attribute list.
+    ///
+    /// A bare `{` is that list, not a projection. Project the input in parentheses.
+    fn starts_tclose_postfix(&self) -> bool {
+        self.at_kw(Kw::Where)
+            || self.at_kw(Kw::Rename)
+            || self.at_kw(Kw::Extend)
+            || self.at_kw(Kw::Group)
+            || self.at_kw(Kw::Ungroup)
+            || self.at_kw(Kw::Wrap)
+            || self.at_kw(Kw::Unwrap)
+            || self.at_kw(Kw::Top)
     }
 
     fn parse_summarize(&mut self) -> Result<RelParsed> {
@@ -1529,6 +1566,7 @@ impl<'a> Parser<'a> {
             || self.at_kw(Kw::Relation)
             || self.at_kw(Kw::With)
             || self.at_kw(Kw::Summarize)
+            || self.at_kw(Kw::TClose)
     }
 
     fn name_starts_relation(&self) -> Result<bool> {
@@ -1930,6 +1968,7 @@ fn kw_name(kw: Kw) -> &'static str {
         Kw::Sys => "SYS",
         Kw::TableDee => "TABLE_DEE",
         Kw::TableDum => "TABLE_DUM",
+        Kw::TClose => "TCLOSE",
         Kw::Text => "TEXT",
         Kw::The => "THE",
         Kw::Then => "THEN",

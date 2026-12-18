@@ -32,6 +32,15 @@ pub(crate) fn sort_run_path(db: &Path) -> PathBuf {
     db.with_file_name(name)
 }
 
+/// Append to an existing file. `O_NOFOLLOW`, and the name is not created.
+pub(crate) fn open_append(path: &Path) -> Result<std::fs::File> {
+    OpenOptions::new()
+        .append(true)
+        .custom_flags(O_NOFOLLOW)
+        .open(path)
+        .map_err(Into::into)
+}
+
 /// Create `path` exclusively. Mode `0o600` and `O_NOFOLLOW`, same as a database file.
 pub(crate) fn create_exclusive(path: &Path) -> Result<std::fs::File> {
     OpenOptions::new()

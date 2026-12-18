@@ -236,6 +236,15 @@ pub enum RelExpr {
         /// Aggregate items.
         aggs: Vec<AggItem>,
     },
+    /// `TCLOSE r { from, to }`. Transitive closure of a two-attribute relation.
+    TClose {
+        /// Input. Its heading is the result heading.
+        input: Box<RelExpr>,
+        /// Source attribute of an edge.
+        from: Ident,
+        /// Target attribute of an edge.
+        to: Ident,
+    },
     /// `GROUP { cols } AS name`.
     Group {
         /// Input.

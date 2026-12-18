@@ -262,7 +262,7 @@ fn rel_prec(expr: &RelExpr) -> u8 {
         | RelExpr::Wrap { .. }
         | RelExpr::Unwrap { .. }
         | RelExpr::Top { .. } => PREC_POSTFIX,
-        RelExpr::Summarize { .. } => 4,
+        RelExpr::Summarize { .. } | RelExpr::TClose { .. } => 4,
         RelExpr::Var(_)
         | RelExpr::Dee
         | RelExpr::Dum
@@ -347,6 +347,15 @@ fn print_rel_body(out: &mut String, expr: &RelExpr) {
             print_rel(out, input, PREC_POSTFIX);
             out.push_str(" EXTEND");
             brace(out, |out| print_sets(out, items));
+        }
+        RelExpr::TClose { input, from, to } => {
+            out.push_str("TCLOSE ");
+            print_rel(out, input, PREC_PRIMARY);
+            brace(out, |out| {
+                push_ident(out, from);
+                out.push_str(", ");
+                push_ident(out, to);
+            });
         }
         RelExpr::Summarize { input, by, aggs } => {
             out.push_str("SUMMARIZE ");
@@ -1041,6 +1050,7 @@ pub(crate) fn is_keyword(name: &str) -> bool {
             | "SYS"
             | "TABLE_DEE"
             | "TABLE_DUM"
+            | "TCLOSE"
             | "TEXT"
             | "THE"
             | "THEN"

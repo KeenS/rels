@@ -299,6 +299,12 @@ impl W {
                 self.op(input, depth)?;
                 self.scalars(items, depth)?;
             }
+            OpKind::TClose { input, from, to } => {
+                self.u8(31);
+                self.op(input, depth)?;
+                self.u16(*from);
+                self.u16(*to);
+            }
             OpKind::Summarize { input, group, aggs } => {
                 self.u8(18);
                 self.op(input, depth)?;
@@ -464,6 +470,12 @@ impl W {
                 self.u8(17);
                 self.bound(input, depth)?;
                 self.scalars(items, depth)?;
+            }
+            BoundKind::TClose { input, from, to } => {
+                self.u8(31);
+                self.bound(input, depth)?;
+                self.u16(*from);
+                self.u16(*to);
             }
             BoundKind::Summarize { input, group, aggs } => {
                 self.u8(18);
@@ -1088,6 +1100,11 @@ impl R<'_> {
                 input: Box::new(self.op(depth)?),
                 items: self.scalars(depth)?,
             }),
+            31 => Ok(OpKind::TClose {
+                input: Box::new(self.op(depth)?),
+                from: self.u16()?,
+                to: self.u16()?,
+            }),
             18 => Ok(OpKind::Summarize {
                 input: Box::new(self.op(depth)?),
                 group: self.ords()?,
@@ -1213,6 +1230,11 @@ impl R<'_> {
             17 => Ok(BoundKind::Extend {
                 input: Box::new(self.bound(depth)?),
                 items: self.scalars(depth)?,
+            }),
+            31 => Ok(BoundKind::TClose {
+                input: Box::new(self.bound(depth)?),
+                from: self.u16()?,
+                to: self.u16()?,
             }),
             18 => Ok(BoundKind::Summarize {
                 input: Box::new(self.bound(depth)?),
@@ -1966,6 +1988,11 @@ mod tests {
             OpKind::Group {
                 input: child(),
                 cols: Vec::new(),
+            },
+            OpKind::TClose {
+                input: child(),
+                from: 0,
+                to: 1,
             },
             OpKind::Ungroup {
                 input: child(),

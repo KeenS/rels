@@ -24,7 +24,7 @@ Integer literals are unsigned and have to fit in `i64`. Unary minus is the negat
 
 ### Keywords
 
-`ALL`, `AND`, `AS`, `BOOL`, `BUT`, `BY`, `BYTES`, `CASE`, `CAST`, `CHECK`, `CONSTRAINT`, `COUNT`, `DATABASE`, `DEC`, `DELETE`, `DISTINCT`, `DROP`, `ELSE`, `END`, `EQ`, `EXISTS`, `EXPLAIN`, `EXTEND`, `FALSE`, `GROUP`, `IF`, `INDEX`, `INSERT`, `INT`, `INTERSECT`, `IS`, `JOIN`, `KEY`, `MATCHING`, `MAX`, `MIN`, `MINUS`, `NE`, `NOT`, `ON`, `OR`, `POSSREP`, `RELATION`, `RENAME`, `SET`, `SORT`, `STARTS_WITH`, `SUBSET`, `SUBSET_OF`, `SUM`, `SUMMARIZE`, `SUPERSET`, `SUPERSET_OF`, `SYS`, `TABLE_DEE`, `TABLE_DUM`, `TEXT`, `THE`, `THEN`, `TIMES`, `TO`, `TOP`, `TRUE`, `TUPLE`, `TYPE`, `UNGROUP`, `UNION`, `UNWRAP`, `UPDATE`, `USER_VERSION`, `VIEW`, `WHEN`, `WHERE`, `WITH`, `WRAP`.
+`ALL`, `AND`, `AS`, `BOOL`, `BUT`, `BY`, `BYTES`, `CASE`, `CAST`, `CHECK`, `CONSTRAINT`, `COUNT`, `DATABASE`, `DEC`, `DELETE`, `DISTINCT`, `DROP`, `ELSE`, `END`, `EQ`, `EXISTS`, `EXPLAIN`, `EXTEND`, `FALSE`, `GROUP`, `IF`, `INDEX`, `INSERT`, `INT`, `INTERSECT`, `IS`, `JOIN`, `KEY`, `MATCHING`, `MAX`, `MIN`, `MINUS`, `NE`, `NOT`, `ON`, `OR`, `POSSREP`, `RELATION`, `RENAME`, `SET`, `SORT`, `STARTS_WITH`, `SUBSET`, `SUBSET_OF`, `SUM`, `SUMMARIZE`, `SUPERSET`, `SUPERSET_OF`, `SYS`, `TABLE_DEE`, `TABLE_DUM`, `TCLOSE`, `TEXT`, `THE`, `THEN`, `TIMES`, `TO`, `TOP`, `TRUE`, `TUPLE`, `TYPE`, `UNGROUP`, `UNION`, `UNWRAP`, `UPDATE`, `USER_VERSION`, `VIEW`, `WHEN`, `WHERE`, `WITH`, `WRAP`.
 
 ## Grammar
 
@@ -73,9 +73,18 @@ with           := "WITH" ident ":=" rel_expr ":" rel_expr
 union_expr     := join_expr ( ("UNION" | "INTERSECT" | "MINUS") join_expr )*
 join_expr      := postfix ( ("JOIN" | "TIMES" | "MATCHING" | "NOT" "MATCHING") postfix )*
 postfix        := head postfix_tail*
-head           := summarize | primary
+head           := summarize | tclose | primary
 summarize      := "SUMMARIZE" primary postfix_tail*
                   [ "BY" "{" attr_list "}" ] ":" "{" agg ("," agg)* "}"
+tclose         := "TCLOSE" primary tclose_postfix* "{" attr_list "}"
+tclose_postfix := "WHERE" bool_expr
+                | "RENAME" "{" ident "AS" ident ("," ident "AS" ident)* "}"
+                | "EXTEND" "{" extend_item ("," extend_item)* "}"
+                | "GROUP" "{" attr_list "}" "AS" ident
+                | "UNGROUP" ident
+                | "WRAP" "{" attr_list "}" "AS" ident
+                | "UNWRAP" ident
+                | "TOP" scalar [ "TO" scalar ] "BY" "{" attr_list "}" [ "AS" ident ]
 postfix_tail   := "WHERE" bool_expr
                 | "{" attr_list "}"
                 | "{" "ALL" "BUT" attr_list "}"
@@ -148,14 +157,14 @@ decimal        := digits "." digits
 relation_scalar := a relation expression in scalar position
 ```
 
-`relation_scalar` is a relation expression whose first token is `TABLE_DEE`, `TABLE_DUM`, `RELATION`, `WITH`, or `SUMMARIZE`, a name that continues as a relation, a bare `TUPLE`, or a parenthesized relation expression. Bare `TUPLE` is the current tuple as a one-tuple relation. `TUPLE` followed by `{` is the tuple literal. A tuple literal's fields are scalars, so a field may itself be a tuple or a relation.
+`relation_scalar` is a relation expression whose first token is `TABLE_DEE`, `TABLE_DUM`, `RELATION`, `WITH`, `SUMMARIZE`, or `TCLOSE`, a name that continues as a relation, a bare `TUPLE`, or a parenthesized relation expression. Bare `TUPLE` is the current tuple as a one-tuple relation. `TUPLE` followed by `{` is the tuple literal. A tuple literal's fields are scalars, so a field may itself be a tuple or a relation.
 
 The `=` / `<>` choice is made from tokens, before the catalog is consulted:
 
 1. `EQ`, `NE`, `SUBSET_OF`, `SUBSET`, `SUPERSET_OF`, and `SUPERSET` are relation comparisons. The printer spells equality `EQ` and inequality `NE`.
 2. `<`, `<=`, `>`, and `>=` are scalar comparisons. A bare name in scalar position is an attribute.
 3. `=` and `<>` are scalar comparisons when the left side is a scalar form: a bare name, `ident.ident`, a literal, a parameter, `IF`, `CASE`, a constructor, `CAST`, a selector, `THE`, a parenthesized scalar, or arithmetic. `status = city` compares two attributes. `(S) = (SP)` is the same rule. It is not relation equality.
-4. `=` and `<>` are relation comparisons when the left side has already consumed a relation-only token (`TABLE_DEE`, `TABLE_DUM`, `RELATION`, `WITH`, `SUMMARIZE`, `JOIN`, `TIMES`, `MATCHING`, `UNION`, `MINUS`, `INTERSECT`, `WHERE`, `{`, `RENAME`, `EXTEND`, `GROUP`, `UNGROUP`, `WRAP`, `UNWRAP`, `TOP`). `(S WHERE city = "London") = (S WHERE city = "Paris")` compares relations. The printer still emits `EQ`.
+4. `=` and `<>` are relation comparisons when the left side has already consumed a relation-only token (`TABLE_DEE`, `TABLE_DUM`, `RELATION`, `WITH`, `SUMMARIZE`, `TCLOSE`, `JOIN`, `TIMES`, `MATCHING`, `UNION`, `MINUS`, `INTERSECT`, `WHERE`, `{`, `RENAME`, `EXTEND`, `GROUP`, `UNGROUP`, `WRAP`, `UNWRAP`, `TOP`). `(S WHERE city = "London") = (S WHERE city = "Paris")` compares relations. The printer still emits `EQ`.
 
 `ident` followed by `<...>::` is a generic constructor. `ident` followed by `<` without a closing `>` before `::` is an attribute and a comparison, so `status < 10` stays a comparison. In a type position, `<` always opens type arguments.
 
@@ -296,12 +305,40 @@ A relation literal `RELATION { TUPLE { ... }, ... }` infers the heading from the
 | `INTERSECT` | The left input | Set intersection. Headings equal |
 | `SUMMARIZE r BY { g } : { n := COUNT() }` | The `BY` names, then the aggregates | One tuple per distinct group that occurs. Empty input yields empty |
 | `SUMMARIZE r : { n := COUNT() }` | The aggregates | Exactly one tuple |
+| `TCLOSE r { from, to }` | The input | Pairs in `r`, plus every pair a path of those pairs reaches |
 | `GROUP { cols } AS a` | The other attributes, in input order, then `a` | One tuple per remaining key. `a` is `RELATION` of the grouped heading. Grouping every attribute yields one tuple even when the input is empty |
 | `UNGROUP a` | The outer attributes, with `a`'s heading inserted where `a` was | One tuple per inner tuple. An empty inner relation drops the outer tuple. A name in both headings is a type error |
 | `WRAP { cols } AS a` | The input with those attributes removed, then `a` of type `TUPLE` | One output tuple per input tuple |
 | `UNWRAP a` | The nested attributes inserted where `a` was | A name collision is a type error |
 | `TOP n [TO m] BY { attrs } [AS ord]` | The input, plus `ord INT` when `AS` is present | Positions `n + 1` through `m`. `TOP n` means `TOP 0 TO n` |
 | `WITH name := expr : body` | The body | Non-recursive. A repeated use is computed once. The value is computed even when the body does not read it |
+
+`TCLOSE r { from, to }` keeps `r`'s heading. The input has exactly two attributes, those names differ, and the two types are the same. The brace is the edge direction: `from` leads to `to`. A projection of the input is parenthesized, because a bare `{` after the operator is that list. `WHERE`, `RENAME`, `EXTEND`, `GROUP`, `UNGROUP`, `WRAP`, `UNWRAP`, and `TOP` may sit between the input and the list. The result holds every pair in the input, including a pair of length 1, and every pair a path reaches. A reflexive pair appears when the input contains it or a cycle reaches it. A pair already in the result is not expanded again, so a cycle stops. An empty input stays empty. The result key is unknown.
+
+```rel
+RELATION Parts { parent TEXT, child TEXT } { KEY { parent, child } };
+INSERT Parts RELATION {
+  TUPLE { parent "A", child "B" },
+  TUPLE { parent "B", child "C" }
+};
+```
+
+```rel-query
+TCLOSE Parts { parent, child };
+```
+
+```rel-value
+RELATION { parent TEXT, child TEXT } {
+  TUPLE { parent "A", child "B" },
+  TUPLE { parent "A", child "C" },
+  TUPLE { parent "B", child "C" }
+};
+```
+
+```rel-fail
+RELATION Mixed { parent TEXT, n INT } { KEY { parent } };
+TCLOSE Mixed { parent, n };
+```
 
 `TOP` keeps a positional slice and the result is still a set. `TOP n BY { attrs }` keeps at most `n` tuples. `TOP n TO m` skips `n` and stops before `m`. A bound past the end keeps the tuples that exist, and an empty input stays empty. `n` and `m` are `INT` scalars. They cannot see the input, and they have to satisfy `0 <= n <= m`. `BY` has to contain some key, or every attribute. An empty key is contained in any `BY` list. `AS ord` stores the 1-based position in the full order of the input, so the first tuple of `TOP 10 TO 20` has position 11. Without `AS`, the heading does not change. An index whose order starts with `BY` is walked up to `m` and does not read the tail. Otherwise the engine keeps the `m` smallest tuples.
 

@@ -16,7 +16,7 @@
 #![cfg_attr(not(test), allow(dead_code))]
 
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use crate::ast::{AggFunc, BinOp, BoolExpr, CmpOp, RelCmpOp, RelExpr, TypeDef, UnaryOp, Write};
 use crate::error::{ConstraintKind, Error, ErrorKind, LimitKind, Result};
@@ -597,6 +597,9 @@ impl Eval<'_> {
             BoundKind::Summarize { input, group, aggs } => {
                 self.eval_summarize(input, group, aggs, heading, depth)
             }
+            BoundKind::TClose { input, from, to } => {
+                self.eval_tclose(input, *from, *to, heading, depth)
+            }
             BoundKind::Group { input, cols } => self.eval_group(input, cols, heading, depth),
             BoundKind::Top { .. } => self.eval_top(bound, depth),
             BoundKind::Ungroup { input, attr } => self.eval_ungroup(input, *attr, heading, depth),
@@ -608,6 +611,62 @@ impl Eval<'_> {
             | BoundKind::Assign { .. }
             | BoundKind::Writes { .. } => Err(unsupported("write")),
         }
+    }
+
+    fn eval_tclose(
+        &mut self,
+        input: &Bound,
+        from: u16,
+        to: u16,
+        heading: &Heading,
+        depth: u32,
+    ) -> Result<RelationValue> {
+        let relation = self.eval_bound(input, depth)?;
+        let from_i = usize::from(from);
+        let to_i = usize::from(to);
+        let mut adj: HashMap<Value, Vec<Value>> = HashMap::new();
+        let mut seen: HashSet<(Value, Value)> = HashSet::new();
+        let mut rows = Vec::new();
+        let mut delta = Vec::new();
+        for tuple in relation.iter() {
+            let start = tuple
+                .values()
+                .get(from_i)
+                .ok_or_else(|| internal("ordinal"))?
+                .clone();
+            let end = tuple
+                .values()
+                .get(to_i)
+                .ok_or_else(|| internal("ordinal"))?
+                .clone();
+            adj.entry(start.clone()).or_default().push(end.clone());
+            if seen.insert((start.clone(), end.clone())) {
+                rows.push(tuple.clone());
+                delta.push((start, end));
+            }
+        }
+        let template = rows.first().map(|tuple| tuple.values().to_vec());
+        while !delta.is_empty() {
+            let mut next = Vec::new();
+            for (start, mid) in delta {
+                let Some(ends) = adj.get(&mid).cloned() else {
+                    continue;
+                };
+                for end in ends {
+                    if !seen.insert((start.clone(), end.clone())) {
+                        continue;
+                    }
+                    let template = template.as_ref().ok_or_else(|| internal("tuple"))?;
+                    let mut values = template.clone();
+                    values[from_i] = start.clone();
+                    values[to_i] = end.clone();
+                    rows.push(Tuple::new(values));
+                    next.push((start.clone(), end));
+                }
+            }
+            delta = next;
+        }
+        RelationValue::try_new(heading.clone(), rows)
     }
 
     fn eval_literal(
@@ -2419,6 +2478,11 @@ fn as_bound_kind(kind: &OpKind) -> Result<BoundKind> {
             group: group.clone(),
             aggs: aggs.clone(),
         },
+        OpKind::TClose { input, from, to } => BoundKind::TClose {
+            input: Box::new(as_bound(input)?),
+            from: *from,
+            to: *to,
+        },
         OpKind::Group { input, cols } => BoundKind::Group {
             input: Box::new(as_bound(input)?),
             cols: cols.clone(),
@@ -4147,6 +4211,7 @@ mod tests {
             | OpKind::Restrict { input, .. }
             | OpKind::Rename { input }
             | OpKind::Summarize { input, .. }
+            | OpKind::TClose { input, .. }
             | OpKind::Group { input, .. }
             | OpKind::Ungroup { input, .. }
             | OpKind::Wrap { input, .. }

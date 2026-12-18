@@ -398,7 +398,8 @@ fn walk_rel(
         | RelExpr::Group { input, .. }
         | RelExpr::Ungroup { input, .. }
         | RelExpr::Wrap { input, .. }
-        | RelExpr::Unwrap { input, .. } => walk_rel(input, self_name, params, known, deps),
+        | RelExpr::Unwrap { input, .. }
+        | RelExpr::TClose { input, .. } => walk_rel(input, self_name, params, known, deps),
         RelExpr::Top {
             input, from, to, ..
         } => {

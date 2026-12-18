@@ -79,6 +79,11 @@ fn lower_kind(bound: &Bound) -> Result<OpKind> {
             input: Box::new(lower(input)?),
             items: items.clone(),
         }),
+        BoundKind::TClose { input, from, to } => Ok(OpKind::TClose {
+            input: Box::new(lower(input)?),
+            from: *from,
+            to: *to,
+        }),
         BoundKind::Summarize { input, group, aggs } => Ok(OpKind::Summarize {
             input: Box::new(lower(input)?),
             group: group.clone(),

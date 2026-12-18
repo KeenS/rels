@@ -67,6 +67,9 @@ use crate::value::{Heading, Ident, RelationValue, Tuple, TypeRef, Value};
 use super::expr::{eval_bool, eval_extend_item, eval_group_aggregate, eval_scalar};
 use super::hashspill;
 use super::image::with_store;
+
+#[path = "tclose.rs"]
+mod tclose;
 use super::interpret::{eval_aggregate_hosted, eval_bool_hosted, eval_scalar_hosted};
 
 /// A plan opened on one transaction. `next` borrows the pager for the cursor's life.
@@ -317,6 +320,13 @@ enum Node {
         input: Box<Node>,
         spec: TopSpec,
         state: Box<TopState>,
+    },
+    TClose {
+        input: Box<Node>,
+        heading: Heading,
+        from: u16,
+        to: u16,
+        state: Box<tclose::TCloseState>,
     },
     Materialize {
         input: Box<Node>,
@@ -1058,6 +1068,7 @@ fn inputs(kind: &PhysKind) -> Vec<&PhysOp> {
         | PhysKind::HashAggregate { input, .. }
         | PhysKind::StreamAggregate { input, .. }
         | PhysKind::Group { input, .. }
+        | PhysKind::TClose { input, .. }
         | PhysKind::Ungroup { input, .. }
         | PhysKind::Wrap { input, .. }
         | PhysKind::Unwrap { input, .. }
@@ -1125,6 +1136,7 @@ fn supported(kind: &PhysKind) -> Result<()> {
         | PhysKind::HashAggregate { .. }
         | PhysKind::StreamAggregate { .. }
         | PhysKind::Group { .. }
+        | PhysKind::TClose { .. }
         | PhysKind::Ungroup { .. }
         | PhysKind::Wrap { .. }
         | PhysKind::Unwrap { .. }
@@ -1323,6 +1335,7 @@ fn build(op: &PhysOp) -> Result<Node> {
         PhysKind::HashMinus { left, right } => hash_set(left, right, SetKind::Minus)?,
         PhysKind::HashIntersect { left, right } => hash_set(left, right, SetKind::Intersect)?,
         PhysKind::Group { input, cols } => group_node(input, cols)?,
+        PhysKind::TClose { input, from, to } => tclose::tclose_node(input, *from, *to)?,
         PhysKind::Ungroup { input, attr } => ungroup_node(input, *attr)?,
         PhysKind::Wrap { input, cols } => Node::Wrap {
             keep: keep_ords(&input.heading, cols),
@@ -1721,6 +1734,13 @@ fn step<S: Storage>(pager: &mut Pager<S>, ctx: &mut Ctx, node: &mut Node) -> Res
             key,
             state,
         ),
+        Node::TClose {
+            input,
+            heading,
+            from,
+            to,
+            state,
+        } => tclose::tclose_next(pager, ctx, input, heading, *from, *to, state),
         Node::Empty => Ok(None),
     }
 }
@@ -5210,6 +5230,7 @@ fn collect_bound(bound: &Bound, out: &mut HashSet<RelId>) {
         BoundKind::Project { input, .. }
         | BoundKind::Rename { input }
         | BoundKind::Group { input, .. }
+        | BoundKind::TClose { input, .. }
         | BoundKind::Ungroup { input, .. }
         | BoundKind::Wrap { input, .. }
         | BoundKind::Unwrap { input, .. }

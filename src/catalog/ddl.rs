@@ -1759,7 +1759,8 @@ fn walk_expr(expr: &RelExpr, visit: &mut dyn for<'a> FnMut(Site<'a>)) {
             cols: _,
             as_name: _,
         }
-        | RelExpr::Unwrap { input, attr: _ } => walk_expr(input, visit),
+        | RelExpr::Unwrap { input, attr: _ }
+        | RelExpr::TClose { input, from: _, to: _ } => walk_expr(input, visit),
         RelExpr::Top {
             input,
             from,
@@ -1958,7 +1959,8 @@ fn op_mentions(op: &Op, rel: RelId) -> bool {
         OpKind::Group { input, cols: _ }
         | OpKind::Ungroup { input, attr: _ }
         | OpKind::Wrap { input, cols: _ }
-        | OpKind::Unwrap { input, attr: _ } => op_mentions(input, rel),
+        | OpKind::Unwrap { input, attr: _ }
+        | OpKind::TClose { input, from: _, to: _ } => op_mentions(input, rel),
         OpKind::Top {
             input,
             from,
@@ -2054,7 +2056,8 @@ fn bound_mentions(bound: &Bound, rel: RelId) -> bool {
         BoundKind::Group { input, cols: _ }
         | BoundKind::Ungroup { input, attr: _ }
         | BoundKind::Wrap { input, cols: _ }
-        | BoundKind::Unwrap { input, attr: _ } => bound_mentions(input, rel),
+        | BoundKind::Unwrap { input, attr: _ }
+        | BoundKind::TClose { input, from: _, to: _ } => bound_mentions(input, rel),
         BoundKind::Top {
             input,
             from,

@@ -225,6 +225,12 @@ pub(crate) enum BoundKind {
         group: Vec<u16>,
         aggs: Vec<BoundAgg>,
     },
+    /// Transitive closure. `from` and `to` are the edge ends. Keys stay unknown.
+    TClose {
+        input: Box<Bound>,
+        from: u16,
+        to: u16,
+    },
     Group {
         input: Box<Bound>,
         cols: Vec<u16>,
@@ -340,6 +346,12 @@ pub(crate) enum OpKind {
         input: Box<Op>,
         group: Vec<u16>,
         aggs: Vec<BoundAgg>,
+    },
+    /// Transitive closure. `from` and `to` are the edge ends. Keys stay unknown.
+    TClose {
+        input: Box<Op>,
+        from: u16,
+        to: u16,
     },
     Group {
         input: Box<Op>,
@@ -499,6 +511,11 @@ mod tests {
                 group: Vec::new(),
                 aggs: Vec::new(),
             }),
+            empty_op(OpKind::TClose {
+                input: leaf(),
+                from: 0,
+                to: 1,
+            }),
             empty_op(OpKind::Group {
                 input: leaf(),
                 cols: Vec::new(),
@@ -549,6 +566,6 @@ mod tests {
             }),
             empty_op(OpKind::MultiWrite { arms: Vec::new() }),
         ];
-        assert_eq!(ops.len(), 30);
+        assert_eq!(ops.len(), 31);
     }
 }

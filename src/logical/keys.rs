@@ -26,7 +26,8 @@ pub(crate) fn infer_keys(kind: &BoundKind) -> Option<Vec<Vec<u16>>> {
         | BoundKind::Delete { .. }
         | BoundKind::Update { .. }
         | BoundKind::Assign { .. }
-        | BoundKind::Writes { .. } => None,
+        | BoundKind::Writes { .. }
+        | BoundKind::TClose { .. } => None,
         BoundKind::Times { left, right } => {
             join_keys(&left.keys, &left.heading, &right.keys, &right.heading, &[])
         }
@@ -71,7 +72,8 @@ pub(crate) fn infer_op(op: &Op) -> Option<Vec<Vec<u16>>> {
         | OpKind::DeltaDelete { .. }
         | OpKind::DeltaUpdate { .. }
         | OpKind::Replace { .. }
-        | OpKind::MultiWrite { .. } => None,
+        | OpKind::MultiWrite { .. }
+        | OpKind::TClose { .. } => None,
         OpKind::Times { left, right } => {
             join_keys(&left.keys, &left.heading, &right.keys, &right.heading, &[])
         }

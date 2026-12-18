@@ -244,6 +244,12 @@ pub(crate) enum PhysKind {
         input: Box<PhysOp>,
         cols: Vec<u16>,
     },
+    /// Transitive closure of `input`. The heading is unchanged.
+    TClose {
+        input: Box<PhysOp>,
+        from: u16,
+        to: u16,
+    },
     Ungroup {
         input: Box<PhysOp>,
         attr: u16,
@@ -408,6 +414,20 @@ impl Planner<'_> {
             OpKind::Summarize { input, group, aggs } => {
                 let child = self.plan_op(input)?;
                 Ok(self.plan_summarize(heading, child, group, aggs))
+            }
+            OpKind::TClose { input, from, to } => {
+                let child = self.plan_op(input)?;
+                let est = child.est_rows;
+                Ok(node(
+                    heading,
+                    Order::None,
+                    est,
+                    PhysKind::TClose {
+                        input: Box::new(child),
+                        from: *from,
+                        to: *to,
+                    },
+                ))
             }
             OpKind::Group { input, cols } => {
                 let child = self.plan_op(input)?;
@@ -2300,6 +2320,7 @@ fn count_slot(op: &Op, slot: u16) -> usize {
         | OpKind::Extend { input, .. }
         | OpKind::Summarize { input, .. }
         | OpKind::Group { input, .. }
+        | OpKind::TClose { input, .. }
         | OpKind::Ungroup { input, .. }
         | OpKind::Wrap { input, .. }
         | OpKind::Unwrap { input, .. }
@@ -2450,6 +2471,7 @@ fn logical_est(op: &Op, catalog: &PhysCatalog) -> u64 {
         }
         OpKind::Extend { input, .. }
         | OpKind::Group { input, .. }
+        | OpKind::TClose { input, .. }
         | OpKind::Ungroup { input, .. }
         | OpKind::Wrap { input, .. }
         | OpKind::Unwrap { input, .. } => logical_est(input, catalog),
@@ -2483,6 +2505,7 @@ fn logical_children(op: &Op) -> Vec<&Op> {
         | OpKind::Extend { input, .. }
         | OpKind::Summarize { input, .. }
         | OpKind::Group { input, .. }
+        | OpKind::TClose { input, .. }
         | OpKind::Ungroup { input, .. }
         | OpKind::Wrap { input, .. }
         | OpKind::Unwrap { input, .. }
@@ -2532,6 +2555,7 @@ fn logical_name(kind: &OpKind) -> &'static str {
         OpKind::Extend { .. } => "Extend",
         OpKind::Summarize { .. } => "Summarize",
         OpKind::Group { .. } => "Group",
+        OpKind::TClose { .. } => "TClose",
         OpKind::Ungroup { .. } => "Ungroup",
         OpKind::Wrap { .. } => "Wrap",
         OpKind::Unwrap { .. } => "Unwrap",
@@ -2570,6 +2594,7 @@ fn children(op: &PhysOp) -> Vec<&PhysOp> {
         | PhysKind::StreamAggregate { input, .. }
         | PhysKind::Sort { input, .. }
         | PhysKind::Group { input, .. }
+        | PhysKind::TClose { input, .. }
         | PhysKind::Ungroup { input, .. }
         | PhysKind::Wrap { input, .. }
         | PhysKind::Unwrap { input, .. }
@@ -2635,6 +2660,7 @@ fn kind_name(kind: &PhysKind) -> &'static str {
         PhysKind::Sort { .. } => "Sort",
         PhysKind::Materialize { .. } => "Materialize",
         PhysKind::Group { .. } => "Group",
+        PhysKind::TClose { .. } => "TClose",
         PhysKind::Ungroup { .. } => "Ungroup",
         PhysKind::Wrap { .. } => "Wrap",
         PhysKind::Unwrap { .. } => "Unwrap",
@@ -2759,6 +2785,7 @@ fn detail(op: &PhysOp) -> String {
         PhysKind::Group { cols, .. } | PhysKind::Wrap { cols, .. } => {
             format!("cols {}", cols.len())
         }
+        PhysKind::TClose { from, to, .. } => format!("from {from} to {to}"),
         PhysKind::Top {
             by, ordered, ord, ..
         } => {
@@ -3927,6 +3954,16 @@ mod tests {
                 heading.clone(),
                 Order::None,
                 1,
+                PhysKind::TClose {
+                    input: child(),
+                    from: 0,
+                    to: 1,
+                },
+            ),
+            node(
+                heading.clone(),
+                Order::None,
+                1,
                 PhysKind::Ungroup {
                     input: child(),
                     attr: 0,
@@ -4038,7 +4075,7 @@ mod tests {
                 PhysKind::WithRead { slot: 0 },
             ),
         ];
-        assert_eq!(arms.len(), 36);
+        assert_eq!(arms.len(), 37);
         assert!(
             arms.iter()
                 .any(|op| matches!(op.kind, PhysKind::Sort { .. }))

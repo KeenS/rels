@@ -628,7 +628,8 @@ fn rel_has_param(expr: &RelExpr) -> bool {
         | RelExpr::Group { input, .. }
         | RelExpr::Ungroup { input, .. }
         | RelExpr::Wrap { input, .. }
-        | RelExpr::Unwrap { input, .. } => rel_has_param(input),
+        | RelExpr::Unwrap { input, .. }
+        | RelExpr::TClose { input, .. } => rel_has_param(input),
         RelExpr::Restrict { input, pred } => rel_has_param(input) || bool_has_param(pred),
         RelExpr::Join(left, right)
         | RelExpr::Times(left, right)

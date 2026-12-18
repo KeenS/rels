@@ -322,6 +322,34 @@ impl<'a> Ctx<'a> {
                     },
                 ))
             }
+            RelExpr::TClose { input, from, to } => {
+                let input = self.bind_rel(input, depth)?;
+                if input.heading.len() != 2 {
+                    return Err(type_err("TCLOSE needs exactly two attributes"));
+                }
+                if from == to {
+                    return Err(type_err("TCLOSE attributes must differ"));
+                }
+                let from_attr = input.heading.get(from).ok_or_else(|| {
+                    type_err(format!("TCLOSE attribute `{from}` is not in the heading"))
+                })?;
+                let to_attr = input.heading.get(to).ok_or_else(|| {
+                    type_err(format!("TCLOSE attribute `{to}` is not in the heading"))
+                })?;
+                if from_attr.ty != to_attr.ty {
+                    return Err(type_err("TCLOSE attributes have different types"));
+                }
+                let from_ord = from_attr.ordinal;
+                let to_ord = to_attr.ordinal;
+                Ok(finished(
+                    input.heading.clone(),
+                    BoundKind::TClose {
+                        input: Box::new(input),
+                        from: from_ord,
+                        to: to_ord,
+                    },
+                ))
+            }
             RelExpr::Summarize { input, by, aggs } => {
                 let input = self.bind_rel(input, depth)?;
                 let (heading, group, bound_aggs) =
@@ -2163,7 +2191,9 @@ fn walk_rel(expr: &RelExpr, max: &mut Option<u32>) -> Result<()> {
             }
             Ok(())
         }
-        RelExpr::Group { input, .. } | RelExpr::Wrap { input, .. } => walk_rel(input, max),
+        RelExpr::Group { input, .. }
+        | RelExpr::Wrap { input, .. }
+        | RelExpr::TClose { input, .. } => walk_rel(input, max),
         RelExpr::Top {
             input, from, to, ..
         } => {

@@ -858,8 +858,8 @@ impl<'a> Cursor<'a> {
 
     /// The next tuple, or `None` when the cursor is exhausted.
     ///
-    /// A stored tuple, a literal row, or a join, set, aggregate, group, or ungroup
-    /// output spends one unit of fuel. Extend, wrap, unwrap, sort, and a `WITH`
+    /// A stored tuple, a literal row, or a join, set, aggregate, group, ungroup,
+    /// or transitive-closure output spends one unit of fuel. Extend, wrap, unwrap, sort, and a `WITH`
     /// read do not spend it again. An image tuple spends one unit when it is
     /// placed in the result. An empty image spends none. `EXISTS` of an image
     /// spends one unit only when a tuple is found. Zero fuel is [`ErrorKind::Limits`] with
@@ -3525,6 +3525,243 @@ mod tests {
             }
         );
         txn.rollback().expect("end");
+    }
+
+    #[test]
+    fn tclose_matches_the_interpreter() {
+        let (_tmp, mut db) = fresh();
+        exec(
+            &mut db,
+            "RELATION Parts { parent TEXT, child TEXT } { KEY { parent, child } };
+             RELATION Loop { parent TEXT, child TEXT } { KEY { parent, child } };",
+        );
+        let chain = vec![
+            Tuple::new(vec![text("A"), text("B")]),
+            Tuple::new(vec![text("B"), text("C")]),
+        ];
+        let cycle = vec![
+            Tuple::new(vec![text("A"), text("B")]),
+            Tuple::new(vec![text("B"), text("C")]),
+            Tuple::new(vec![text("C"), text("A")]),
+        ];
+        let types = load_type_env(&mut db.pager).expect("types");
+        let mut env = Env::with_types(types);
+        let text_heading = heading(vec![("parent", text_ty()), ("child", text_ty())]);
+        env.insert_rel(
+            "Parts",
+            RelationValue::try_new(text_heading.clone(), chain.clone()).expect("parts"),
+        )
+        .expect("parts");
+        env.insert_rel(
+            "Loop",
+            RelationValue::try_new(text_heading, cycle.clone()).expect("loop"),
+        )
+        .expect("loop");
+        let mut txn = db.begin().expect("begin");
+        for tuple in &chain {
+            txn.insert("Parts", tuple).expect("parts");
+        }
+        for tuple in &cycle {
+            txn.insert("Loop", tuple).expect("loop");
+        }
+        let closed = agree(&mut txn, &mut env, "TCLOSE Parts { parent, child }");
+        assert_eq!(closed.len(), 3);
+        assert!(has_edge(&closed, "A", "C"));
+        assert!(!has_edge(&closed, "A", "A"));
+        let where_inside = agree(
+            &mut txn,
+            &mut env,
+            "TCLOSE Parts WHERE parent <> \"Z\" { parent, child }",
+        );
+        assert_eq!(where_inside, closed);
+        let cycled = agree(&mut txn, &mut env, "TCLOSE Loop { parent, child }");
+        assert_eq!(cycled.len(), 9);
+        assert!(has_edge(&cycled, "A", "A"));
+        assert!(has_edge(&cycled, "B", "A"));
+        let once = agree(
+            &mut txn,
+            &mut env,
+            "TCLOSE RELATION { parent TEXT, child TEXT } { TUPLE { parent \"A\", child \"A\" } } { parent, child }",
+        );
+        assert_eq!(once.len(), 1);
+        let empty = agree(
+            &mut txn,
+            &mut env,
+            "TCLOSE RELATION { parent TEXT, child TEXT } { } { parent, child }",
+        );
+        assert!(empty.is_empty());
+        for src in [
+            "TCLOSE Parts { parent, parent }",
+            "TCLOSE Parts { parent, missing }",
+            "TCLOSE TABLE_DEE { parent, child }",
+        ] {
+            agree_outcome(&mut txn, &mut env, src);
+            let err = must_err(txn.query(src));
+            assert_eq!(err.kind, ErrorKind::Type, "{src}");
+        }
+        assert_eq!(
+            must_err(txn.query("TCLOSE Parts { parent, parent }")).message,
+            "TCLOSE attributes must differ"
+        );
+        assert_eq!(
+            must_err(txn.query("TCLOSE Parts { parent, missing }")).message,
+            "TCLOSE attribute `missing` is not in the heading"
+        );
+        assert_eq!(
+            must_err(txn.query("TCLOSE TABLE_DEE { parent, child }")).message,
+            "TCLOSE needs exactly two attributes"
+        );
+        let parsed = must_err(txn.query("TCLOSE Parts { parent }"));
+        assert!(matches!(parsed.kind, ErrorKind::Parse { .. }));
+        assert_eq!(parsed.message, "TCLOSE needs exactly two attributes");
+        txn.rollback().expect("end");
+    }
+
+    #[test]
+    fn tclose_spills_and_a_repeated_key_stops() {
+        let src = "TCLOSE RELATION { parent INT, child INT } {
+            TUPLE { parent 1, child 2 },
+            TUPLE { parent 2, child 3 }
+        } { parent, child }";
+        let wide = tclose_run(src, None).expect("wide");
+        let tight = tclose_run(src, Some(1)).expect("tight");
+        let mid = tclose_run(src, Some(40)).expect("mid");
+        assert_eq!(wide.relation, tight.relation);
+        assert_eq!(wide.relation, mid.relation);
+        assert_eq!(wide.relation.len(), 3);
+        assert_eq!(wide.fuel, tight.fuel);
+        assert_eq!(wide.fuel, mid.fuel);
+        assert!(tight.temps_during);
+        assert!(tight.temps_after.is_empty());
+        let crowded = "TCLOSE RELATION { parent INT, child INT } {
+            TUPLE { parent 1, child 2 },
+            TUPLE { parent 1, child 3 },
+            TUPLE { parent 4, child 1 }
+        } { parent, child }";
+        let err = tclose_run(crowded, Some(1)).expect_err("same key");
+        assert_eq!(err.kind, ErrorKind::Limits(LimitKind::Memory));
+        assert_eq!(err.message, "hash memory is exhausted");
+    }
+
+    #[test]
+    fn tclose_stops_when_fuel_runs_out() {
+        let tmp = TempDir::new();
+        let mut db = Database::open(
+            tmp.0.join("foo.rels"),
+            OpenOptions {
+                create: true,
+                fuel: 4,
+                ..OpenOptions::default()
+            },
+        )
+        .expect("create");
+        exec(
+            &mut db,
+            "RELATION Parts { parent INT, child INT } { KEY { parent, child } };",
+        );
+        let mut txn = db.begin().expect("begin");
+        for (parent, child) in [(1, 2), (2, 3), (3, 4)] {
+            txn.insert("Parts", &row(vec![Value::Int(parent), Value::Int(child)]))
+                .expect("edge");
+        }
+        let mut cur = txn.query("TCLOSE Parts { parent, child }").expect("close");
+        let mut yielded = 0;
+        let err = loop {
+            match cur.next() {
+                Ok(Some(_)) => yielded += 1,
+                Ok(None) => panic!("closure finished inside the fuel cap"),
+                Err(err) => break err,
+            }
+        };
+        assert_eq!(yielded, 1);
+        assert_eq!(err.kind, ErrorKind::Limits(LimitKind::Fuel));
+        drop(cur);
+        txn.rollback().expect("end");
+    }
+
+    #[test]
+    fn tclose_view_dumps_and_reloads() {
+        let tmp = TempDir::new();
+        let mut db = Database::open(tmp.0.join("a.rels"), creating()).expect("create");
+        exec(
+            &mut db,
+            "RELATION Parts { parent TEXT, child TEXT } { KEY { parent, child } };
+             INSERT Parts RELATION {
+               TUPLE { parent \"A\", child \"B\" },
+               TUPLE { parent \"B\", child \"C\" }
+             };
+             VIEW Closed AS TCLOSE Parts { parent, child };",
+        );
+        let script = db.dump().expect("dump");
+        assert!(script.contains("TCLOSE"));
+        let mut loaded = Database::open(tmp.0.join("b.rels"), creating()).expect("load");
+        loaded.execute_script(&script).expect("reload");
+        let mut txn = loaded.begin().expect("begin");
+        let rows = txn.query("Closed").expect("view").collect().expect("rows");
+        assert_eq!(rows.len(), 3);
+        txn.rollback().expect("end");
+    }
+
+    fn has_edge(relation: &RelationValue, parent: &str, child: &str) -> bool {
+        relation.iter().any(|tuple| {
+            tuple.values().get(0) == Some(&text(parent))
+                && tuple.values().get(1) == Some(&text(child))
+        })
+    }
+
+    #[derive(Debug)]
+    struct TCloseRun {
+        relation: RelationValue,
+        fuel: u64,
+        temps_during: bool,
+        temps_after: Vec<PathBuf>,
+    }
+
+    fn tclose_run(src: &str, hash_memory: Option<usize>) -> Result<TCloseRun> {
+        let tmp = TempDir::new();
+        let mut options = OpenOptions {
+            create: true,
+            ..OpenOptions::default()
+        };
+        if let Some(hash_memory) = hash_memory {
+            options.hash_memory = hash_memory;
+        }
+        let mut db = Database::open(tmp.0.join("foo.rels"), options).expect("create");
+        let mut txn = db.begin().expect("begin");
+        let mut cur = txn.query(src)?;
+        let mut rows = Vec::new();
+        let mut temps_during = false;
+        loop {
+            match cur.next() {
+                Ok(Some(tuple)) => {
+                    if !temps_during {
+                        temps_during = !temp_runs(&tmp.0).is_empty();
+                    }
+                    rows.push(tuple);
+                }
+                Ok(None) => break,
+                Err(err) => {
+                    drop(cur);
+                    let _ = txn.rollback();
+                    assert!(temp_runs(&tmp.0).is_empty());
+                    return Err(err);
+                }
+            }
+        }
+        if rows.is_empty() {
+            temps_during = !temp_runs(&tmp.0).is_empty();
+        }
+        let relation = RelationValue::try_new(cur.heading().clone(), rows).expect(src);
+        let fuel = cur.fuel_spent();
+        drop(cur);
+        let temps_after = temp_runs(&tmp.0);
+        txn.rollback().expect("end");
+        Ok(TCloseRun {
+            relation,
+            fuel,
+            temps_during,
+            temps_after,
+        })
     }
 
     fn temp_runs(dir: &Path) -> Vec<PathBuf> {

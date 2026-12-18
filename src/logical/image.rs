@@ -158,6 +158,7 @@ fn reads_stored_rel(bound: &Bound) -> bool {
         BoundKind::Project { input, .. }
         | BoundKind::Rename { input }
         | BoundKind::Group { input, .. }
+        | BoundKind::TClose { input, .. }
         | BoundKind::Wrap { input, .. }
         | BoundKind::Ungroup { input, .. }
         | BoundKind::Unwrap { input, .. } => reads_stored_rel(input),

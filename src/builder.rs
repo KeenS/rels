@@ -262,6 +262,17 @@ impl RelBuilder {
         })
     }
 
+    /// `TCLOSE`. The heading is unchanged. Bind checks the two attributes.
+    pub fn tclose(self, from: &str, to: &str) -> Self {
+        self.map(|input| {
+            Ok(RelExpr::TClose {
+                input: Box::new(input),
+                from: Ident::new(from)?,
+                to: Ident::new(to)?,
+            })
+        })
+    }
+
     /// `SUMMARIZE`.
     pub fn summarize(self, by: &[&str], aggs: Vec<AggItem>) -> Self {
         self.map(|input| {
@@ -971,6 +982,35 @@ impl<'a> CheckedRel<'a> {
                     .collect(),
             },
             heading,
+            ..self
+        })
+    }
+
+    /// `TCLOSE`. The heading stays. Both names exist, differ, and share a type.
+    pub fn tclose(self, from: &str, to: &str) -> Result<Self> {
+        if self.heading.len() != 2 {
+            return Err(Error::type_error("TCLOSE needs exactly two attributes"));
+        }
+        let from = Ident::new(from)?;
+        let to = Ident::new(to)?;
+        if from == to {
+            return Err(Error::type_error("TCLOSE attributes must differ"));
+        }
+        let from_attr = self.heading.get(&from).ok_or_else(|| {
+            Error::type_error(format!("TCLOSE attribute `{from}` is not in the heading"))
+        })?;
+        let to_attr = self.heading.get(&to).ok_or_else(|| {
+            Error::type_error(format!("TCLOSE attribute `{to}` is not in the heading"))
+        })?;
+        if from_attr.ty != to_attr.ty {
+            return Err(Error::type_error("TCLOSE attributes have different types"));
+        }
+        Ok(Self {
+            expr: RelExpr::TClose {
+                input: Box::new(self.expr),
+                from,
+                to,
+            },
             ..self
         })
     }
@@ -1698,7 +1738,8 @@ fn rel_refs(expr: &RelExpr, names: &BTreeSet<Ident>) -> bool {
         | RelExpr::Group { input, .. }
         | RelExpr::Ungroup { input, .. }
         | RelExpr::Wrap { input, .. }
-        | RelExpr::Unwrap { input, .. } => rel_refs(input, names),
+        | RelExpr::Unwrap { input, .. }
+        | RelExpr::TClose { input, .. } => rel_refs(input, names),
         RelExpr::Restrict { input, pred } => rel_refs(input, names) || bool_refs(pred, names),
         RelExpr::Join(left, right)
         | RelExpr::Times(left, right)

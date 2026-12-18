@@ -4,10 +4,6 @@ Features that fit the model rels already committed to. Rel's larger language is 
 
 ## Later
 
-### `TCLOSE`
-
-One bounded transitive-closure operator for parts explosions and trees. Fuel caps it. Recursive views and `WHILE` stay out.
-
 ### Read-only operators
 
 Inline a scalar or relation operator at bind, the way a view is inlined, so a constraint and a view can share one expression. The host language stays Rust. Control flow, `CALL`, and `EXECUTE` stay out.

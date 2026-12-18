@@ -69,6 +69,7 @@ fn push_children<'a>(op: &'a Op, stack: &mut Vec<&'a Op>) {
         | OpKind::Extend { input, .. }
         | OpKind::Summarize { input, .. }
         | OpKind::Group { input, .. }
+        | OpKind::TClose { input, .. }
         | OpKind::Ungroup { input, .. }
         | OpKind::Wrap { input, .. }
         | OpKind::Unwrap { input, .. }
@@ -238,6 +239,18 @@ fn rewrite_op(op: &Op) -> Result<Op> {
                 kind: OpKind::Group {
                     input: Box::new(input),
                     cols: cols.clone(),
+                },
+            }))
+        }
+        OpKind::TClose { input, from, to } => {
+            let input = rewrite_op(input)?;
+            Ok(stamp(Op {
+                heading: op.heading.clone(),
+                keys: None,
+                kind: OpKind::TClose {
+                    input: Box::new(input),
+                    from: *from,
+                    to: *to,
                 },
             }))
         }
@@ -1234,6 +1247,11 @@ fn fold_bound_kind(kind: &BoundKind) -> BoundKind {
             input: Box::new(fold_bound(input)),
             cols: cols.clone(),
         },
+        BoundKind::TClose { input, from, to } => BoundKind::TClose {
+            input: Box::new(fold_bound(input)),
+            from: *from,
+            to: *to,
+        },
         BoundKind::Top {
             input,
             from,
@@ -1678,6 +1696,7 @@ fn bound_can_fail(bound: &Bound) -> bool {
         BoundKind::Project { input, .. }
         | BoundKind::Rename { input }
         | BoundKind::Group { input, .. }
+        | BoundKind::TClose { input, .. }
         | BoundKind::Wrap { input, .. } => bound_can_fail(input),
         BoundKind::Top {
             input, from, to, ..
@@ -1719,6 +1738,7 @@ fn rel_can_fail(op: &Op) -> bool {
         OpKind::Project { input, .. }
         | OpKind::Rename { input }
         | OpKind::Group { input, .. }
+        | OpKind::TClose { input, .. }
         | OpKind::Wrap { input, .. } => rel_can_fail(input),
         OpKind::Top {
             input, from, to, ..
@@ -1829,6 +1849,7 @@ mod tests {
             | OpKind::Rename { input }
             | OpKind::Summarize { input, .. }
             | OpKind::Group { input, .. }
+            | OpKind::TClose { input, .. }
             | OpKind::Ungroup { input, .. }
             | OpKind::Wrap { input, .. }
             | OpKind::Unwrap { input, .. } => has_div(input),
