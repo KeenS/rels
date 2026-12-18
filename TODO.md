@@ -12,10 +12,6 @@ One bounded transitive-closure operator for parts explosions and trees. Fuel cap
 
 Inline a scalar or relation operator at bind, the way a view is inlined, so a constraint and a view can share one expression. The host language stays Rust. Control flow, `CALL`, and `EXECUTE` stay out.
 
-### Hash spill
-
-Hash tables error at the memory cap. Spill is the later physical step named in DESIGN.md.
-
 ### `rel!` macro
 
 A separate crate can wrap `Program::parse`. It lowers to the same AST.

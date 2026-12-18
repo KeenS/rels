@@ -7,9 +7,9 @@
 //! any of them. Inclusion dependencies are checked after that install. A query
 //! cursor that still contains a writer returns [`ErrorKind::Unsupported`]. A
 //! stored tuple, a literal row, a join or set
-//! output, an aggregate output, or a group or ungroup output spends one unit of
-//! fuel. Extend, wrap, unwrap, sort, `TOP`, and a `WITH` read do not spend it
-//! again. An image tuple spends one unit when it is placed in the result. An
+//! output, an aggregate output, a group or ungroup output, or a `TCLOSE` pair
+//! spends one unit of fuel. Extend, wrap, unwrap, sort, `TOP`, and a `WITH` read
+//! do not spend it again. A `TCLOSE` spill re-read does not spend it again. An image tuple spends one unit when it is placed in the result. An
 //! empty image spends none. `EXISTS` of an image spends one unit only when a
 //! tuple is found. An ordered `TOP` stops its index scan after the requested
 //! tuples, so the tail is not read and is not charged. A key bound seeks to the
@@ -18,8 +18,12 @@
 //! and keeps at most the end bound, up to `sort_memory`, without spilling.
 //! Sort keeps encoded tuples up to `sort_memory`, then writes
 //! `{db}-tmp-{pid}-{seq}` runs and merges them. Dropping the cursor unlinks
-//! those runs. Hash tables count encoded bytes against `hash_memory` and do not
-//! spill. An empty extend does not evaluate its items. A grand aggregate is one
+//! those runs. Hash tables count encoded bytes against `hash_memory`. Past that
+//! cap they write the same kind of run, partitioned by a key byte, and read one
+//! partition back. A single tuple may exceed the cap. A key that still does not
+//! fit after its bytes are exhausted is `Limits(Memory)`. Fuel is charged when
+//! a tuple is produced, not when a run is written. An empty extend does not
+//! evaluate its items. A grand aggregate is one
 //! row: `COUNT` is 0, and `SUM`, `MIN`, `MAX`, `AND`, and `OR` of that empty
 //! group are arithmetic errors. An empty grouping key yields one tuple. An empty
 //! relation-valued attribute disappears on ungroup. `WITH` evaluates its value
@@ -30,10 +34,10 @@
 //! [`Filter`]: crate::physical::PhysKind::Filter
 
 use std::cmp::Ordering;
-use std::collections::{BinaryHeap, HashMap, HashSet};
+use std::collections::{BTreeMap, BinaryHeap, HashMap, HashSet};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 
@@ -61,6 +65,7 @@ use crate::storage::vfs::{self, Storage};
 use crate::value::{Heading, Ident, RelationValue, Tuple, TypeRef, Value};
 
 use super::expr::{eval_bool, eval_extend_item, eval_group_aggregate, eval_scalar};
+use super::hashspill;
 use super::image::with_store;
 use super::interpret::{eval_aggregate_hosted, eval_bool_hosted, eval_scalar_hosted};
 
@@ -91,8 +96,17 @@ pub(super) struct Ctx {
     pub(super) loaded: HashMap<RelId, RelationValue>,
     /// Full stored tuples grouped by image join ordinals.
     pub(super) image_groups: HashMap<(RelId, Vec<u16>), HashMap<Vec<u8>, Vec<Tuple>>>,
+    /// Image hash tables that did not fit. Lookup reads one key's partition.
+    pub(super) image_spills: HashMap<(RelId, Vec<u16>), ImageSpill>,
     /// Operand of an image that shares no attribute with the current tuple.
     pub(super) image_full: HashMap<RelId, Vec<Tuple>>,
+}
+
+/// Partitioned image of one stored relation. `nodes` is keyed by the bucket prefix.
+pub(super) struct ImageSpill {
+    pub(super) columns: Vec<Layout>,
+    pub(super) ords: Vec<u16>,
+    pub(super) nodes: HashMap<Vec<u8>, BTreeMap<u8, PathBuf>>,
 }
 
 #[derive(Clone)]
@@ -177,6 +191,8 @@ enum Node {
     HashJoin {
         build: Box<Node>,
         probe: Box<Node>,
+        build_heading: Heading,
+        probe_heading: Heading,
         on: Vec<(u16, u16)>,
         build_is_left: bool,
         state: Box<HashState>,
@@ -195,6 +211,8 @@ enum Node {
     Semi {
         outer: Box<Node>,
         inner: Box<Node>,
+        outer_heading: Heading,
+        inner_heading: Heading,
         on: Vec<(u16, u16)>,
         anti: bool,
         state: Box<SemiState>,
@@ -271,6 +289,7 @@ enum Node {
     },
     Group {
         input: Box<Node>,
+        input_heading: Heading,
         cols: Vec<u16>,
         nested: Heading,
         keep: Vec<u16>,
@@ -314,12 +333,34 @@ enum Node {
     Empty,
 }
 
-struct HashState {
-    ready: bool,
-    map: HashMap<Vec<u8>, Vec<Tuple>>,
-    probe: Option<Tuple>,
-    matches: Vec<Tuple>,
-    pos: usize,
+enum HashState {
+    Start,
+    Probe {
+        map: HashMap<Vec<u8>, Vec<Tuple>>,
+        held: usize,
+        probe: Option<Tuple>,
+        matches: Vec<Tuple>,
+        pos: usize,
+    },
+    Parts {
+        stack: Vec<PartFrame>,
+        build_columns: Vec<Layout>,
+        probe_columns: Vec<Layout>,
+        map: HashMap<Vec<u8>, Vec<Tuple>>,
+        held: usize,
+        reader: Option<hashspill::TupleReader>,
+        current: Option<Tuple>,
+        matches: Vec<Tuple>,
+        pos: usize,
+    },
+}
+
+struct PartFrame {
+    depth: u32,
+    build: BTreeMap<u8, PathBuf>,
+    probe: BTreeMap<u8, PathBuf>,
+    buckets: Vec<u8>,
+    index: usize,
 }
 
 enum MergeState {
@@ -347,8 +388,20 @@ struct NestState {
     pos: usize,
 }
 
-struct SemiState {
-    keys: Option<HashSet<Vec<u8>>>,
+enum SemiState {
+    Start,
+    Mem {
+        keys: HashSet<Vec<u8>>,
+        held: usize,
+    },
+    Disk {
+        stack: Vec<PairFrame>,
+        keys: HashSet<Vec<u8>>,
+        held: usize,
+        reader: Option<hashspill::TupleReader>,
+        outer_columns: Vec<Layout>,
+        inner_columns: Vec<Layout>,
+    },
 }
 
 struct IndexState {
@@ -366,18 +419,37 @@ enum SetKind {
 
 enum SetState {
     Build,
-    /// `right` holds encoded right tuples. Union also keeps those tuples.
+    /// `right` holds encoded right keys. Union also keeps those tuples.
+    /// `held` is the right side. `seen_bytes` is the left keys read so far.
     Left {
         seen: HashSet<Vec<u8>>,
         right: HashSet<Vec<u8>>,
         extra: Vec<Tuple>,
+        held: usize,
+        seen_bytes: usize,
     },
     Extra {
         seen: HashSet<Vec<u8>>,
         rows: Vec<Tuple>,
         pos: usize,
+        held: usize,
+    },
+    Disk {
+        stack: Vec<PairFrame>,
+        left_columns: Vec<Layout>,
+        right_columns: Vec<Layout>,
+        pending: Vec<Tuple>,
+        pos: usize,
     },
     Done,
+}
+
+struct PairFrame {
+    depth: u32,
+    left: BTreeMap<u8, PathBuf>,
+    right: BTreeMap<u8, PathBuf>,
+    buckets: Vec<u8>,
+    index: usize,
 }
 
 struct AggState {
@@ -389,6 +461,8 @@ struct AggState {
     pending: Option<Tuple>,
     saw: bool,
     done: bool,
+    held: usize,
+    spill: Option<SpillSource>,
 }
 
 struct GroupState {
@@ -397,6 +471,22 @@ struct GroupState {
     groups: Vec<(Tuple, Vec<Tuple>)>,
     pos: usize,
     pending: Option<Tuple>,
+    held: usize,
+    spill: Option<SpillSource>,
+}
+
+struct SpillSource {
+    stack: Vec<OneSide>,
+    columns: Vec<Layout>,
+    pending: Vec<Tuple>,
+    pos: usize,
+}
+
+struct OneSide {
+    depth: u32,
+    parts: BTreeMap<u8, PathBuf>,
+    buckets: Vec<u8>,
+    index: usize,
 }
 
 struct UngroupState {
@@ -558,6 +648,7 @@ pub(crate) fn execute_write<S: Storage>(
         withs: Vec::new(),
         loaded: HashMap::new(),
         image_groups: HashMap::new(),
+        image_spills: HashMap::new(),
         image_full: HashMap::new(),
     };
     let rows = run_write(pager, &mut ctx, &snap, &planned)?;
@@ -701,6 +792,7 @@ fn limits_ctx(
         withs: Vec::new(),
         loaded: HashMap::new(),
         image_groups: HashMap::new(),
+        image_spills: HashMap::new(),
         image_full: HashMap::new(),
     }
 }
@@ -788,6 +880,7 @@ fn open_query_in<'a, S: Storage>(
             withs: Vec::new(),
             loaded: HashMap::new(),
             image_groups: HashMap::new(),
+            image_spills: HashMap::new(),
             image_full: HashMap::new(),
         },
         root,
@@ -1120,15 +1213,11 @@ fn build(op: &PhysOp) -> Result<Node> {
         } => Node::HashJoin {
             build: Box::new(build(child)?),
             probe: Box::new(build(probe)?),
+            build_heading: child.heading.clone(),
+            probe_heading: probe.heading.clone(),
             on: on.clone(),
             build_is_left: *build_is_left,
-            state: Box::new(HashState {
-                ready: false,
-                map: HashMap::new(),
-                probe: None,
-                matches: Vec::new(),
-                pos: 0,
-            }),
+            state: Box::new(HashState::Start),
         },
         PhysKind::MergeJoin { left, right, on } => Node::MergeJoin {
             left: Box::new(build(left)?),
@@ -1152,16 +1241,20 @@ fn build(op: &PhysOp) -> Result<Node> {
         PhysKind::HashSemi { outer, inner, on } => Node::Semi {
             outer: Box::new(build(outer)?),
             inner: Box::new(build(inner)?),
+            outer_heading: outer.heading.clone(),
+            inner_heading: inner.heading.clone(),
             on: on.clone(),
             anti: false,
-            state: Box::new(SemiState { keys: None }),
+            state: Box::new(SemiState::Start),
         },
         PhysKind::HashAnti { outer, inner, on } => Node::Semi {
             outer: Box::new(build(outer)?),
             inner: Box::new(build(inner)?),
+            outer_heading: outer.heading.clone(),
+            inner_heading: inner.heading.clone(),
             on: on.clone(),
             anti: true,
-            state: Box::new(SemiState { keys: None }),
+            state: Box::new(SemiState::Start),
         },
         PhysKind::IndexNestedLoop {
             outer,
@@ -1403,10 +1496,22 @@ fn step<S: Storage>(pager: &mut Pager<S>, ctx: &mut Ctx, node: &mut Node) -> Res
         Node::HashJoin {
             build,
             probe,
+            build_heading,
+            probe_heading,
             on,
             build_is_left,
             state,
-        } => hash_join_next(pager, ctx, build, probe, on, *build_is_left, state),
+        } => hash_join_next(
+            pager,
+            ctx,
+            build,
+            probe,
+            build_heading,
+            probe_heading,
+            on,
+            *build_is_left,
+            state,
+        ),
         Node::MergeJoin {
             left,
             right,
@@ -1417,10 +1522,22 @@ fn step<S: Storage>(pager: &mut Pager<S>, ctx: &mut Ctx, node: &mut Node) -> Res
         Node::Semi {
             outer,
             inner,
+            outer_heading,
+            inner_heading,
             on,
             anti,
             state,
-        } => semi_next(pager, ctx, outer, inner, on, *anti, state),
+        } => semi_next(
+            pager,
+            ctx,
+            outer,
+            inner,
+            outer_heading,
+            inner_heading,
+            on,
+            *anti,
+            state,
+        ),
         Node::IndexJoin {
             outer,
             outer_is_left,
@@ -1493,11 +1610,12 @@ fn step<S: Storage>(pager: &mut Pager<S>, ctx: &mut Ctx, node: &mut Node) -> Res
         }
         Node::Group {
             input,
+            input_heading,
             cols,
             nested,
             keep,
             state,
-        } => group_next(pager, ctx, input, cols, nested, keep, state),
+        } => group_next(pager, ctx, input, input_heading, cols, nested, keep, state),
         Node::Wrap { input, cols, keep } => wrap_next(pager, ctx, input, cols, keep),
         Node::Ungroup {
             input,
@@ -1854,10 +1972,22 @@ struct IndexProbe<'a> {
     lookup: bool,
 }
 
+#[derive(Clone, Copy)]
 struct SetSpec<'a> {
     left_heading: &'a Heading,
     right_heading: &'a Heading,
     op: SetKind,
+}
+
+struct Held {
+    key: Vec<u8>,
+    tuple: Tuple,
+    bytes: usize,
+}
+
+enum Collected {
+    Mem { rows: Vec<Held>, held: usize },
+    Disk(BTreeMap<u8, PathBuf>),
 }
 
 fn hash_join_next<S: Storage>(
@@ -1865,6 +1995,8 @@ fn hash_join_next<S: Storage>(
     ctx: &mut Ctx,
     build: &mut Node,
     probe: &mut Node,
+    build_heading: &Heading,
+    probe_heading: &Heading,
     on: &[(u16, u16)],
     build_is_left: bool,
     state: &mut HashState,
@@ -1879,40 +2011,458 @@ fn hash_join_next<S: Storage>(
     } else {
         left_ords(on)
     };
-    if !state.ready {
-        while let Some(tuple) = step(pager, ctx, build)? {
-            let key = key_bytes(&tuple, &build_ords)?;
-            let payload = encode_tuple(&tuple)?;
-            remember(ctx, key.len() + payload.len())?;
-            state.map.entry(key).or_default().push(tuple);
-        }
-        state.ready = true;
+    if matches!(state, HashState::Start) {
+        let collected = collect_keyed(pager, ctx, build, 0, |tuple| key_bytes(tuple, &build_ords))?;
+        *state = match collected {
+            Collected::Mem { rows, held } => HashState::Probe {
+                map: held_map(rows),
+                held,
+                probe: None,
+                matches: Vec::new(),
+                pos: 0,
+            },
+            Collected::Disk(build_parts) => {
+                let probe_parts =
+                    write_keyed(pager, ctx, probe, 0, |tuple| key_bytes(tuple, &probe_ords))?;
+                HashState::Parts {
+                    stack: vec![part_frame(0, build_parts, probe_parts)],
+                    build_columns: heading_layouts(pager, build_heading)?,
+                    probe_columns: heading_layouts(pager, probe_heading)?,
+                    map: HashMap::new(),
+                    held: 0,
+                    reader: None,
+                    current: None,
+                    matches: Vec::new(),
+                    pos: 0,
+                }
+            }
+        };
     }
     let shared = right_ords(on);
+    match state {
+        HashState::Start => Err(internal("join")),
+        HashState::Probe {
+            map,
+            held,
+            probe: probe_row,
+            matches,
+            pos,
+        } => probe_map(
+            pager,
+            ctx,
+            probe,
+            map,
+            held,
+            probe_row,
+            matches,
+            pos,
+            &probe_ords,
+            &shared,
+            build_is_left,
+        ),
+        HashState::Parts {
+            stack,
+            build_columns,
+            probe_columns,
+            map,
+            held,
+            reader,
+            current,
+            matches,
+            pos,
+        } => spill_join_next(
+            ctx,
+            stack,
+            build_columns,
+            probe_columns,
+            map,
+            held,
+            reader,
+            current,
+            matches,
+            pos,
+            &build_ords,
+            &probe_ords,
+            &shared,
+            build_is_left,
+        ),
+    }
+}
+
+fn probe_map<S: Storage>(
+    pager: &mut Pager<S>,
+    ctx: &mut Ctx,
+    input: &mut Node,
+    map: &HashMap<Vec<u8>, Vec<Tuple>>,
+    held: &mut usize,
+    probe: &mut Option<Tuple>,
+    matches: &mut Vec<Tuple>,
+    pos: &mut usize,
+    probe_ords: &[u16],
+    shared: &[u16],
+    build_is_left: bool,
+) -> Result<Option<Tuple>> {
     loop {
-        if state.pos >= state.matches.len() {
-            let Some(tuple) = step(pager, ctx, probe)? else {
+        if *pos >= matches.len() {
+            let Some(tuple) = step(pager, ctx, input)? else {
+                hashspill::release(ctx, *held);
+                *held = 0;
                 return Ok(None);
             };
-            let key = key_bytes(&tuple, &probe_ords)?;
-            let matches = state.map.get(&key).cloned().unwrap_or_default();
-            state.probe = Some(tuple);
-            state.matches = matches;
-            state.pos = 0;
+            let key = key_bytes(&tuple, probe_ords)?;
+            *matches = map.get(&key).cloned().unwrap_or_default();
+            *probe = Some(tuple);
+            *pos = 0;
         }
-        if state.pos >= state.matches.len() {
+        if *pos >= matches.len() {
             continue;
         }
-        let probe_tuple = state.probe.clone().ok_or_else(|| internal("join"))?;
-        let build_tuple = state.matches[state.pos].clone();
+        let probe_tuple = probe.clone().ok_or_else(|| internal("join"))?;
+        let build_tuple = matches[*pos].clone();
         let tuple = if build_is_left {
-            joined(&build_tuple, &probe_tuple, &shared)?
+            joined(&build_tuple, &probe_tuple, shared)?
         } else {
-            joined(&probe_tuple, &build_tuple, &shared)?
+            joined(&probe_tuple, &build_tuple, shared)?
         };
         charge(ctx)?;
-        state.pos += 1;
+        *pos += 1;
         return Ok(Some(tuple));
+    }
+}
+
+fn spill_join_next(
+    ctx: &mut Ctx,
+    stack: &mut Vec<PartFrame>,
+    build_columns: &[Layout],
+    probe_columns: &[Layout],
+    map: &mut HashMap<Vec<u8>, Vec<Tuple>>,
+    held: &mut usize,
+    reader: &mut Option<hashspill::TupleReader>,
+    current: &mut Option<Tuple>,
+    matches: &mut Vec<Tuple>,
+    pos: &mut usize,
+    build_ords: &[u16],
+    probe_ords: &[u16],
+    shared: &[u16],
+    build_is_left: bool,
+) -> Result<Option<Tuple>> {
+    loop {
+        if *pos < matches.len() {
+            let probe_tuple = current.clone().ok_or_else(|| internal("join"))?;
+            let build_tuple = matches[*pos].clone();
+            let tuple = if build_is_left {
+                joined(&build_tuple, &probe_tuple, shared)?
+            } else {
+                joined(&probe_tuple, &build_tuple, shared)?
+            };
+            charge(ctx)?;
+            *pos += 1;
+            return Ok(Some(tuple));
+        }
+        if let Some(probe) = reader.as_mut() {
+            if let Some(tuple) = probe.next()? {
+                let key = key_bytes(&tuple, probe_ords)?;
+                *matches = map.get(&key).cloned().unwrap_or_default();
+                *current = Some(tuple);
+                *pos = 0;
+                continue;
+            }
+            hashspill::release(ctx, *held);
+            *held = 0;
+            map.clear();
+            *reader = None;
+            *current = None;
+            matches.clear();
+        }
+        if stack.last().is_none() {
+            return Ok(None);
+        }
+        if stack
+            .last()
+            .is_some_and(|frame| frame.index >= frame.buckets.len())
+        {
+            stack.pop();
+            continue;
+        }
+        let (_bucket, depth, build_path, probe_path) = {
+            let frame = stack.last_mut().ok_or_else(|| internal("join"))?;
+            let bucket = frame.buckets[frame.index];
+            frame.index += 1;
+            (
+                bucket,
+                frame.depth,
+                frame.build.get(&bucket).cloned(),
+                frame.probe.get(&bucket).cloned(),
+            )
+        };
+        let Some(build_path) = build_path else {
+            continue;
+        };
+        let (count, bytes) = hashspill::inspect(&build_path)?;
+        if count == 0 {
+            continue;
+        }
+        if count > 1 && bytes > hashspill::room(ctx) {
+            if depth >= hashspill::DEPTH_LIMIT {
+                return Err(hashspill::exhausted());
+            }
+            let child_build = repartition(ctx, &build_path, build_columns, depth + 1, |tuple| {
+                key_bytes(tuple, build_ords)
+            })?;
+            let separated = child_build.len() > 1
+                || keys_diverge(&build_path, build_columns, |tuple| {
+                    key_bytes(tuple, build_ords)
+                })?;
+            if !separated {
+                return Err(hashspill::exhausted());
+            }
+            let child_probe = match &probe_path {
+                Some(path) => repartition(ctx, path, probe_columns, depth + 1, |tuple| {
+                    key_bytes(tuple, probe_ords)
+                })?,
+                None => BTreeMap::new(),
+            };
+            stack.push(part_frame(depth + 1, child_build, child_probe));
+            continue;
+        }
+        let rows = hashspill::read_tuples(&build_path, build_columns)?;
+        ctx.hash_used = ctx.hash_used.saturating_add(bytes);
+        *held = bytes;
+        let mut grouped: HashMap<Vec<u8>, Vec<Tuple>> = HashMap::new();
+        for tuple in rows {
+            grouped
+                .entry(key_bytes(&tuple, build_ords)?)
+                .or_default()
+                .push(tuple);
+        }
+        *map = grouped;
+        *reader = match probe_path {
+            Some(path) => Some(hashspill::TupleReader::open(&path, probe_columns)?),
+            None => None,
+        };
+        matches.clear();
+        *pos = 0;
+        *current = None;
+    }
+}
+
+fn part_frame(depth: u32, build: BTreeMap<u8, PathBuf>, probe: BTreeMap<u8, PathBuf>) -> PartFrame {
+    let mut buckets: Vec<u8> = build.keys().copied().collect();
+    buckets.sort_unstable();
+    PartFrame {
+        depth,
+        build,
+        probe,
+        buckets,
+        index: 0,
+    }
+}
+
+fn held_map(rows: Vec<Held>) -> HashMap<Vec<u8>, Vec<Tuple>> {
+    let mut map: HashMap<Vec<u8>, Vec<Tuple>> = HashMap::new();
+    for row in rows {
+        map.entry(row.key).or_default().push(row.tuple);
+    }
+    map
+}
+
+fn collect_keyed<S: Storage>(
+    pager: &mut Pager<S>,
+    ctx: &mut Ctx,
+    input: &mut Node,
+    depth: u32,
+    mut key_of: impl FnMut(&Tuple) -> Result<Vec<u8>>,
+) -> Result<Collected> {
+    let mut rows = Vec::new();
+    let mut held = 0usize;
+    let mut writers: Option<BTreeMap<u8, hashspill::RunFile>> = None;
+    while let Some(tuple) = step(pager, ctx, input)? {
+        let key = key_of(&tuple)?;
+        let encoded = encode_tuple(&tuple)?;
+        let bytes = encoded.len();
+        if let Some(files) = writers.as_mut() {
+            write_bucket(ctx, files, hashspill::bucket(&key, depth), &tuple)?;
+            continue;
+        }
+        if bytes <= hashspill::room(ctx) {
+            remember(ctx, bytes)?;
+            held = held.saturating_add(bytes);
+            rows.push(Held { key, tuple, bytes });
+            continue;
+        }
+        let mut files = BTreeMap::new();
+        for row in rows.drain(..) {
+            hashspill::release(ctx, row.bytes);
+            write_bucket(
+                ctx,
+                &mut files,
+                hashspill::bucket(&row.key, depth),
+                &row.tuple,
+            )?;
+        }
+        held = 0;
+        write_bucket(ctx, &mut files, hashspill::bucket(&key, depth), &tuple)?;
+        writers = Some(files);
+    }
+    match writers {
+        Some(files) => Ok(Collected::Disk(finish_buckets(files))),
+        None => Ok(Collected::Mem { rows, held }),
+    }
+}
+
+fn write_keyed<S: Storage>(
+    pager: &mut Pager<S>,
+    ctx: &mut Ctx,
+    input: &mut Node,
+    depth: u32,
+    mut key_of: impl FnMut(&Tuple) -> Result<Vec<u8>>,
+) -> Result<BTreeMap<u8, PathBuf>> {
+    let mut files = BTreeMap::new();
+    while let Some(tuple) = step(pager, ctx, input)? {
+        let key = key_of(&tuple)?;
+        write_bucket(ctx, &mut files, hashspill::bucket(&key, depth), &tuple)?;
+    }
+    Ok(finish_buckets(files))
+}
+
+pub(super) fn write_bucket(
+    ctx: &mut Ctx,
+    files: &mut BTreeMap<u8, hashspill::RunFile>,
+    bucket: u8,
+    tuple: &Tuple,
+) -> Result<()> {
+    if !files.contains_key(&bucket) {
+        files.insert(bucket, hashspill::create_run(ctx)?);
+    }
+    files
+        .get_mut(&bucket)
+        .ok_or_else(|| internal("hash run"))?
+        .write_tuple(tuple)?;
+    Ok(())
+}
+
+pub(super) fn finish_buckets(files: BTreeMap<u8, hashspill::RunFile>) -> BTreeMap<u8, PathBuf> {
+    files
+        .into_iter()
+        .map(|(bucket, run)| (bucket, hashspill::finish(run)))
+        .collect()
+}
+
+pub(super) fn repartition(
+    ctx: &mut Ctx,
+    path: &Path,
+    columns: &[Layout],
+    depth: u32,
+    mut key_of: impl FnMut(&Tuple) -> Result<Vec<u8>>,
+) -> Result<BTreeMap<u8, PathBuf>> {
+    let mut reader = hashspill::TupleReader::open(path, columns)?;
+    let mut files = BTreeMap::new();
+    while let Some(tuple) = reader.next()? {
+        let key = key_of(&tuple)?;
+        write_bucket(ctx, &mut files, hashspill::bucket(&key, depth), &tuple)?;
+    }
+    Ok(finish_buckets(files))
+}
+
+fn pair_frame(depth: u32, left: BTreeMap<u8, PathBuf>, right: BTreeMap<u8, PathBuf>) -> PairFrame {
+    let mut buckets: Vec<u8> = left.keys().copied().chain(right.keys().copied()).collect();
+    buckets.sort_unstable();
+    buckets.dedup();
+    PairFrame {
+        depth,
+        left,
+        right,
+        buckets,
+        index: 0,
+    }
+}
+
+fn one_side(depth: u32, parts: BTreeMap<u8, PathBuf>) -> OneSide {
+    let mut buckets: Vec<u8> = parts.keys().copied().collect();
+    buckets.sort_unstable();
+    OneSide {
+        depth,
+        parts,
+        buckets,
+        index: 0,
+    }
+}
+
+/// Load the next partition that fits. `bytes` is charged by the caller.
+fn load_bucket(
+    ctx: &mut Ctx,
+    stack: &mut Vec<OneSide>,
+    columns: &[Layout],
+    mut key_of: impl FnMut(&Tuple) -> Result<Vec<u8>>,
+) -> Result<Option<(Vec<Tuple>, usize)>> {
+    loop {
+        if stack.is_empty() {
+            return Ok(None);
+        }
+        if stack
+            .last()
+            .is_some_and(|frame| frame.index >= frame.buckets.len())
+        {
+            stack.pop();
+            continue;
+        }
+        let (depth, path) = {
+            let frame = stack.last_mut().ok_or_else(|| internal("hash"))?;
+            let bucket = frame.buckets[frame.index];
+            frame.index += 1;
+            (frame.depth, frame.parts.get(&bucket).cloned())
+        };
+        let Some(path) = path else {
+            continue;
+        };
+        let (count, bytes) = hashspill::inspect(&path)?;
+        if count == 0 {
+            continue;
+        }
+        if count > 1 && bytes > hashspill::room(ctx) {
+            if depth >= hashspill::DEPTH_LIMIT {
+                return Err(hashspill::exhausted());
+            }
+            let child = repartition(ctx, &path, columns, depth + 1, &mut key_of)?;
+            let separated = child.len() > 1 || keys_diverge(&path, columns, &mut key_of)?;
+            if !separated {
+                return Err(hashspill::exhausted());
+            }
+            stack.push(one_side(depth + 1, child));
+            continue;
+        }
+        let rows = hashspill::read_tuples(&path, columns)?;
+        return Ok(Some((rows, bytes)));
+    }
+}
+
+/// `true` when the partition holds two different keys, even if this byte matches.
+pub(super) fn keys_diverge(
+    path: &Path,
+    columns: &[Layout],
+    mut key_of: impl FnMut(&Tuple) -> Result<Vec<u8>>,
+) -> Result<bool> {
+    let mut reader = hashspill::TupleReader::open(path, columns)?;
+    let Some(first) = reader.next()? else {
+        return Ok(false);
+    };
+    let key = key_of(&first)?;
+    while let Some(tuple) = reader.next()? {
+        if key_of(&tuple)? != key {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn side_diverges(
+    path: Option<&Path>,
+    columns: &[Layout],
+    key_of: impl FnMut(&Tuple) -> Result<Vec<u8>>,
+) -> Result<bool> {
+    match path {
+        Some(path) => keys_diverge(path, columns, key_of),
+        None => Ok(false),
     }
 }
 
@@ -2101,32 +2651,164 @@ fn semi_next<S: Storage>(
     ctx: &mut Ctx,
     outer: &mut Node,
     inner: &mut Node,
+    outer_heading: &Heading,
+    inner_heading: &Heading,
     on: &[(u16, u16)],
     anti: bool,
     state: &mut SemiState,
 ) -> Result<Option<Tuple>> {
-    if state.keys.is_none() {
-        let mut keys = HashSet::new();
-        let ords = right_ords(on);
-        while let Some(tuple) = step(pager, ctx, inner)? {
-            let key = key_bytes(&tuple, &ords)?;
-            let len = key.len();
-            if keys.insert(key) {
-                remember(ctx, len)?;
+    let outer_ords = left_ords(on);
+    let inner_ords = right_ords(on);
+    if matches!(state, SemiState::Start) {
+        let collected = collect_keyed(pager, ctx, inner, 0, |tuple| key_bytes(tuple, &inner_ords))?;
+        *state = match collected {
+            Collected::Mem { rows, held } => {
+                let mut keys = HashSet::new();
+                for row in rows {
+                    keys.insert(row.key);
+                }
+                SemiState::Mem { keys, held }
+            }
+            Collected::Disk(inner_parts) => {
+                let outer_parts =
+                    write_keyed(pager, ctx, outer, 0, |tuple| key_bytes(tuple, &outer_ords))?;
+                SemiState::Disk {
+                    stack: vec![pair_frame(0, outer_parts, inner_parts)],
+                    keys: HashSet::new(),
+                    held: 0,
+                    reader: None,
+                    outer_columns: heading_layouts(pager, outer_heading)?,
+                    inner_columns: heading_layouts(pager, inner_heading)?,
+                }
+            }
+        };
+    }
+    match state {
+        SemiState::Start => Err(internal("semi")),
+        SemiState::Mem { keys, held } => {
+            while let Some(tuple) = step(pager, ctx, outer)? {
+                let found = keys.contains(&key_bytes(&tuple, &outer_ords)?);
+                if found != anti {
+                    charge(ctx)?;
+                    return Ok(Some(tuple));
+                }
+            }
+            hashspill::release(ctx, *held);
+            *held = 0;
+            Ok(None)
+        }
+        SemiState::Disk {
+            stack,
+            keys,
+            held,
+            reader,
+            outer_columns,
+            inner_columns,
+        } => semi_disk_next(
+            ctx,
+            stack,
+            keys,
+            held,
+            reader,
+            outer_columns,
+            inner_columns,
+            &outer_ords,
+            &inner_ords,
+            anti,
+        ),
+    }
+}
+
+fn semi_disk_next(
+    ctx: &mut Ctx,
+    stack: &mut Vec<PairFrame>,
+    keys: &mut HashSet<Vec<u8>>,
+    held: &mut usize,
+    reader: &mut Option<hashspill::TupleReader>,
+    outer_columns: &[Layout],
+    inner_columns: &[Layout],
+    outer_ords: &[u16],
+    inner_ords: &[u16],
+    anti: bool,
+) -> Result<Option<Tuple>> {
+    loop {
+        if let Some(probe) = reader.as_mut() {
+            if let Some(tuple) = probe.next()? {
+                let found = keys.contains(&key_bytes(&tuple, outer_ords)?);
+                if found != anti {
+                    charge(ctx)?;
+                    return Ok(Some(tuple));
+                }
+                continue;
+            }
+            hashspill::release(ctx, *held);
+            *held = 0;
+            keys.clear();
+            *reader = None;
+        }
+        if stack.last().is_none() {
+            return Ok(None);
+        }
+        if stack
+            .last()
+            .is_some_and(|frame| frame.index >= frame.buckets.len())
+        {
+            stack.pop();
+            continue;
+        }
+        let (depth, outer_path, inner_path) = {
+            let frame = stack.last_mut().ok_or_else(|| internal("semi"))?;
+            let bucket = frame.buckets[frame.index];
+            frame.index += 1;
+            (
+                frame.depth,
+                frame.left.get(&bucket).cloned(),
+                frame.right.get(&bucket).cloned(),
+            )
+        };
+        let Some(outer_path) = outer_path else {
+            continue;
+        };
+        let (count, bytes) = match &inner_path {
+            Some(path) => hashspill::inspect(path)?,
+            None => (0, 0),
+        };
+        if count > 1 && bytes > hashspill::room(ctx) {
+            if depth >= hashspill::DEPTH_LIMIT {
+                return Err(hashspill::exhausted());
+            }
+            let child_inner = match &inner_path {
+                Some(path) => repartition(ctx, path, inner_columns, depth + 1, |tuple| {
+                    key_bytes(tuple, inner_ords)
+                })?,
+                None => BTreeMap::new(),
+            };
+            let inner_separated = match &inner_path {
+                Some(path) => {
+                    child_inner.len() > 1
+                        || keys_diverge(path, inner_columns, |tuple| key_bytes(tuple, inner_ords))?
+                }
+                None => true,
+            };
+            if !inner_separated {
+                return Err(hashspill::exhausted());
+            }
+            let child_outer = repartition(ctx, &outer_path, outer_columns, depth + 1, |tuple| {
+                key_bytes(tuple, outer_ords)
+            })?;
+            stack.push(pair_frame(depth + 1, child_outer, child_inner));
+            continue;
+        }
+        if let Some(path) = inner_path {
+            let rows = hashspill::read_tuples(&path, inner_columns)?;
+            ctx.hash_used = ctx.hash_used.saturating_add(bytes);
+            *held = bytes;
+            for tuple in rows {
+                keys.insert(key_bytes(&tuple, inner_ords)?);
             }
         }
-        state.keys = Some(keys);
+        *reader = Some(hashspill::TupleReader::open(&outer_path, outer_columns)?);
     }
-    let ords = left_ords(on);
-    while let Some(tuple) = step(pager, ctx, outer)? {
-        let key = key_bytes(&tuple, &ords)?;
-        let found = state.keys.as_ref().is_some_and(|keys| keys.contains(&key));
-        if found != anti {
-            charge(ctx)?;
-            return Ok(Some(tuple));
-        }
-    }
-    Ok(None)
 }
 
 fn index_join_next<S: Storage>(
@@ -2194,43 +2876,55 @@ fn set_next<S: Storage>(
         let current = std::mem::replace(state, SetState::Done);
         match current {
             SetState::Build => {
-                let mut keys = HashSet::new();
-                let mut extra = Vec::new();
-                while let Some(tuple) = step(pager, ctx, right)? {
-                    let aligned = align(spec.right_heading, &tuple, spec.left_heading)?;
-                    let key = encode_tuple_key(aligned.values())?;
-                    if keys.insert(key.clone()) {
-                        let mut bytes = key.len();
-                        if matches!(spec.op, SetKind::Union) {
-                            bytes = bytes.saturating_add(encode_tuple(&aligned)?.len());
-                            extra.push(aligned);
+                let collected = collect_keyed(pager, ctx, right, 0, |tuple| {
+                    let aligned = align(spec.right_heading, tuple, spec.left_heading)?;
+                    encode_tuple_key(aligned.values())
+                })?;
+                *state = match collected {
+                    Collected::Mem { rows, held } => {
+                        hashspill::release(ctx, held);
+                        match absorb_right(ctx, spec, &rows)? {
+                            RightBuild::Mem { keys, extra, held } => SetState::Left {
+                                seen: HashSet::new(),
+                                right: keys,
+                                extra,
+                                held,
+                                seen_bytes: 0,
+                            },
+                            RightBuild::Disk(parts) => {
+                                disk_set_state(pager, ctx, left, spec, parts)?
+                            }
                         }
-                        remember(ctx, bytes)?;
                     }
-                }
-                *state = SetState::Left {
-                    seen: HashSet::new(),
-                    right: keys,
-                    extra,
+                    Collected::Disk(parts) => disk_set_state(pager, ctx, left, spec, parts)?,
                 };
             }
             SetState::Left {
                 mut seen,
                 right,
                 extra,
+                held,
+                mut seen_bytes,
             } => {
                 if let Some(tuple) = step(pager, ctx, left)? {
                     let key = encode_tuple_key(tuple.values())?;
                     let fresh = seen.insert(key.clone());
                     if fresh {
                         remember(ctx, key.len())?;
+                        seen_bytes = seen_bytes.saturating_add(key.len());
                     }
                     let keep = match spec.op {
                         SetKind::Union => fresh,
                         SetKind::Minus => fresh && !right.contains(&key),
                         SetKind::Intersect => fresh && right.contains(&key),
                     };
-                    *state = SetState::Left { seen, right, extra };
+                    *state = SetState::Left {
+                        seen,
+                        right,
+                        extra,
+                        held,
+                        seen_bytes,
+                    };
                     if keep {
                         charge(ctx)?;
                         return Ok(Some(tuple));
@@ -2240,13 +2934,21 @@ fn set_next<S: Storage>(
                         seen,
                         rows: extra,
                         pos: 0,
+                        held: held.saturating_add(seen_bytes),
                     };
                 } else {
+                    hashspill::release(ctx, held.saturating_add(seen_bytes));
                     *state = SetState::Done;
                 }
             }
-            SetState::Extra { seen, rows, pos } => {
+            SetState::Extra {
+                seen,
+                rows,
+                pos,
+                held,
+            } => {
                 if pos >= rows.len() {
+                    hashspill::release(ctx, held);
                     *state = SetState::Done;
                     return Ok(None);
                 }
@@ -2257,15 +2959,315 @@ fn set_next<S: Storage>(
                     seen,
                     rows,
                     pos: pos + 1,
+                    held,
                 };
                 if fresh {
                     charge(ctx)?;
                     return Ok(Some(tuple));
                 }
             }
+            SetState::Disk {
+                mut stack,
+                left_columns,
+                right_columns,
+                mut pending,
+                mut pos,
+            } => {
+                match set_disk_step(
+                    ctx,
+                    spec,
+                    &mut stack,
+                    &left_columns,
+                    &right_columns,
+                    &mut pending,
+                    &mut pos,
+                )? {
+                    Some(tuple) => {
+                        *state = SetState::Disk {
+                            stack,
+                            left_columns,
+                            right_columns,
+                            pending,
+                            pos,
+                        };
+                        return Ok(Some(tuple));
+                    }
+                    None => {
+                        *state = SetState::Done;
+                        return Ok(None);
+                    }
+                }
+            }
             SetState::Done => return Ok(None),
         }
     }
+}
+
+enum RightBuild {
+    Mem {
+        keys: HashSet<Vec<u8>>,
+        extra: Vec<Tuple>,
+        held: usize,
+    },
+    Disk(BTreeMap<u8, PathBuf>),
+}
+
+fn absorb_right(ctx: &mut Ctx, spec: SetSpec<'_>, rows: &[Held]) -> Result<RightBuild> {
+    let mut keys = HashSet::new();
+    let mut extra = Vec::new();
+    let mut held = 0usize;
+    for row in rows {
+        let aligned = align(spec.right_heading, &row.tuple, spec.left_heading)?;
+        let key = encode_tuple_key(aligned.values())?;
+        if !keys.insert(key.clone()) {
+            continue;
+        }
+        let mut bytes = key.len();
+        if matches!(spec.op, SetKind::Union) {
+            bytes = bytes.saturating_add(encode_tuple(&aligned)?.len());
+        }
+        if ctx.hash_used.saturating_add(bytes) > ctx.hash_memory {
+            hashspill::release(ctx, held);
+            return Ok(RightBuild::Disk(spill_right(ctx, spec, rows)?));
+        }
+        remember(ctx, bytes)?;
+        held = held.saturating_add(bytes);
+        if matches!(spec.op, SetKind::Union) {
+            extra.push(aligned);
+        }
+    }
+    Ok(RightBuild::Mem { keys, extra, held })
+}
+
+fn spill_right(ctx: &mut Ctx, spec: SetSpec<'_>, rows: &[Held]) -> Result<BTreeMap<u8, PathBuf>> {
+    let mut files = BTreeMap::new();
+    for row in rows {
+        let aligned = align(spec.right_heading, &row.tuple, spec.left_heading)?;
+        let key = encode_tuple_key(aligned.values())?;
+        write_bucket(ctx, &mut files, hashspill::bucket(&key, 0), &row.tuple)?;
+    }
+    Ok(finish_buckets(files))
+}
+
+fn disk_set_state<S: Storage>(
+    pager: &mut Pager<S>,
+    ctx: &mut Ctx,
+    left: &mut Node,
+    spec: SetSpec<'_>,
+    right_parts: BTreeMap<u8, PathBuf>,
+) -> Result<SetState> {
+    let left_parts = write_keyed(pager, ctx, left, 0, |tuple| {
+        encode_tuple_key(tuple.values())
+    })?;
+    Ok(SetState::Disk {
+        stack: vec![pair_frame(0, left_parts, right_parts)],
+        left_columns: heading_layouts(pager, spec.left_heading)?,
+        right_columns: heading_layouts(pager, spec.right_heading)?,
+        pending: Vec::new(),
+        pos: 0,
+    })
+}
+
+fn set_disk_step(
+    ctx: &mut Ctx,
+    spec: SetSpec<'_>,
+    stack: &mut Vec<PairFrame>,
+    left_columns: &[Layout],
+    right_columns: &[Layout],
+    pending: &mut Vec<Tuple>,
+    pos: &mut usize,
+) -> Result<Option<Tuple>> {
+    loop {
+        if *pos < pending.len() {
+            let tuple = pending[*pos].clone();
+            *pos += 1;
+            charge(ctx)?;
+            return Ok(Some(tuple));
+        }
+        pending.clear();
+        *pos = 0;
+        let Some(batch) = next_set_batch(ctx, spec, stack, left_columns, right_columns)? else {
+            return Ok(None);
+        };
+        *pending = batch;
+    }
+}
+
+fn next_set_batch(
+    ctx: &mut Ctx,
+    spec: SetSpec<'_>,
+    stack: &mut Vec<PairFrame>,
+    left_columns: &[Layout],
+    right_columns: &[Layout],
+) -> Result<Option<Vec<Tuple>>> {
+    loop {
+        if stack.is_empty() {
+            return Ok(None);
+        }
+        if stack
+            .last()
+            .is_some_and(|frame| frame.index >= frame.buckets.len())
+        {
+            stack.pop();
+            continue;
+        }
+        let (depth, left_path, right_path) = {
+            let frame = stack.last_mut().ok_or_else(|| internal("set"))?;
+            let bucket = frame.buckets[frame.index];
+            frame.index += 1;
+            (
+                frame.depth,
+                frame.left.get(&bucket).cloned(),
+                frame.right.get(&bucket).cloned(),
+            )
+        };
+        let (left_count, left_bytes) = inspect_path(left_path.as_deref())?;
+        let (right_count, right_bytes) = inspect_path(right_path.as_deref())?;
+        if left_count == 0 && right_count == 0 {
+            continue;
+        }
+        let bytes = left_bytes.saturating_add(right_bytes);
+        let multi = left_count > 1 || right_count > 1;
+        if multi && bytes > hashspill::room(ctx) {
+            if depth >= hashspill::DEPTH_LIMIT {
+                return collapsed_set(
+                    spec,
+                    left_path.as_deref(),
+                    right_path.as_deref(),
+                    left_columns,
+                    right_columns,
+                )
+                .map(Some);
+            }
+            let child_left = match &left_path {
+                Some(path) => repartition(ctx, path, left_columns, depth + 1, |tuple| {
+                    encode_tuple_key(tuple.values())
+                })?,
+                None => BTreeMap::new(),
+            };
+            let child_right = match &right_path {
+                Some(path) => repartition(ctx, path, right_columns, depth + 1, |tuple| {
+                    let aligned = align(spec.right_heading, tuple, spec.left_heading)?;
+                    encode_tuple_key(aligned.values())
+                })?,
+                None => BTreeMap::new(),
+            };
+            let diverges = side_diverges(left_path.as_deref(), left_columns, |tuple| {
+                encode_tuple_key(tuple.values())
+            })? || side_diverges(right_path.as_deref(), right_columns, |tuple| {
+                let aligned = align(spec.right_heading, tuple, spec.left_heading)?;
+                encode_tuple_key(aligned.values())
+            })?;
+            if child_left.len() > 1 || child_right.len() > 1 || diverges {
+                stack.push(pair_frame(depth + 1, child_left, child_right));
+                continue;
+            }
+            return collapsed_set(
+                spec,
+                left_path.as_deref(),
+                right_path.as_deref(),
+                left_columns,
+                right_columns,
+            )
+            .map(Some);
+        }
+        ctx.hash_used = ctx.hash_used.saturating_add(bytes);
+        let left_rows = read_path(left_path.as_deref(), left_columns)?;
+        let right_rows = read_path(right_path.as_deref(), right_columns)?;
+        let out = set_rows(spec, &left_rows, &right_rows)?;
+        hashspill::release(ctx, bytes);
+        return Ok(Some(out));
+    }
+}
+
+/// A bucket that cannot split is one set element, or an error when two keys remain.
+fn collapsed_set(
+    spec: SetSpec<'_>,
+    left_path: Option<&Path>,
+    right_path: Option<&Path>,
+    left_columns: &[Layout],
+    right_columns: &[Layout],
+) -> Result<Vec<Tuple>> {
+    let left_rows = collapse_side(left_path, left_columns, |tuple| {
+        encode_tuple_key(tuple.values())
+    })?;
+    let right_rows = collapse_side(right_path, right_columns, |tuple| {
+        let aligned = align(spec.right_heading, tuple, spec.left_heading)?;
+        encode_tuple_key(aligned.values())
+    })?;
+    set_rows(spec, &left_rows, &right_rows)
+}
+
+fn collapse_side(
+    path: Option<&Path>,
+    columns: &[Layout],
+    mut key_of: impl FnMut(&Tuple) -> Result<Vec<u8>>,
+) -> Result<Vec<Tuple>> {
+    let Some(path) = path else {
+        return Ok(Vec::new());
+    };
+    let mut reader = hashspill::TupleReader::open(path, columns)?;
+    let Some(first) = reader.next()? else {
+        return Ok(Vec::new());
+    };
+    let key = key_of(&first)?;
+    while let Some(tuple) = reader.next()? {
+        if key_of(&tuple)? != key {
+            return Err(hashspill::exhausted());
+        }
+    }
+    Ok(vec![first])
+}
+
+fn inspect_path(path: Option<&Path>) -> Result<(usize, usize)> {
+    match path {
+        Some(path) => hashspill::inspect(path),
+        None => Ok((0, 0)),
+    }
+}
+
+fn read_path(path: Option<&Path>, columns: &[Layout]) -> Result<Vec<Tuple>> {
+    match path {
+        Some(path) => hashspill::read_tuples(path, columns),
+        None => Ok(Vec::new()),
+    }
+}
+
+fn set_rows(spec: SetSpec<'_>, left_rows: &[Tuple], right_rows: &[Tuple]) -> Result<Vec<Tuple>> {
+    let mut right_keys = HashSet::new();
+    let mut extra = Vec::new();
+    for tuple in right_rows {
+        let aligned = align(spec.right_heading, tuple, spec.left_heading)?;
+        let key = encode_tuple_key(aligned.values())?;
+        if right_keys.insert(key) && matches!(spec.op, SetKind::Union) {
+            extra.push(aligned);
+        }
+    }
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for tuple in left_rows {
+        let key = encode_tuple_key(tuple.values())?;
+        if !seen.insert(key.clone()) {
+            continue;
+        }
+        let keep = match spec.op {
+            SetKind::Union => true,
+            SetKind::Minus => !right_keys.contains(&key),
+            SetKind::Intersect => right_keys.contains(&key),
+        };
+        if keep {
+            out.push(tuple.clone());
+        }
+    }
+    if matches!(spec.op, SetKind::Union) {
+        for tuple in extra {
+            let key = encode_tuple_key(tuple.values())?;
+            if seen.insert(key) {
+                out.push(tuple);
+            }
+        }
+    }
+    Ok(out)
 }
 
 fn index_matches<S: Storage>(
@@ -2439,6 +3441,8 @@ fn aggregate_node(
             pending: None,
             saw: false,
             done: false,
+            held: 0,
+            spill: None,
         }),
     })
 }
@@ -2469,6 +3473,7 @@ fn extend_next<S: Storage>(
 
 fn group_node(input: &PhysOp, cols: &[u16]) -> Result<Node> {
     Ok(Node::Group {
+        input_heading: input.heading.clone(),
         nested: heading_ords(&input.heading, cols)?,
         keep: keep_ords(&input.heading, cols),
         cols: cols.to_vec(),
@@ -2478,6 +3483,8 @@ fn group_node(input: &PhysOp, cols: &[u16]) -> Result<Node> {
             groups: Vec::new(),
             pos: 0,
             pending: None,
+            held: 0,
+            spill: None,
         }),
     })
 }
@@ -2501,46 +3508,114 @@ fn group_next<S: Storage>(
     pager: &mut Pager<S>,
     ctx: &mut Ctx,
     input: &mut Node,
+    input_heading: &Heading,
     cols: &[u16],
     nested: &Heading,
     keep: &[u16],
     state: &mut GroupState,
 ) -> Result<Option<Tuple>> {
+    if !state.ready && state.spill.is_none() {
+        let collected = collect_keyed(pager, ctx, input, 0, |tuple| key_bytes(tuple, keep))?;
+        match collected {
+            Collected::Mem { rows, held } => {
+                let mut map: HashMap<Vec<u8>, (Tuple, Vec<Tuple>)> = HashMap::new();
+                for row in rows {
+                    let key_tuple = Tuple::new(key_values(&row.tuple, keep)?);
+                    map.entry(row.key)
+                        .or_insert((key_tuple, Vec::new()))
+                        .1
+                        .push(row.tuple);
+                }
+                state.groups = if map.is_empty() && keep.is_empty() {
+                    vec![(Tuple::new(Vec::new()), Vec::new())]
+                } else {
+                    map.into_values().collect()
+                };
+                state.held = held;
+                state.ready = true;
+                state.pos = 0;
+            }
+            Collected::Disk(parts) => {
+                state.spill = Some(SpillSource {
+                    stack: vec![one_side(0, parts)],
+                    columns: heading_layouts(pager, input_heading)?,
+                    pending: Vec::new(),
+                    pos: 0,
+                });
+                state.ready = true;
+            }
+        }
+    }
+    if state.spill.is_some() {
+        return spill_group_next(ctx, cols, nested, keep, state);
+    }
     loop {
         if state.pending.is_some() {
             charge(ctx)?;
             state.pos += 1;
             return Ok(state.pending.take());
         }
-        if !state.ready {
-            let mut map: HashMap<Vec<u8>, (Tuple, Vec<Tuple>)> = HashMap::new();
-            while let Some(tuple) = step(pager, ctx, input)? {
-                let key_tuple = Tuple::new(key_values(&tuple, keep)?);
-                let key = encode_tuple_key(key_tuple.values())?;
-                let payload = encode_tuple(&tuple)?.len();
-                let bytes = if map.contains_key(&key) {
-                    payload
-                } else {
-                    key.len().saturating_add(payload)
-                };
-                remember(ctx, bytes)?;
-                map.entry(key)
-                    .or_insert((key_tuple, Vec::new()))
-                    .1
-                    .push(tuple);
-            }
-            state.groups = if map.is_empty() && keep.is_empty() {
-                vec![(Tuple::new(Vec::new()), Vec::new())]
-            } else {
-                map.into_values().collect()
-            };
-            state.ready = true;
-            state.pos = 0;
-        }
         if state.pos >= state.groups.len() {
+            hashspill::release(ctx, state.held);
+            state.held = 0;
             return Ok(None);
         }
         state.pending = Some(emit_group(cols, nested, &state.groups[state.pos])?);
+    }
+}
+
+fn spill_group_next(
+    ctx: &mut Ctx,
+    cols: &[u16],
+    nested: &Heading,
+    keep: &[u16],
+    state: &mut GroupState,
+) -> Result<Option<Tuple>> {
+    loop {
+        let ready = {
+            let spill = state.spill.as_ref().ok_or_else(|| internal("group"))?;
+            spill.pos < spill.pending.len()
+        };
+        if ready {
+            let spill = state.spill.as_mut().ok_or_else(|| internal("group"))?;
+            let tuple = spill.pending[spill.pos].clone();
+            spill.pos += 1;
+            charge(ctx)?;
+            return Ok(Some(tuple));
+        }
+        let columns = state
+            .spill
+            .as_ref()
+            .ok_or_else(|| internal("group"))?
+            .columns
+            .clone();
+        let loaded = {
+            let spill = state.spill.as_mut().ok_or_else(|| internal("group"))?;
+            load_bucket(ctx, &mut spill.stack, &columns, |tuple| {
+                key_bytes(tuple, keep)
+            })?
+        };
+        let Some((rows, bytes)) = loaded else {
+            return Ok(None);
+        };
+        ctx.hash_used = ctx.hash_used.saturating_add(bytes);
+        let mut map: HashMap<Vec<u8>, (Tuple, Vec<Tuple>)> = HashMap::new();
+        for tuple in rows {
+            let key = key_bytes(&tuple, keep)?;
+            let key_tuple = Tuple::new(key_values(&tuple, keep)?);
+            map.entry(key)
+                .or_insert((key_tuple, Vec::new()))
+                .1
+                .push(tuple);
+        }
+        let mut pending = Vec::new();
+        for group in map.into_values() {
+            pending.push(emit_group(cols, nested, &group)?);
+        }
+        hashspill::release(ctx, bytes);
+        let spill = state.spill.as_mut().ok_or_else(|| internal("group"))?;
+        spill.pending = pending;
+        spill.pos = 0;
     }
 }
 
@@ -2863,38 +3938,101 @@ fn hash_agg_next<S: Storage>(
     spec: AggSpec<'_>,
     state: &mut AggState,
 ) -> Result<Option<Tuple>> {
+    if !state.ready && state.spill.is_none() {
+        let collected = collect_keyed(pager, ctx, input, 0, |tuple| key_bytes(tuple, spec.group))?;
+        match collected {
+            Collected::Mem { rows, held } => {
+                let mut map: HashMap<Vec<u8>, Vec<Tuple>> = HashMap::new();
+                for row in rows {
+                    map.entry(row.key).or_default().push(row.tuple);
+                }
+                state.groups = if map.is_empty() && spec.group.is_empty() {
+                    vec![Vec::new()]
+                } else {
+                    map.into_values().collect()
+                };
+                state.held = held;
+                state.ready = true;
+                state.pos = 0;
+            }
+            Collected::Disk(parts) => {
+                state.spill = Some(SpillSource {
+                    stack: vec![one_side(0, parts)],
+                    columns: heading_layouts(pager, spec.input_heading)?,
+                    pending: Vec::new(),
+                    pos: 0,
+                });
+                state.ready = true;
+            }
+        }
+    }
+    if state.spill.is_some() {
+        return spill_agg_next(pager, ctx, spec, state);
+    }
     loop {
         if state.pending.is_some() {
             charge(ctx)?;
             state.pos += 1;
             return Ok(state.pending.take());
         }
-        if !state.ready {
-            let mut map: HashMap<Vec<u8>, Vec<Tuple>> = HashMap::new();
-            while let Some(tuple) = step(pager, ctx, input)? {
-                let key = key_bytes(&tuple, spec.group)?;
-                let payload = encode_tuple(&tuple)?.len();
-                let bytes = if map.contains_key(&key) {
-                    payload
-                } else {
-                    key.len().saturating_add(payload)
-                };
-                remember(ctx, bytes)?;
-                map.entry(key).or_default().push(tuple);
-            }
-            state.groups = if map.is_empty() && spec.group.is_empty() {
-                vec![Vec::new()]
-            } else {
-                map.into_values().collect()
-            };
-            state.ready = true;
-            state.pos = 0;
-        }
         if state.pos >= state.groups.len() {
+            hashspill::release(ctx, state.held);
+            state.held = 0;
             return Ok(None);
         }
         let finished = finish_group(pager, ctx, spec, &state.groups[state.pos])?;
         state.pending = Some(finished);
+    }
+}
+
+fn spill_agg_next<S: Storage>(
+    pager: &mut Pager<S>,
+    ctx: &mut Ctx,
+    spec: AggSpec<'_>,
+    state: &mut AggState,
+) -> Result<Option<Tuple>> {
+    loop {
+        let ready = {
+            let spill = state.spill.as_ref().ok_or_else(|| internal("aggregate"))?;
+            spill.pos < spill.pending.len()
+        };
+        if ready {
+            let spill = state.spill.as_mut().ok_or_else(|| internal("aggregate"))?;
+            let tuple = spill.pending[spill.pos].clone();
+            spill.pos += 1;
+            charge(ctx)?;
+            return Ok(Some(tuple));
+        }
+        let columns = state
+            .spill
+            .as_ref()
+            .ok_or_else(|| internal("aggregate"))?
+            .columns
+            .clone();
+        let loaded = {
+            let spill = state.spill.as_mut().ok_or_else(|| internal("aggregate"))?;
+            load_bucket(ctx, &mut spill.stack, &columns, |tuple| {
+                key_bytes(tuple, spec.group)
+            })?
+        };
+        let Some((rows, bytes)) = loaded else {
+            return Ok(None);
+        };
+        ctx.hash_used = ctx.hash_used.saturating_add(bytes);
+        let mut map: HashMap<Vec<u8>, Vec<Tuple>> = HashMap::new();
+        for tuple in rows {
+            map.entry(key_bytes(&tuple, spec.group)?)
+                .or_default()
+                .push(tuple);
+        }
+        let mut pending = Vec::new();
+        for members in map.into_values() {
+            pending.push(finish_group(pager, ctx, spec, &members)?);
+        }
+        hashspill::release(ctx, bytes);
+        let spill = state.spill.as_mut().ok_or_else(|| internal("aggregate"))?;
+        spill.pending = pending;
+        spill.pos = 0;
     }
 }
 

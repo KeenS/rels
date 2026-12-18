@@ -875,6 +875,11 @@ impl<'a> Cursor<'a> {
     pub fn collect(self) -> Result<RelationValue> {
         self.inner.collect()
     }
+
+    #[cfg(test)]
+    fn fuel_spent(&self) -> u64 {
+        self.inner.fuel_spent()
+    }
 }
 
 #[cfg_attr(not(test), allow(dead_code))]
@@ -2508,7 +2513,7 @@ mod tests {
     }
 
     #[test]
-    fn hash_memory_stops_a_join_and_a_scan_still_runs() {
+    fn hash_memory_spills_a_join_and_a_scan_still_runs() {
         let tmp = TempDir::new();
         let mut db = Database::open(
             tmp.0.join("foo.rels"),
@@ -2533,10 +2538,156 @@ mod tests {
             txn.query("P").expect("scan").collect().expect("scan").len(),
             1
         );
-        let err = must_err(txn.query("P JOIN Q").expect("join").collect());
-        assert_eq!(err.kind, ErrorKind::Limits(LimitKind::Memory));
-        assert_eq!(err.message, "hash memory is exhausted");
+        let joined = txn
+            .query("P JOIN Q")
+            .expect("join")
+            .collect()
+            .expect("join");
+        assert_eq!(joined.len(), 1);
+        assert!(temp_runs(&tmp.0).is_empty());
+        assert_eq!(
+            txn.query("Q").expect("scan").collect().expect("scan").len(),
+            1
+        );
         txn.rollback().expect("end");
+    }
+
+    #[test]
+    fn hash_spill_matches_a_full_memory_run() {
+        let schema = "RELATION P { id Int, city Text } { KEY { id } };
+             RELATION Q { city Text, n Int } { KEY { n } };";
+        let sources = [
+            "P JOIN Q",
+            "P MATCHING Q",
+            "P NOT MATCHING Q",
+            "SUMMARIZE P BY { city } : { n := COUNT() }",
+            "P { city } UNION Q { city }",
+            "P { city } MINUS Q { city }",
+            "P { city } INTERSECT Q { city }",
+            "P GROUP { city } AS g",
+        ];
+        let p_rows = [
+            row(vec![Value::Int(1), text("London")]),
+            row(vec![Value::Int(2), text("Paris")]),
+        ];
+        let q_rows = [
+            row(vec![text("London"), Value::Int(7)]),
+            row(vec![text("Paris"), Value::Int(8)]),
+        ];
+        for src in sources {
+            let wide = spill_case(schema, &p_rows, &q_rows, src, None);
+            let tight = spill_case(schema, &p_rows, &q_rows, src, Some(1));
+            assert_eq!(wide.relation, tight.relation, "{src}");
+            assert_eq!(wide.fuel, tight.fuel, "{src}");
+            assert!(tight.temps_after.is_empty(), "{src}");
+        }
+        let joined = spill_case(schema, &p_rows, &q_rows, "P JOIN Q", Some(1));
+        assert!(joined.temps_during);
+        assert!(joined.temps_after.is_empty());
+
+        let same_p = [
+            row(vec![Value::Int(1), text("London")]),
+            row(vec![Value::Int(2), text("London")]),
+        ];
+        let same_q = [
+            row(vec![text("London"), Value::Int(7)]),
+            row(vec![text("London"), Value::Int(8)]),
+        ];
+        for src in [
+            "P JOIN Q",
+            "SUMMARIZE P BY { city } : { n := COUNT() }",
+            "P GROUP { id } AS g",
+        ] {
+            let err = spill_err(schema, &same_p, &same_q, src);
+            assert_eq!(err.kind, ErrorKind::Limits(LimitKind::Memory), "{src}");
+            assert_eq!(err.message, "hash memory is exhausted", "{src}");
+        }
+    }
+
+    struct SpillRun {
+        relation: RelationValue,
+        fuel: u64,
+        temps_during: bool,
+        temps_after: Vec<PathBuf>,
+    }
+
+    fn spill_case(
+        schema: &str,
+        p_rows: &[Tuple],
+        q_rows: &[Tuple],
+        src: &str,
+        hash_memory: Option<usize>,
+    ) -> SpillRun {
+        let tmp = TempDir::new();
+        let mut options = OpenOptions {
+            create: true,
+            ..OpenOptions::default()
+        };
+        if let Some(hash_memory) = hash_memory {
+            options.hash_memory = hash_memory;
+        }
+        let mut db = Database::open(tmp.0.join("foo.rels"), options).expect("create");
+        exec(&mut db, schema);
+        let mut txn = db.begin().expect("begin");
+        for tuple in p_rows {
+            txn.insert("P", tuple).expect("P");
+        }
+        for tuple in q_rows {
+            txn.insert("Q", tuple).expect("Q");
+        }
+        let mut cur = txn.query(src).expect(src);
+        let mut rows = Vec::new();
+        let mut temps_during = false;
+        loop {
+            match cur.next().expect(src) {
+                Some(tuple) => {
+                    if !temps_during {
+                        temps_during = !temp_runs(&tmp.0).is_empty();
+                    }
+                    rows.push(tuple);
+                }
+                None => break,
+            }
+        }
+        if rows.is_empty() {
+            temps_during = !temp_runs(&tmp.0).is_empty();
+        }
+        let relation = RelationValue::try_new(cur.heading().clone(), rows).expect(src);
+        let fuel = cur.fuel_spent();
+        drop(cur);
+        let temps_after = temp_runs(&tmp.0);
+        txn.rollback().expect("end");
+        SpillRun {
+            relation,
+            fuel,
+            temps_during,
+            temps_after,
+        }
+    }
+
+    fn spill_err(schema: &str, p_rows: &[Tuple], q_rows: &[Tuple], src: &str) -> Error {
+        let tmp = TempDir::new();
+        let mut db = Database::open(
+            tmp.0.join("foo.rels"),
+            OpenOptions {
+                create: true,
+                hash_memory: 1,
+                ..OpenOptions::default()
+            },
+        )
+        .expect("create");
+        exec(&mut db, schema);
+        let mut txn = db.begin().expect("begin");
+        for tuple in p_rows {
+            txn.insert("P", tuple).expect("P");
+        }
+        for tuple in q_rows {
+            txn.insert("Q", tuple).expect("Q");
+        }
+        let err = must_err(txn.query(src).expect(src).collect());
+        assert!(temp_runs(&tmp.0).is_empty(), "{src}");
+        txn.rollback().expect("end");
+        err
     }
 
     #[test]
@@ -2647,7 +2798,7 @@ mod tests {
     }
 
     #[test]
-    fn hash_memory_stops_a_grouped_summarize() {
+    fn hash_memory_spills_a_grouped_summarize() {
         let tmp = TempDir::new();
         let mut db = Database::open(
             tmp.0.join("foo.rels"),
@@ -2662,13 +2813,13 @@ mod tests {
         let mut txn = db.begin().expect("begin");
         txn.insert("P", &row(vec![Value::Int(1), text("London")]))
             .expect("P");
-        let err = must_err(
-            txn.query("SUMMARIZE P BY { city } : { n := COUNT() }")
-                .expect("open")
-                .collect(),
-        );
-        assert_eq!(err.kind, ErrorKind::Limits(LimitKind::Memory));
-        assert_eq!(err.message, "hash memory is exhausted");
+        let rows = txn
+            .query("SUMMARIZE P BY { city } : { n := COUNT() }")
+            .expect("open")
+            .collect()
+            .expect("summarize");
+        assert_eq!(rows.len(), 1);
+        assert!(temp_runs(&tmp.0).is_empty());
         txn.rollback().expect("end");
     }
 
@@ -3184,7 +3335,7 @@ mod tests {
     }
 
     #[test]
-    fn hash_memory_stops_a_group() {
+    fn hash_memory_spills_a_group() {
         let tmp = TempDir::new();
         let mut db = Database::open(
             tmp.0.join("foo.rels"),
@@ -3199,9 +3350,13 @@ mod tests {
         let mut txn = db.begin().expect("begin");
         txn.insert("S", &row(vec![Value::Int(1), text("a")]))
             .expect("S");
-        let err = must_err(txn.query("S GROUP { city } AS g").expect("open").collect());
-        assert_eq!(err.kind, ErrorKind::Limits(LimitKind::Memory));
-        assert_eq!(err.message, "hash memory is exhausted");
+        let rows = txn
+            .query("S GROUP { city } AS g")
+            .expect("open")
+            .collect()
+            .expect("group");
+        assert_eq!(rows.len(), 1);
+        assert!(temp_runs(&tmp.0).is_empty());
         txn.rollback().expect("end");
     }
 

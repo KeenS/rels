@@ -416,12 +416,14 @@ fn hash_image_uses_memory_when_the_key_is_not_a_prefix() {
         "#,
     );
     let mut db = reopen(&path, 10_000, Some(1));
-    let err = fail(
-        &mut db,
-        "S EXTEND { shipments := (SP MATCHING TUPLE) { pno } };",
+    assert_eq!(
+        rel(
+            &mut db,
+            "S EXTEND { shipments := (SP MATCHING TUPLE) { pno } };"
+        )
+        .len(),
+        1
     );
-    assert_eq!(err.kind, ErrorKind::Limits(LimitKind::Memory));
-    assert_eq!(err.message, "hash memory is exhausted");
 }
 
 #[test]

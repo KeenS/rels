@@ -3,6 +3,7 @@
 //! Not a second public API. [`crate::txn::Txn`] owns the cursor.
 
 mod expr;
+mod hashspill;
 mod image;
 pub(crate) mod interpret;
 mod ops;

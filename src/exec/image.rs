@@ -6,7 +6,7 @@
 //! Returned image tuples spend fuel after duplicate removal. An empty image
 //! spends none. `EXISTS` spends one unit only when a tuple is found.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use crate::error::Result;
 use crate::logical::{Bound, ImagePlan, RelId, TypeEnv, image_plan};
@@ -18,8 +18,11 @@ use crate::storage::spill::decode_stored_tuple;
 use crate::storage::vfs::Storage;
 use crate::value::{Heading, RelationValue, Tuple, Value};
 
+use super::hashspill;
 use super::interpret::{Hosted, RelHost};
-use super::ops::{Ctx, ExecIndex, ExecRel, charge, internal, remember, slot, stored, tuple_from};
+use super::ops::{
+    self, Ctx, ExecIndex, ExecRel, ImageSpill, charge, internal, remember, slot, stored, tuple_from,
+};
 
 /// `ctx.types` is moved out for the call and written back before the result is returned.
 pub(super) fn with_store<S: Storage, T>(
@@ -35,6 +38,11 @@ pub(super) fn with_store<S: Storage, T>(
     };
     ctx.types = types;
     outcome
+}
+
+enum Prepared {
+    Mem(HashMap<Vec<u8>, Vec<Tuple>>),
+    Disk(ImageSpill),
 }
 
 struct StoreHost<'a, S: Storage> {
@@ -182,27 +190,137 @@ impl<S: Storage> StoreHost<'_, S> {
         if let Some(groups) = self.ctx.image_groups.get(&cache_key) {
             return Ok(groups.get(&outer_key).cloned().unwrap_or_default());
         }
-        let groups = self.build_groups(rel, &ords)?;
-        let rows = groups.get(&outer_key).cloned().unwrap_or_default();
-        self.ctx.image_groups.insert(cache_key, groups);
-        Ok(rows)
+        if self.ctx.image_spills.contains_key(&cache_key) {
+            return self.lookup_spill(cache_key, &outer_key);
+        }
+        match self.prepare_groups(rel, &ords)? {
+            Prepared::Mem(groups) => {
+                let rows = groups.get(&outer_key).cloned().unwrap_or_default();
+                self.ctx.image_groups.insert(cache_key, groups);
+                Ok(rows)
+            }
+            Prepared::Disk(spill) => {
+                self.ctx.image_spills.insert(cache_key.clone(), spill);
+                self.lookup_spill(cache_key, &outer_key)
+            }
+        }
     }
 
-    fn build_groups(&mut self, rel: RelId, ords: &[u16]) -> Result<HashMap<Vec<u8>, Vec<Tuple>>> {
+    fn prepare_groups(&mut self, rel: RelId, ords: &[u16]) -> Result<Prepared> {
         let decoded = self.scan_rel(rel)?;
+        if decoded.len() <= 1 {
+            let mut groups: HashMap<Vec<u8>, Vec<Tuple>> = HashMap::new();
+            for tuple in decoded {
+                let key = values_key(&tuple, ords)?;
+                let payload = encode_tuple(&tuple)?.len();
+                self.ctx.hash_used = self
+                    .ctx
+                    .hash_used
+                    .saturating_add(key.len().saturating_add(payload));
+                groups.entry(key).or_default().push(tuple);
+            }
+            return Ok(Prepared::Mem(groups));
+        }
         let mut groups: HashMap<Vec<u8>, Vec<Tuple>> = HashMap::new();
-        for tuple in decoded {
-            let key = values_key(&tuple, ords)?;
-            let payload = encode_tuple(&tuple)?.len();
+        let mut held = 0usize;
+        for tuple in &decoded {
+            let key = values_key(tuple, ords)?;
+            let payload = encode_tuple(tuple)?.len();
             let bytes = if groups.contains_key(&key) {
                 payload
             } else {
                 key.len().saturating_add(payload)
             };
+            if held.saturating_add(bytes) > hashspill::room(self.ctx) {
+                hashspill::release(self.ctx, held);
+                return Ok(Prepared::Disk(self.spill_image(rel, ords, &decoded)?));
+            }
             remember(self.ctx, bytes)?;
-            groups.entry(key).or_default().push(tuple);
+            held = held.saturating_add(bytes);
+            groups.entry(key).or_default().push(tuple.clone());
         }
-        Ok(groups)
+        Ok(Prepared::Mem(groups))
+    }
+
+    fn spill_image(&mut self, rel: RelId, ords: &[u16], rows: &[Tuple]) -> Result<ImageSpill> {
+        let columns = stored(self.ctx, rel)?.columns.clone();
+        let mut files = BTreeMap::new();
+        for tuple in rows {
+            let key = values_key(tuple, ords)?;
+            ops::write_bucket(self.ctx, &mut files, hashspill::bucket(&key, 0), tuple)?;
+        }
+        let mut nodes = HashMap::new();
+        nodes.insert(Vec::new(), ops::finish_buckets(files));
+        Ok(ImageSpill {
+            columns,
+            ords: ords.to_vec(),
+            nodes,
+        })
+    }
+
+    fn lookup_spill(
+        &mut self,
+        cache_key: (RelId, Vec<u16>),
+        outer_key: &[u8],
+    ) -> Result<Vec<Tuple>> {
+        let mut prefix = Vec::new();
+        loop {
+            let depth = u32::try_from(prefix.len()).map_err(|_| internal("image"))?;
+            let bucket = hashspill::bucket(outer_key, depth);
+            let path = self
+                .ctx
+                .image_spills
+                .get(&cache_key)
+                .and_then(|spill| spill.nodes.get(&prefix))
+                .and_then(|node| node.get(&bucket))
+                .cloned();
+            let Some(path) = path else {
+                return Ok(Vec::new());
+            };
+            let (count, bytes) = hashspill::inspect(&path)?;
+            if count == 0 {
+                return Ok(Vec::new());
+            }
+            let (columns, ords) = {
+                let spill = self
+                    .ctx
+                    .image_spills
+                    .get(&cache_key)
+                    .ok_or_else(|| internal("image"))?;
+                (spill.columns.clone(), spill.ords.clone())
+            };
+            if count > 1 && bytes > hashspill::room(self.ctx) {
+                if depth >= hashspill::DEPTH_LIMIT {
+                    return Err(hashspill::exhausted());
+                }
+                let child = ops::repartition(self.ctx, &path, &columns, depth + 1, |tuple| {
+                    values_key(tuple, &ords)
+                })?;
+                let separated = child.len() > 1
+                    || ops::keys_diverge(&path, &columns, |tuple| values_key(tuple, &ords))?;
+                if !separated {
+                    return Err(hashspill::exhausted());
+                }
+                prefix.push(bucket);
+                self.ctx
+                    .image_spills
+                    .get_mut(&cache_key)
+                    .ok_or_else(|| internal("image"))?
+                    .nodes
+                    .insert(prefix.clone(), child);
+                continue;
+            }
+            self.ctx.hash_used = self.ctx.hash_used.saturating_add(bytes);
+            let rows = hashspill::read_tuples(&path, &columns)?;
+            hashspill::release(self.ctx, bytes);
+            let mut matched = Vec::new();
+            for tuple in rows {
+                if values_key(&tuple, &ords)? == outer_key {
+                    matched.push(tuple);
+                }
+            }
+            return Ok(matched);
+        }
     }
 
     fn full_tuples(&mut self, rel: RelId) -> Result<Vec<Tuple>> {
