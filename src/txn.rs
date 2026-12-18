@@ -337,8 +337,8 @@ impl Database {
 
     /// Logical dump script.
     ///
-    /// The script is types, empty base relations, indexes, constraints, one
-    /// assignment of every base relation in `rel_id` order, then views. Load it
+    /// The script is types, empty base relations, operators, indexes, constraints,
+    /// one assignment of every base relation in `rel_id` order, then views. Load it
     /// with [`Self::execute_script`] on an empty database. Nested tuples and
     /// relations are literals. A decimal of scale 19 or more is `digits.digits`.
     pub fn dump(&mut self) -> Result<String> {
@@ -1362,7 +1362,7 @@ mod tests {
         assert_eq!(mode_bits(&path) & 0o022, 0);
         assert_eq!(mode_bits(&path) & 0o600, 0o600);
         let found = names(&mut db);
-        assert_eq!(found.len(), 14);
+        assert_eq!(found.len(), 15);
         assert!(found.iter().any(|name| name == "sys.Relations"));
         let salt = db.pager.header().expect("header").wal_salt;
         assert_ne!(salt, 0);
@@ -1774,6 +1774,11 @@ mod tests {
     fn exec_err(db: &mut Database, src: &str) -> Error {
         let program = script(src);
         must_err(db.transaction(|txn| txn.execute_ast(&program)))
+    }
+
+    fn query(db: &mut Database, src: &str) -> RelationValue {
+        db.transaction(|txn| txn.query(src).and_then(|cursor| cursor.collect()))
+            .unwrap_or_else(|err| panic!("{src}\n{err}"))
     }
 
     fn rows_of(db: &mut Database, root: u32, columns: &[Layout]) -> Vec<Tuple> {
@@ -3700,6 +3705,191 @@ mod tests {
         let rows = txn.query("Closed").expect("view").collect().expect("rows");
         assert_eq!(rows.len(), 3);
         txn.rollback().expect("end");
+    }
+
+    #[test]
+    fn an_operator_is_shared_by_a_constraint_and_a_view() {
+        let (_tmp, mut db) = fresh();
+        exec(
+            &mut db,
+            "OPERATOR positive(n INT) RETURNS BOOL;
+               n > 0
+             ;
+             RELATION S { id INT } { KEY { id } };
+             CONSTRAINT pos (S WHERE NOT positive(id)) EQ (S WHERE FALSE);
+             VIEW Pos AS S WHERE positive(id);
+             INSERT S RELATION { TUPLE { id 1 } };",
+        );
+        let err = exec_err(&mut db, "INSERT S RELATION { TUPLE { id 0 } };");
+        assert!(matches!(
+            err.kind,
+            ErrorKind::Constraint {
+                kind: crate::error::ConstraintKind::Database,
+                ..
+            }
+        ));
+        let stored = query(&mut db, "S");
+        assert_eq!(stored.len(), 1);
+        assert_eq!(
+            stored.iter().next().expect("row").values()[0],
+            Value::Int(1)
+        );
+        let err = exec_err(&mut db, "DROP OPERATOR positive;");
+        assert!(err.message.contains("still used"));
+        exec(
+            &mut db,
+            "DROP VIEW Pos; DROP CONSTRAINT pos; DROP OPERATOR positive;",
+        );
+    }
+
+    #[test]
+    fn an_operator_parameter_hides_the_attribute() {
+        let (_tmp, mut db) = fresh();
+        exec(
+            &mut db,
+            "RELATION SP { sno TEXT, city TEXT } { KEY { sno } };
+             INSERT SP RELATION {
+               TUPLE { sno \"S1\", city \"London\" },
+               TUPLE { sno \"S2\", city \"Paris\" }
+             };
+             OPERATOR supplied(wanted TEXT) RETURNS RELATION { sno TEXT, city TEXT };
+               SP WHERE city = wanted
+             ;
+             OPERATOR both(city TEXT) RETURNS RELATION { sno TEXT, city TEXT };
+               SP WHERE city = city
+             ;",
+        );
+        assert_eq!(query(&mut db, "supplied(\"London\")").len(), 1);
+        assert_eq!(query(&mut db, "both(\"London\")").len(), 2);
+    }
+
+    #[test]
+    fn operator_recursion_and_clashes_are_type_errors() {
+        let (_tmp, mut db) = fresh();
+        let err = exec_err(
+            &mut db,
+            "OPERATOR loop(n INT) RETURNS INT;
+               loop(n)
+             ;",
+        );
+        assert!(err.message.contains("recursive"));
+        let err = exec_err(
+            &mut db,
+            "TYPE Qty POSSREP { INT };
+             OPERATOR Qty(n INT) RETURNS INT;
+               n
+             ;",
+        );
+        assert!(err.message.contains("clashes with a type"));
+        exec(&mut db, "TYPE Qty POSSREP { INT };");
+        assert!(matches!(
+            query(&mut db, "TABLE_DEE EXTEND { v := Qty(1) }")
+                .iter()
+                .next()
+                .expect("row")
+                .values()[0],
+            Value::Nominal { ref rep, .. } if matches!(rep.as_ref(), Value::Int(1))
+        ));
+        exec(
+            &mut db,
+            "RELATION S { id INT } { KEY { id } };
+             OPERATOR S(n INT) RETURNS INT;
+               n
+             ;",
+        );
+        assert_eq!(
+            query(&mut db, "TABLE_DEE EXTEND { v := S(1) }")
+                .iter()
+                .next()
+                .expect("row")
+                .values()[0],
+            Value::Int(1)
+        );
+        let err = exec_err(&mut db, "S(1);");
+        assert!(err.message.contains("clashes with a relation"));
+    }
+
+    #[test]
+    fn sixteen_operators_inline_and_the_next_is_too_deep() {
+        let (_tmp, mut db) = fresh();
+        let mut src = String::from("OPERATOR o1() RETURNS INT;\n  1\n;\n");
+        for n in 2..=16 {
+            src.push_str(&format!(
+                "OPERATOR o{n}() RETURNS INT;\n  o{}()\n;\n",
+                n - 1
+            ));
+        }
+        exec(&mut db, &src);
+        let err = exec_err(&mut db, "OPERATOR o17() RETURNS INT;\n  o16()\n;");
+        assert!(matches!(err.kind, ErrorKind::Limits(LimitKind::PlanNodes)));
+        assert!(err.message.contains("operator is nested too deeply"));
+        assert_eq!(
+            query(&mut db, "TABLE_DEE EXTEND { n := o16() }")
+                .iter()
+                .next()
+                .expect("row")
+                .values()[0],
+            Value::Int(1)
+        );
+    }
+
+    #[test]
+    fn operators_dump_before_constraints_and_reload() {
+        let tmp = TempDir::new();
+        let mut db = Database::open(tmp.0.join("a.rels"), creating()).expect("create");
+        exec(
+            &mut db,
+            "OPERATOR positive(n INT) RETURNS BOOL;
+               n > 0
+             ;
+             RELATION S { id INT } { KEY { id } };
+             CONSTRAINT pos (S WHERE NOT positive(id)) EQ (S WHERE FALSE);
+             VIEW Pos AS S WHERE positive(id);
+             INSERT S RELATION { TUPLE { id 1 } };
+             RELATION SP { sno TEXT, city TEXT } { KEY { sno } };
+             OPERATOR supplied(wanted TEXT) RETURNS RELATION { sno TEXT, city TEXT };
+               SP WHERE city = wanted
+             ;",
+        );
+        let script = db.dump().expect("dump");
+        let operator = script.find("OPERATOR").expect("operator");
+        let constraint = script.find("CONSTRAINT").expect("constraint");
+        let view = script.find("VIEW").expect("view");
+        assert!(operator < constraint && constraint < view);
+        assert!(script.contains("wanted"));
+        let mut loaded = Database::open(tmp.0.join("b.rels"), creating()).expect("load");
+        loaded.execute_script(&script).expect("reload");
+        assert_eq!(query(&mut loaded, "Pos").len(), 1);
+    }
+
+    #[test]
+    fn a_zero_operator_root_still_opens() {
+        let tmp = TempDir::new();
+        let path = tmp.0.join("old.rels");
+        let mut db = Database::open(&path, creating()).expect("create");
+        exec(
+            &mut db,
+            "RELATION S { id INT } { KEY { id } };
+             INSERT S RELATION { TUPLE { id 1 } };",
+        );
+        let header = db.pager.header().expect("header");
+        assert_ne!(header.roots.operators, 0);
+        let page = header.encode().expect("encode");
+        for offset in (124..168).step_by(4) {
+            let word = u32::from_le_bytes(page[offset..offset + 4].try_into().expect("word"));
+            assert_eq!(word, 0, "{offset}");
+        }
+        let mut cleared = header;
+        cleared.roots.operators = 0;
+        db.pager
+            .write_page(0, cleared.encode().expect("encode"))
+            .expect("write");
+        db.checkpoint().expect("checkpoint");
+        db.close().expect("close");
+        let mut db = Database::open(&path, OpenOptions::default()).expect("reopen");
+        assert_eq!(query(&mut db, "S").len(), 1);
+        let rows = crate::catalog::catalog_rows(&mut db.pager, "sys.Operators").expect("catalog");
+        assert!(rows.is_empty());
     }
 
     fn has_edge(relation: &RelationValue, parent: &str, child: &str) -> bool {

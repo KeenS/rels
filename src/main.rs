@@ -616,6 +616,7 @@ fn write_has_param(write: &AstWrite) -> bool {
 fn rel_has_param(expr: &RelExpr) -> bool {
     match expr {
         RelExpr::Var(_) | RelExpr::Dee | RelExpr::Dum | RelExpr::Current => false,
+        RelExpr::Apply { args, .. } => args.iter().any(scalar_has_param),
         RelExpr::Literal { tuples, .. } => tuples.iter().any(|tuple| {
             tuple
                 .fields
@@ -656,6 +657,7 @@ fn rel_has_param(expr: &RelExpr) -> bool {
 fn bool_has_param(expr: &BoolExpr) -> bool {
     match expr {
         BoolExpr::Lit(_) => false,
+        BoolExpr::Value(scalar) => scalar_has_param(scalar),
         BoolExpr::Not(inner) => bool_has_param(inner),
         BoolExpr::And(left, right) | BoolExpr::Or(left, right) => {
             bool_has_param(left) || bool_has_param(right)
@@ -692,6 +694,7 @@ fn scalar_has_param(expr: &ScalarExpr) -> bool {
         }
         ScalarExpr::Tuple(fields) => fields.iter().any(|(_, scalar)| scalar_has_param(scalar)),
         ScalarExpr::Rel(expr) => rel_has_param(expr),
+        ScalarExpr::Apply { args, .. } => args.iter().any(scalar_has_param),
     }
 }
 

@@ -18,7 +18,7 @@ mod types;
 
 pub(crate) use bind::{
     bind_constraint, bind_database_constraint, bind_query, bind_query_infer, bind_writes,
-    bind_writes_infer,
+    bind_writes_infer, check_operator,
 };
 pub(crate) use codec::{decode_op, decode_pred, encode_op, encode_pred};
 pub(crate) use image::{
@@ -426,6 +426,14 @@ pub(crate) enum RelKind {
     System,
 }
 
+/// A read-only operator. Calls are inlined at bind, so this is not a bound blob.
+#[derive(Clone, Debug)]
+pub(crate) struct Operator {
+    pub(crate) params: Vec<(Ident, TypeRef)>,
+    pub(crate) returns: crate::ast::OperatorReturn,
+    pub(crate) body: crate::ast::OperatorBody,
+}
+
 /// Hand-built catalog for bind. This is not the checked builder's heading map.
 #[derive(Clone, Debug)]
 pub(crate) struct CatalogSnapshot {
@@ -433,6 +441,7 @@ pub(crate) struct CatalogSnapshot {
     pub(crate) types: TypeEnv,
     /// Type of `$1`, `$2`, … . Index 0 is `$1`.
     pub(crate) params: Vec<TypeRef>,
+    pub(crate) operators: std::collections::BTreeMap<Ident, Operator>,
 }
 
 impl CatalogSnapshot {
@@ -441,6 +450,7 @@ impl CatalogSnapshot {
             rels: std::collections::BTreeMap::new(),
             types: TypeEnv::new(),
             params: Vec::new(),
+            operators: std::collections::BTreeMap::new(),
         }
     }
 }
@@ -511,14 +521,14 @@ mod tests {
                 group: Vec::new(),
                 aggs: Vec::new(),
             }),
+            empty_op(OpKind::Group {
+                input: leaf(),
+                cols: Vec::new(),
+            }),
             empty_op(OpKind::TClose {
                 input: leaf(),
                 from: 0,
                 to: 1,
-            }),
-            empty_op(OpKind::Group {
-                input: leaf(),
-                cols: Vec::new(),
             }),
             empty_op(OpKind::Ungroup {
                 input: leaf(),

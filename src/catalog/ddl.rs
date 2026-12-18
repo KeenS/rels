@@ -8,18 +8,19 @@
 use std::cell::Cell;
 use std::collections::{BTreeSet, HashSet};
 
-use crate::ast::print::{bool_to_string, expr_to_string};
+use crate::ast::print::{bool_to_string, expr_to_string, statement_to_string};
 use crate::ast::{
-    BoolExpr, CaseArm, CaseBody, DropKind, IndexClause, IndexProperty, Literal, Pattern,
-    ProjectList, RelExpr, RelationDef, ScalarExpr, Statement, TypeDef, VariantDef,
+    BoolExpr, CaseArm, CaseBody, DropKind, IndexClause, IndexProperty, Literal, OperatorBody,
+    OperatorReturn, Pattern, Program, ProjectList, RelExpr, RelationDef, ScalarExpr, Statement,
+    TypeDef, VariantDef,
 };
 use crate::error::{Error, ErrorKind, LimitKind, Result};
 use crate::limits::MAX_CATALOG_OBJECTS;
 use crate::logical::{
     Bound, BoundBool, BoundCaseArm, BoundCaseBody, BoundKind, BoundPattern, BoundScalar,
-    CatalogSnapshot, Decl, Instantiation, Op, OpKind, RelId, RelKind, StoredRel, TypeEnv,
-    bind_constraint, bind_database_constraint, bind_query, decode_op, decode_pred, encode_op,
-    encode_pred, lower,
+    CatalogSnapshot, Decl, Instantiation, Op, OpKind, Operator, RelId, RelKind, StoredRel, TypeEnv,
+    bind_constraint, bind_database_constraint, bind_query, check_operator, decode_op, decode_pred,
+    encode_op, encode_pred, lower,
 };
 use crate::parse::{parse_bool, parse_expr, parse_type_only};
 use crate::storage::btree;
@@ -115,6 +116,12 @@ pub(crate) fn execute_statement<S: Storage>(
         Statement::TypeDef(def) => execute_type(pager, def),
         Statement::RelationDef(def) => execute_relation(pager, def),
         Statement::ViewDef { name, query } => execute_view(pager, name, query),
+        Statement::OperatorDef {
+            name,
+            params,
+            returns,
+            body,
+        } => execute_operator(pager, statement, name, params, returns, body),
         Statement::IndexDef {
             name,
             rel,
@@ -332,6 +339,175 @@ fn execute_view<S: Storage>(pager: &mut Pager<S>, name: &Ident, query: &RelExpr)
     })
 }
 
+fn execute_operator<S: Storage>(
+    pager: &mut Pager<S>,
+    statement: &Statement,
+    name: &Ident,
+    params: &[(Ident, TypeRef)],
+    returns: &OperatorReturn,
+    body: &OperatorBody,
+) -> Result<()> {
+    reserved(name)?;
+    let mut snap = load_snapshot(pager)?;
+    if snap.operators.contains_key(name) {
+        return Err(Error::type_error(format!(
+            "operator `{name}` already exists"
+        )));
+    }
+    if operator_clashes_with_type(&snap.types, name) {
+        return Err(Error::type_error(format!(
+            "operator `{name}` clashes with a type"
+        )));
+    }
+    let (old_decls, old_insts) = snapshot(&snap.types);
+    for (_, ty) in params {
+        snap.types.intern_type(ty)?;
+    }
+    match returns {
+        OperatorReturn::Scalar(ty) => snap.types.intern_type(ty)?,
+        OperatorReturn::Relation(heading) => snap.types.intern_heading(heading)?,
+    }
+    snap.operators.insert(
+        name.clone(),
+        Operator {
+            params: params.to_vec(),
+            returns: returns.clone(),
+            body: body.clone(),
+        },
+    );
+    check_operator(&mut snap, name)?;
+    close_insts(&mut snap.types)?;
+    let mut decs = BTreeSet::new();
+    collect_env_decs(&snap.types, &old_decls, &old_insts, &mut decs);
+    for (_, ty) in params {
+        collect_type_decs(ty, &mut decs);
+    }
+    match returns {
+        OperatorReturn::Scalar(ty) => collect_type_decs(ty, &mut decs),
+        OperatorReturn::Relation(heading) => {
+            for attr in heading.attrs() {
+                collect_type_decs(&attr.ty, &mut decs);
+            }
+        }
+    }
+    match body {
+        OperatorBody::Scalar(expr) => collect_scalar_decs(expr, &mut decs),
+        OperatorBody::Bool(expr) => collect_bool_decs(expr, &mut decs),
+        OperatorBody::Rel(expr) => collect_expr_decs(expr, &mut decs),
+    }
+    let mut rows = take_dec_rows(pager, &mut snap.types, &decs)?;
+    append_new_types(&mut rows, &snap.types, &old_decls, &old_insts)?;
+    write_rows(pager, rows)?;
+    ensure_operators(pager)?;
+    // The column matches a view, but execution reparses `src` and never decodes these bytes.
+    let src = format!("{};", statement_to_string(statement));
+    catalog_write(
+        pager,
+        vec![(
+            "sys.Operators",
+            vec![
+                text(name.as_str()),
+                Value::Bytes(src.as_bytes().to_vec()),
+                text(&src),
+            ],
+        )],
+    )?;
+    let next = snap.types.next_type_id();
+    update_header(pager, |header| {
+        header.next_type_id = next;
+        bump_version(header)
+    })
+}
+
+/// Create `sys.Operators` on a file whose page-0 slot is still zero.
+///
+/// The root is stored after the metadata write. `catalog_write` rewrites every
+/// root from the trees it loaded, and a zero slot would otherwise replace it.
+fn ensure_operators<S: Storage>(pager: &mut Pager<S>) -> Result<()> {
+    if pager.header()?.roots.operators != 0 {
+        return Ok(());
+    }
+    let root = btree::create(pager)?;
+    let header = pager.header()?;
+    let rel_id = header.next_rel_id;
+    let index_id = header.next_index_id;
+    fits(rel_id)?;
+    fits(index_id)?;
+    let root_page = i64::from(root);
+    catalog_write(
+        pager,
+        vec![
+            (
+                "sys.Relations",
+                vec![
+                    text("sys.Operators"),
+                    int(i64::from(rel_id)),
+                    text("system"),
+                    int(root_page),
+                ],
+            ),
+            (
+                "sys.Attributes",
+                vec![text("sys.Operators"), text("name"), text("Text"), int(0)],
+            ),
+            (
+                "sys.Attributes",
+                vec![text("sys.Operators"), text("bound"), text("Bytes"), int(1)],
+            ),
+            (
+                "sys.Attributes",
+                vec![text("sys.Operators"), text("src"), text("Text"), int(2)],
+            ),
+            (
+                "sys.Keys",
+                vec![
+                    text("sys.Operators"),
+                    text("key_0"),
+                    Value::Bool(true),
+                    int(0),
+                ],
+            ),
+            (
+                "sys.KeyAttrs",
+                vec![text("sys.Operators"), text("key_0"), int(0), text("name")],
+            ),
+            (
+                "sys.Indexes",
+                vec![
+                    text("sys.Operators_key_0"),
+                    int(i64::from(index_id)),
+                    text("sys.Operators"),
+                    int(root_page),
+                    Value::Bool(true),
+                    Value::Bool(true),
+                    Value::Bool(false),
+                ],
+            ),
+            (
+                "sys.IndexAttrs",
+                vec![text("sys.Operators_key_0"), int(0), text("name")],
+            ),
+        ],
+    )?;
+    update_header(pager, |header| {
+        header.roots.operators = root;
+        header.next_rel_id = header
+            .next_rel_id
+            .checked_add(1)
+            .ok_or_else(|| internal("catalog id"))?;
+        header.next_index_id = header
+            .next_index_id
+            .checked_add(1)
+            .ok_or_else(|| internal("catalog id"))?;
+        Ok(())
+    })
+}
+
+fn operator_clashes_with_type(types: &TypeEnv, name: &Ident) -> bool {
+    matches!(name.as_str(), "Bool" | "Int" | "Text" | "Bytes" | "Option")
+        || types.decls.contains_key(name)
+}
+
 fn execute_index<S: Storage>(
     pager: &mut Pager<S>,
     name: &Ident,
@@ -509,6 +685,7 @@ fn execute_drop<S: Storage>(pager: &mut Pager<S>, kind: DropKind, name: &Ident) 
         DropKind::Index => drop_index(pager, name),
         DropKind::Constraint => drop_constraint(pager, name),
         DropKind::Type => drop_type(pager, name),
+        DropKind::Operator => drop_operator(pager, name),
     }
 }
 
@@ -635,6 +812,38 @@ fn drop_constraint<S: Storage>(pager: &mut Pager<S>, name: &Ident) -> Result<()>
     bump_schema(pager)
 }
 
+fn drop_operator<S: Storage>(pager: &mut Pager<S>, name: &Ident) -> Result<()> {
+    let rows = catalog_rows(pager, "sys.Operators")?;
+    let Some(row) = rows.iter().find(|row| text_is(row, 0, name.as_str())) else {
+        return Err(Error::type_error(format!("unknown operator `{name}`")));
+    };
+    if operator_is_used(pager, name)? {
+        return Err(Error::type_error(format!(
+            "operator `{name}` is still used"
+        )));
+    }
+    catalog_delete_row(pager, "sys.Operators", row.values().to_vec())?;
+    bump_schema(pager)
+}
+
+fn operator_is_used<S: Storage>(pager: &mut Pager<S>, name: &Ident) -> Result<bool> {
+    let mut targets = BTreeSet::new();
+    targets.insert(name.as_str().to_owned());
+    for row in catalog_rows(pager, "sys.Views")? {
+        let expr = parse_expr(&text_of(&row, 2)?).map_err(|_| corrupt("catalog view"))?;
+        if expr_mentions(&expr, &targets) {
+            return Ok(true);
+        }
+    }
+    for row in catalog_rows(pager, "sys.Constraints")? {
+        let expr = parse_bool(&text_of(&row, 2)?).map_err(|_| corrupt("catalog constraint"))?;
+        if bool_mentions(&expr, &targets) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 fn drop_type<S: Storage>(pager: &mut Pager<S>, name: &Ident) -> Result<()> {
     if matches!(name.as_str(), "Bool" | "Int" | "Text" | "Bytes" | "Option") {
         return Err(Error::type_error(format!(
@@ -733,6 +942,7 @@ pub(crate) fn load_snapshot<S: Storage>(pager: &mut Pager<S>) -> Result<CatalogS
         rels: std::collections::BTreeMap::new(),
         types: load_type_env(pager)?,
         params: Vec::new(),
+        operators: std::collections::BTreeMap::new(),
     };
     let relations = catalog_rows(pager, "sys.Relations")?;
     let attributes = catalog_rows(pager, "sys.Attributes")?;
@@ -780,6 +990,7 @@ pub(crate) fn load_snapshot<S: Storage>(pager: &mut Pager<S>) -> Result<CatalogS
             _ => return Err(corrupt("catalog relation")),
         }
     }
+    load_operators(pager, &mut snap)?;
     while !pending.is_empty() {
         let mut next = Vec::new();
         let mut progress = false;
@@ -1207,6 +1418,52 @@ fn collect_type_decs(ty: &TypeRef, out: &mut BTreeSet<(u8, u8)>) {
             }
         }
     }
+}
+
+fn load_operators<S: Storage>(pager: &mut Pager<S>, snap: &mut CatalogSnapshot) -> Result<()> {
+    for row in catalog_rows(pager, "sys.Operators")? {
+        let name = Ident::new(&text_of(&row, 0)?).map_err(|_| corrupt("catalog operator"))?;
+        let src = text_of(&row, 2)?;
+        let program = Program::parse(&src).map_err(|_| corrupt("catalog operator"))?;
+        let [statement] = program.statements.as_slice() else {
+            return Err(corrupt("catalog operator"));
+        };
+        let Statement::OperatorDef {
+            name: def_name,
+            params,
+            returns,
+            body,
+        } = statement
+        else {
+            return Err(corrupt("catalog operator"));
+        };
+        if def_name != &name {
+            return Err(corrupt("catalog operator"));
+        }
+        if snap
+            .operators
+            .insert(
+                name,
+                Operator {
+                    params: params.clone(),
+                    returns: returns.clone(),
+                    body: body.clone(),
+                },
+            )
+            .is_some()
+        {
+            return Err(corrupt("catalog operator"));
+        }
+    }
+    Ok(())
+}
+
+fn collect_scalar_decs(expr: &ScalarExpr, out: &mut BTreeSet<(u8, u8)>) {
+    walk_scalar(expr, &mut |site| {
+        if let Site::Ty(ty) = site {
+            collect_type_decs(ty, out);
+        }
+    });
 }
 
 fn collect_bool_decs(expr: &BoolExpr, out: &mut BTreeSet<(u8, u8)>) {
@@ -1695,6 +1952,12 @@ fn mentions(
 fn walk_expr(expr: &RelExpr, visit: &mut dyn for<'a> FnMut(Site<'a>)) {
     match expr {
         RelExpr::Var(_) | RelExpr::Dee | RelExpr::Dum | RelExpr::Current => {}
+        RelExpr::Apply { name, args } => {
+            visit(Site::Name(name));
+            for arg in args {
+                walk_scalar(arg, visit);
+            }
+        }
         RelExpr::Literal { heading, tuples } => {
             if let Some(heading) = heading {
                 walk_heading(heading, visit);
@@ -1760,7 +2023,11 @@ fn walk_expr(expr: &RelExpr, visit: &mut dyn for<'a> FnMut(Site<'a>)) {
             as_name: _,
         }
         | RelExpr::Unwrap { input, attr: _ }
-        | RelExpr::TClose { input, from: _, to: _ } => walk_expr(input, visit),
+        | RelExpr::TClose {
+            input,
+            from: _,
+            to: _,
+        } => walk_expr(input, visit),
         RelExpr::Top {
             input,
             from,
@@ -1778,6 +2045,7 @@ fn walk_expr(expr: &RelExpr, visit: &mut dyn for<'a> FnMut(Site<'a>)) {
 fn walk_bool(expr: &BoolExpr, visit: &mut dyn for<'a> FnMut(Site<'a>)) {
     match expr {
         BoolExpr::Lit(_) => {}
+        BoolExpr::Value(scalar) => walk_scalar(scalar, visit),
         BoolExpr::Not(inner) => walk_bool(inner, visit),
         BoolExpr::And(left, right) | BoolExpr::Or(left, right) => {
             walk_bool(left, visit);
@@ -1831,6 +2099,12 @@ fn walk_scalar(expr: &ScalarExpr, visit: &mut dyn for<'a> FnMut(Site<'a>)) {
         ScalarExpr::Selector { ty, arg } => {
             visit(Site::Name(ty));
             walk_scalar(arg, visit);
+        }
+        ScalarExpr::Apply { name, args } => {
+            visit(Site::Name(name));
+            for arg in args {
+                walk_scalar(arg, visit);
+            }
         }
         ScalarExpr::The(arg) => walk_scalar(arg, visit),
         ScalarExpr::Cast { expr, ty } => {
@@ -1957,10 +2231,14 @@ fn op_mentions(op: &Op, rel: RelId) -> bool {
                 })
         }
         OpKind::Group { input, cols: _ }
+        | OpKind::TClose {
+            input,
+            from: _,
+            to: _,
+        }
         | OpKind::Ungroup { input, attr: _ }
         | OpKind::Wrap { input, cols: _ }
-        | OpKind::Unwrap { input, attr: _ }
-        | OpKind::TClose { input, from: _, to: _ } => op_mentions(input, rel),
+        | OpKind::Unwrap { input, attr: _ } => op_mentions(input, rel),
         OpKind::Top {
             input,
             from,
@@ -2054,10 +2332,14 @@ fn bound_mentions(bound: &Bound, rel: RelId) -> bool {
                 })
         }
         BoundKind::Group { input, cols: _ }
+        | BoundKind::TClose {
+            input,
+            from: _,
+            to: _,
+        }
         | BoundKind::Ungroup { input, attr: _ }
         | BoundKind::Wrap { input, cols: _ }
-        | BoundKind::Unwrap { input, attr: _ }
-        | BoundKind::TClose { input, from: _, to: _ } => bound_mentions(input, rel),
+        | BoundKind::Unwrap { input, attr: _ } => bound_mentions(input, rel),
         BoundKind::Top {
             input,
             from,

@@ -5,8 +5,8 @@
 
 use super::{
     AggFunc, AggItem, BinOp, BoolExpr, CaseArm, CaseBody, CmpOp, DropKind, FieldPat, Literal,
-    Pattern, Program, ProjectList, RelCmpOp, RelExpr, ScalarExpr, Statement, TupleLit, TypeDef,
-    UnaryOp, VariantDef, Write,
+    OperatorBody, OperatorReturn, Pattern, Program, ProjectList, RelCmpOp, RelExpr, ScalarExpr,
+    Statement, TupleLit, TypeDef, UnaryOp, VariantDef, Write,
 };
 use crate::value::{Heading, Ident, TypeRef};
 
@@ -88,6 +88,38 @@ fn print_statement(out: &mut String, statement: &Statement) {
             out.push_str(" AS ");
             print_rel(out, query, PREC_WITH);
         }
+        Statement::OperatorDef {
+            name,
+            params,
+            returns,
+            body,
+        } => {
+            out.push_str("OPERATOR ");
+            push_ident(out, name);
+            out.push('(');
+            for (index, (param, ty)) in params.iter().enumerate() {
+                if index > 0 {
+                    out.push_str(", ");
+                }
+                push_ident(out, param);
+                out.push(' ');
+                print_type_ref(out, ty);
+            }
+            out.push_str(") RETURNS ");
+            match returns {
+                OperatorReturn::Scalar(ty) => print_type_ref(out, ty),
+                OperatorReturn::Relation(heading) => {
+                    out.push_str("RELATION");
+                    print_heading(out, heading);
+                }
+            }
+            out.push_str(";\n");
+            match body {
+                OperatorBody::Scalar(expr) => print_scalar(out, expr, PREC_IF),
+                OperatorBody::Bool(expr) => print_bool(out, expr, PREC_OR),
+                OperatorBody::Rel(expr) => print_rel(out, expr, PREC_WITH),
+            }
+        }
         Statement::IndexDef {
             name,
             rel,
@@ -115,6 +147,7 @@ fn print_statement(out: &mut String, statement: &Statement) {
                 DropKind::Index => "INDEX",
                 DropKind::Constraint => "CONSTRAINT",
                 DropKind::Type => "TYPE",
+                DropKind::Operator => "OPERATOR",
             });
             out.push(' ');
             push_ident(out, name);
@@ -264,6 +297,7 @@ fn rel_prec(expr: &RelExpr) -> u8 {
         | RelExpr::Top { .. } => PREC_POSTFIX,
         RelExpr::Summarize { .. } | RelExpr::TClose { .. } => 4,
         RelExpr::Var(_)
+        | RelExpr::Apply { .. }
         | RelExpr::Dee
         | RelExpr::Dum
         | RelExpr::Current
@@ -274,6 +308,7 @@ fn rel_prec(expr: &RelExpr) -> u8 {
 fn print_rel_body(out: &mut String, expr: &RelExpr) {
     match expr {
         RelExpr::Var(name) => push_ident(out, name),
+        RelExpr::Apply { name, args } => print_call(out, name, args),
         RelExpr::Dee => out.push_str("TABLE_DEE"),
         RelExpr::Dum => out.push_str("TABLE_DUM"),
         RelExpr::Current => out.push_str("TUPLE"),
@@ -477,6 +512,7 @@ fn bool_prec(expr: &BoolExpr) -> u8 {
         BoolExpr::And(_, _) => PREC_AND,
         BoolExpr::Not(_) => PREC_NOT,
         BoolExpr::Lit(_)
+        | BoolExpr::Value(_)
         | BoolExpr::Cmp(_, _, _)
         | BoolExpr::RelCmp(_, _, _)
         | BoolExpr::StartsWith(_, _)
@@ -490,6 +526,7 @@ fn print_bool_body(out: &mut String, expr: &BoolExpr) {
     match expr {
         BoolExpr::Lit(true) => out.push_str("TRUE"),
         BoolExpr::Lit(false) => out.push_str("FALSE"),
+        BoolExpr::Value(expr) => print_scalar(out, expr, PREC_IF),
         BoolExpr::Not(inner) => {
             out.push_str("NOT ");
             print_bool(out, inner, PREC_NOT);
@@ -519,7 +556,9 @@ fn print_bool_body(out: &mut String, expr: &BoolExpr) {
             print_scalar(out, right, PREC_IF);
         }
         BoolExpr::RelCmp(left, op, right) => {
-            print_rel(out, left, PREC_WITH);
+            // A WHERE body can be a call. Without parentheses the following
+            // EQ/SUBSET keyword is parsed as part of that call.
+            print_rel(out, left, PREC_PRIMARY);
             out.push(' ');
             out.push_str(match op {
                 RelCmpOp::Eq => "EQ",
@@ -530,7 +569,7 @@ fn print_bool_body(out: &mut String, expr: &BoolExpr) {
                 RelCmpOp::Superset => "SUPERSET",
             });
             out.push(' ');
-            print_rel(out, right, PREC_WITH);
+            print_rel(out, right, PREC_PRIMARY);
         }
         BoolExpr::StartsWith(left, right) => {
             print_scalar(out, left, PREC_IF);
@@ -588,6 +627,7 @@ fn scalar_prec(expr: &ScalarExpr) -> u8 {
         | ScalarExpr::ParamPos(_)
         | ScalarExpr::ParamNamed(_)
         | ScalarExpr::Selector { .. }
+        | ScalarExpr::Apply { .. }
         | ScalarExpr::The(_)
         | ScalarExpr::Cast { .. }
         | ScalarExpr::Construct { .. }
@@ -621,6 +661,7 @@ fn print_scalar_body(out: &mut String, expr: &ScalarExpr) {
             print_scalar(out, arg, PREC_IF);
             out.push(')');
         }
+        ScalarExpr::Apply { name, args } => print_call(out, name, args),
         ScalarExpr::The(expr) => {
             out.push_str("THE(");
             print_scalar(out, expr, PREC_IF);
@@ -703,6 +744,7 @@ fn scalar_starts_with_minus(expr: &ScalarExpr) -> bool {
         | ScalarExpr::ParamPos(_)
         | ScalarExpr::ParamNamed(_)
         | ScalarExpr::Selector { .. }
+        | ScalarExpr::Apply { .. }
         | ScalarExpr::The(_)
         | ScalarExpr::Cast { .. }
         | ScalarExpr::Construct { .. }
@@ -963,6 +1005,18 @@ fn print_inits(out: &mut String, fields: &[(Ident, ScalarExpr)]) {
     }
 }
 
+fn print_call(out: &mut String, name: &Ident, args: &[ScalarExpr]) {
+    push_ident(out, name);
+    out.push('(');
+    for (index, arg) in args.iter().enumerate() {
+        if index > 0 {
+            out.push_str(", ");
+        }
+        print_scalar(out, arg, PREC_IF);
+    }
+    out.push(')');
+}
+
 fn push_idents(out: &mut String, names: &[Ident]) {
     for (i, name) in names.iter().enumerate() {
         if i > 0 {
@@ -1034,10 +1088,12 @@ pub(crate) fn is_keyword(name: &str) -> bool {
             | "NE"
             | "NOT"
             | "ON"
+            | "OPERATOR"
             | "OR"
             | "POSSREP"
             | "RELATION"
             | "RENAME"
+            | "RETURNS"
             | "SET"
             | "SORT"
             | "STARTS_WITH"

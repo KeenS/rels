@@ -7,17 +7,17 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::ast::{
-    AggFunc, AggItem, BinOp, BoolExpr, CaseArm, CaseBody, FieldPat, Pattern, ProjectList, RelExpr,
-    ScalarExpr, TupleLit, UnaryOp, Write,
+    AggFunc, AggItem, BinOp, BoolExpr, CaseArm, CaseBody, FieldPat, OperatorBody, OperatorReturn,
+    Pattern, ProjectList, RelExpr, ScalarExpr, TupleLit, UnaryOp, Write,
 };
 use crate::error::{Error, ErrorKind, LimitKind, Result};
 use crate::limits::MAX_VIEW_INLINE;
-use crate::value::{Heading, Ident, TypeRef};
+use crate::value::{Heading, Ident, TypeRef, Value};
 
 use super::types::{Decl, Instantiation, TypeEnv, applied};
 use super::{
     AttrRef, Bound, BoundAgg, BoundBool, BoundCaseArm, BoundCaseBody, BoundFieldPat, BoundKind,
-    BoundPattern, BoundScalar, CatalogSnapshot, RelKind, StoredRel,
+    BoundPattern, BoundScalar, CatalogSnapshot, Operator, RelKind, StoredRel,
 };
 
 const MAX_BIND_DEPTH: u32 = 256;
@@ -69,6 +69,9 @@ fn bind_writes_with(
         next_named,
         withs: Vec::new(),
         views: Vec::new(),
+        operators: &snap.operators,
+        op_stack: Vec::new(),
+        op_params: Vec::new(),
         local: false,
         heading: None,
         binders: Vec::new(),
@@ -109,6 +112,9 @@ pub(crate) fn bind_query_infer(
         next_named,
         withs: Vec::new(),
         views: Vec::new(),
+        operators: &snap.operators,
+        op_stack: Vec::new(),
+        op_params: Vec::new(),
         local: false,
         heading: None,
         binders: Vec::new(),
@@ -127,6 +133,7 @@ pub(crate) fn bind_constraint(
     expr: &BoolExpr,
 ) -> Result<BoundBool> {
     let rels = BTreeMap::new();
+    let operators = BTreeMap::new();
     let params = Vec::new();
     let mut named = BTreeMap::new();
     let mut ctx = Ctx {
@@ -137,6 +144,9 @@ pub(crate) fn bind_constraint(
         next_named: initial_named(max_param_bool(expr)?)?,
         withs: Vec::new(),
         views: Vec::new(),
+        operators: &operators,
+        op_stack: Vec::new(),
+        op_params: Vec::new(),
         local: true,
         heading: None,
         binders: vec![(Ident::builtin("value"), value_ty.clone())],
@@ -152,6 +162,7 @@ pub(crate) fn bind_database_constraint(
     expr: &BoolExpr,
 ) -> Result<BoundBool> {
     let rels = snap.rels.clone();
+    let operators = snap.operators.clone();
     let params = Vec::new();
     let mut named = BTreeMap::new();
     let mut ctx = Ctx {
@@ -162,6 +173,9 @@ pub(crate) fn bind_database_constraint(
         next_named: initial_named(max_param_bool(expr)?)?,
         withs: Vec::new(),
         views: Vec::new(),
+        operators: &operators,
+        op_stack: Vec::new(),
+        op_params: Vec::new(),
         local: false,
         heading: None,
         binders: Vec::new(),
@@ -169,6 +183,61 @@ pub(crate) fn bind_database_constraint(
         inferred: None,
     };
     ctx.bind_bool(expr, 0)
+}
+
+/// Type-check an operator already stored in `snap.operators`.
+///
+/// The name is pushed once, so a call in the body sees it as recursive. Parameter
+/// placeholders are discarded with this check and do not enter a query plan.
+pub(crate) fn check_operator(snap: &mut CatalogSnapshot, name: &Ident) -> Result<()> {
+    let op = snap
+        .operators
+        .get(name)
+        .cloned()
+        .ok_or_else(|| type_err(format!("unknown operator `{name}`")))?;
+    let max = match &op.body {
+        OperatorBody::Scalar(expr) => max_param_scalar(expr)?,
+        OperatorBody::Bool(expr) => max_param_bool(expr)?,
+        OperatorBody::Rel(expr) => max_param_rel(expr)?,
+    };
+    let mut named = BTreeMap::new();
+    let mut ctx = open(snap, &mut named, initial_named(max)?);
+    ctx.op_stack.push(name.clone());
+    let mut placeholders = Vec::with_capacity(op.params.len());
+    for (index, (param, ty)) in op.params.iter().enumerate() {
+        let slot = u32::try_from(index).map_err(|_| type_err("parameter index overflow"))?;
+        placeholders.push((param.clone(), BoundScalar::Param(slot), ty.clone()));
+    }
+    ctx.op_params = placeholders;
+    match &op.body {
+        OperatorBody::Scalar(expr) => {
+            let (_, ty) = ctx.bind_scalar(expr, 0)?;
+            let OperatorReturn::Scalar(expected) = &op.returns else {
+                return Err(internal("operator return"));
+            };
+            if &ty != expected {
+                return Err(type_err(format!(
+                    "operator `{name}` returns `{}`",
+                    type_label(expected)
+                )));
+            }
+        }
+        OperatorBody::Bool(expr) => {
+            ctx.bind_bool(expr, 0)?;
+        }
+        OperatorBody::Rel(expr) => {
+            let bound = ctx.bind_rel(expr, 0)?;
+            let OperatorReturn::Relation(heading) = &op.returns else {
+                return Err(internal("operator return"));
+            };
+            if &bound.heading != heading {
+                return Err(type_err(format!(
+                    "operator `{name}` heading does not match its definition"
+                )));
+            }
+        }
+    }
+    Ok(())
 }
 
 struct Ctx<'a> {
@@ -180,6 +249,10 @@ struct Ctx<'a> {
     next_named: u32,
     withs: Vec<(Ident, Heading)>,
     views: Vec<Ident>,
+    operators: &'a BTreeMap<Ident, Operator>,
+    op_stack: Vec<Ident>,
+    /// Parameters of the operator whose body is being bound. They hide attributes.
+    op_params: Vec<(Ident, BoundScalar, TypeRef)>,
     local: bool,
     heading: Option<Heading>,
     binders: Vec<(Ident, TypeRef)>,
@@ -210,6 +283,7 @@ impl<'a> Ctx<'a> {
         let depth = deepen(depth)?;
         match expr {
             RelExpr::Var(name) => self.bind_var(name, depth),
+            RelExpr::Apply { name, args } => self.bind_rel_call(name, args, depth),
             RelExpr::Dee => Ok(finished(Heading::empty(), BoundKind::Dee)),
             RelExpr::Dum => Ok(finished(Heading::empty(), BoundKind::Dum)),
             RelExpr::Current => {
@@ -535,6 +609,137 @@ impl<'a> Ctx<'a> {
                 Ok(bound)
             }
         }
+    }
+
+    fn bind_rel_call(&mut self, name: &Ident, args: &[ScalarExpr], depth: u32) -> Result<Bound> {
+        if self.rels.contains_key(name) {
+            return Err(type_err(format!(
+                "operator `{name}` clashes with a relation"
+            )));
+        }
+        if clashes_with_type(self.types, name) {
+            return Err(type_err(format!("operator `{name}` clashes with a type")));
+        }
+        match self.inline_operator(name, args, depth)? {
+            Inlined::Rel(bound) => Ok(bound),
+            _ => Err(type_err(format!(
+                "operator `{name}` does not return a relation"
+            ))),
+        }
+    }
+
+    fn inline_operator(
+        &mut self,
+        name: &Ident,
+        args: &[ScalarExpr],
+        depth: u32,
+    ) -> Result<Inlined> {
+        if self.op_stack.iter().any(|seen| seen == name) {
+            return Err(type_err(format!("recursive operator `{name}`")));
+        }
+        if self.op_stack.len() >= usize::try_from(MAX_VIEW_INLINE).unwrap_or(usize::MAX) {
+            return Err(Error::new(
+                ErrorKind::Limits(LimitKind::PlanNodes),
+                "operator is nested too deeply",
+            ));
+        }
+        let Some(op) = self.operators.get(name).cloned() else {
+            return Err(type_err(format!("unknown operator `{name}`")));
+        };
+        if args.len() != op.params.len() {
+            return Err(type_err(format!(
+                "operator `{name}` expects {} arguments",
+                op.params.len()
+            )));
+        }
+        let mut bound_args = Vec::with_capacity(args.len());
+        for (arg, (param, declared)) in args.iter().zip(&op.params) {
+            let (scalar, ty) = self.bind_scalar(arg, depth)?;
+            if &ty != declared {
+                return Err(type_err(format!(
+                    "operator `{name}` argument `{param}` has the wrong type"
+                )));
+            }
+            bound_args.push((param.clone(), scalar, declared.clone()));
+        }
+        self.op_stack.push(name.clone());
+        let saved = std::mem::replace(&mut self.op_params, bound_args);
+        let result = self.bind_operator_body(&op, name, depth);
+        self.op_params = saved;
+        self.op_stack.pop();
+        result
+    }
+
+    fn bind_operator_body(&mut self, op: &Operator, name: &Ident, depth: u32) -> Result<Inlined> {
+        match &op.body {
+            OperatorBody::Scalar(expr) => {
+                let (scalar, ty) = self.bind_scalar(expr, depth)?;
+                let OperatorReturn::Scalar(expected) = &op.returns else {
+                    return Err(internal("operator return"));
+                };
+                if &ty != expected {
+                    return Err(type_err(format!(
+                        "operator `{name}` returns `{}`",
+                        type_label(expected)
+                    )));
+                }
+                Ok(Inlined::Scalar(scalar, ty))
+            }
+            OperatorBody::Bool(expr) => Ok(Inlined::Bool(self.bind_bool(expr, depth)?)),
+            OperatorBody::Rel(expr) => {
+                let bound = self.bind_rel(expr, depth)?;
+                let OperatorReturn::Relation(heading) = &op.returns else {
+                    return Err(internal("operator return"));
+                };
+                if &bound.heading != heading {
+                    return Err(type_err(format!(
+                        "operator `{name}` heading does not match its definition"
+                    )));
+                }
+                Ok(Inlined::Rel(bound))
+            }
+        }
+    }
+
+    fn finish_scalar_inline(&self, inlined: Inlined) -> Result<(BoundScalar, TypeRef)> {
+        match inlined {
+            Inlined::Scalar(scalar, ty) => Ok((scalar, ty)),
+            Inlined::Bool(pred) => Ok((bool_as_scalar(pred), builtin("Bool"))),
+            Inlined::Rel(bound) => {
+                let ty = TypeRef::Relation(bound.heading.clone());
+                Ok((BoundScalar::Rel(Box::new(bound)), ty))
+            }
+        }
+    }
+
+    fn bind_value_pred(&mut self, scalar: &ScalarExpr, depth: u32) -> Result<BoundBool> {
+        let call = match scalar {
+            ScalarExpr::Selector { ty, arg } if self.operators.contains_key(ty) => {
+                Some((ty.clone(), vec![arg.as_ref().clone()]))
+            }
+            ScalarExpr::Apply { name, args } if self.operators.contains_key(name) => {
+                Some((name.clone(), args.clone()))
+            }
+            _ => None,
+        };
+        if let Some((name, args)) = call {
+            if clashes_with_type(self.types, &name) {
+                return Err(type_err(format!("operator `{name}` clashes with a type")));
+            }
+            return match self.inline_operator(&name, &args, depth)? {
+                Inlined::Bool(pred) => Ok(pred),
+                _ => Err(type_err("predicate must be boolean")),
+            };
+        }
+        let (bound, ty) = self.bind_scalar(scalar, depth)?;
+        if ty != builtin("Bool") {
+            return Err(type_err("predicate must be boolean"));
+        }
+        Ok(BoundBool::Cmp(
+            bound,
+            crate::ast::CmpOp::Eq,
+            BoundScalar::Lit(Value::Bool(true)),
+        ))
     }
 
     fn bind_set(
@@ -954,6 +1159,14 @@ impl<'a> Ctx<'a> {
                 if qualifier.is_some() {
                     return Err(unsupported("qualified attribute"));
                 }
+                if let Some((_, scalar, ty)) = self
+                    .op_params
+                    .iter()
+                    .rev()
+                    .find(|(param, _, _)| param == name)
+                {
+                    return Ok((scalar.clone(), ty.clone()));
+                }
                 let (attr, ty) = self.resolve_attr(name)?;
                 Ok((BoundScalar::Attr(attr), ty))
             }
@@ -971,6 +1184,14 @@ impl<'a> Ctx<'a> {
                 Ok((BoundScalar::Param(index), ty))
             }
             ScalarExpr::Selector { ty, arg } => {
+                if self.operators.contains_key(ty) {
+                    if clashes_with_type(self.types, ty) {
+                        return Err(type_err(format!("operator `{ty}` clashes with a type")));
+                    }
+                    let one = [arg.as_ref().clone()];
+                    let inlined = self.inline_operator(ty, &one, depth)?;
+                    return self.finish_scalar_inline(inlined);
+                }
                 let decl = self.types.possrep(ty)?;
                 if self.inferred.is_some()
                     && let Some(index) = self.bare_slot(arg)?
@@ -990,6 +1211,13 @@ impl<'a> Ctx<'a> {
                     },
                     TypeRef::named(ty.clone()),
                 ))
+            }
+            ScalarExpr::Apply { name, args } => {
+                if self.operators.contains_key(name) && clashes_with_type(self.types, name) {
+                    return Err(type_err(format!("operator `{name}` clashes with a type")));
+                }
+                let inlined = self.inline_operator(name, args, depth)?;
+                self.finish_scalar_inline(inlined)
             }
             ScalarExpr::The(arg) => {
                 let (arg, arg_ty) = self.bind_scalar(arg, depth)?;
@@ -1116,6 +1344,7 @@ impl<'a> Ctx<'a> {
         let depth = deepen(depth)?;
         match expr {
             BoolExpr::Lit(value) => Ok(BoundBool::Lit(*value)),
+            BoolExpr::Value(scalar) => self.bind_value_pred(scalar, depth),
             BoolExpr::Not(inner) => Ok(BoundBool::Not(Box::new(self.bind_bool(inner, depth)?))),
             BoolExpr::And(left, right) => Ok(BoundBool::And(
                 Box::new(self.bind_bool(left, depth)?),
@@ -1756,6 +1985,9 @@ fn open<'a>(
         next_named,
         withs: Vec::new(),
         views: Vec::new(),
+        operators: &snap.operators,
+        op_stack: Vec::new(),
+        op_params: Vec::new(),
         local: false,
         heading: None,
         binders: Vec::new(),
@@ -2103,6 +2335,52 @@ fn internal(what: &'static str) -> Error {
     Error::new(ErrorKind::Internal(what), what)
 }
 
+fn clashes_with_type(types: &TypeEnv, name: &Ident) -> bool {
+    matches!(name.as_str(), "Bool" | "Int" | "Text" | "Bytes" | "Option")
+        || types.decls.contains_key(name)
+}
+
+fn bool_as_scalar(pred: BoundBool) -> BoundScalar {
+    BoundScalar::If(
+        Box::new(pred),
+        Box::new(BoundScalar::Lit(Value::Bool(true))),
+        Box::new(BoundScalar::Lit(Value::Bool(false))),
+    )
+}
+
+fn type_label(ty: &TypeRef) -> String {
+    match ty {
+        TypeRef::Named { name, args } if args.is_empty() => name.as_str().to_owned(),
+        TypeRef::Named { name, args } => {
+            let mut out = name.as_str().to_owned();
+            out.push('<');
+            for (index, arg) in args.iter().enumerate() {
+                if index > 0 {
+                    out.push(',');
+                }
+                out.push_str(&type_label(arg));
+            }
+            out.push('>');
+            out
+        }
+        TypeRef::Dec { precision, scale } => format!("Dec({precision},{scale})"),
+        TypeRef::Relation(_) => "RELATION".to_owned(),
+        TypeRef::Tuple(_) => "TUPLE".to_owned(),
+    }
+}
+
+enum Inlined {
+    Scalar(BoundScalar, TypeRef),
+    Bool(BoundBool),
+    Rel(Bound),
+}
+
+fn max_param_scalar(expr: &ScalarExpr) -> Result<Option<u32>> {
+    let mut max = None;
+    walk_scalar(expr, &mut max)?;
+    Ok(max)
+}
+
 fn max_param_rel(expr: &RelExpr) -> Result<Option<u32>> {
     let mut max = None;
     walk_rel(expr, &mut max)?;
@@ -2145,6 +2423,12 @@ fn note_param(max: &mut Option<u32>, index: u32) {
 fn walk_rel(expr: &RelExpr, max: &mut Option<u32>) -> Result<()> {
     match expr {
         RelExpr::Var(_) | RelExpr::Dee | RelExpr::Dum | RelExpr::Current => Ok(()),
+        RelExpr::Apply { args, .. } => {
+            for arg in args {
+                walk_scalar(arg, max)?;
+            }
+            Ok(())
+        }
         RelExpr::Literal { tuples, .. } => {
             for tuple in tuples {
                 for (_, expr) in &tuple.fields {
@@ -2207,6 +2491,7 @@ fn walk_rel(expr: &RelExpr, max: &mut Option<u32>) -> Result<()> {
 fn walk_bool(expr: &BoolExpr, max: &mut Option<u32>) -> Result<()> {
     match expr {
         BoolExpr::Lit(_) => Ok(()),
+        BoolExpr::Value(scalar) => walk_scalar(scalar, max),
         BoolExpr::Not(inner) => walk_bool(inner, max),
         BoolExpr::And(left, right) | BoolExpr::Or(left, right) => {
             walk_bool(left, max)?;
@@ -2248,6 +2533,12 @@ fn walk_scalar(expr: &ScalarExpr, max: &mut Option<u32>) -> Result<()> {
         ScalarExpr::Selector { arg, .. }
         | ScalarExpr::The(arg)
         | ScalarExpr::Unary { expr: arg, .. } => walk_scalar(arg, max),
+        ScalarExpr::Apply { args, .. } => {
+            for arg in args {
+                walk_scalar(arg, max)?;
+            }
+            Ok(())
+        }
         ScalarExpr::Cast { expr, .. } => walk_scalar(expr, max),
         ScalarExpr::Binary { left, right, .. } => {
             walk_scalar(left, max)?;

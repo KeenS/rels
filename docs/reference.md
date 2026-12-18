@@ -24,7 +24,7 @@ Integer literals are unsigned and have to fit in `i64`. Unary minus is the negat
 
 ### Keywords
 
-`ALL`, `AND`, `AS`, `BOOL`, `BUT`, `BY`, `BYTES`, `CASE`, `CAST`, `CHECK`, `CONSTRAINT`, `COUNT`, `DATABASE`, `DEC`, `DELETE`, `DISTINCT`, `DROP`, `ELSE`, `END`, `EQ`, `EXISTS`, `EXPLAIN`, `EXTEND`, `FALSE`, `GROUP`, `IF`, `INDEX`, `INSERT`, `INT`, `INTERSECT`, `IS`, `JOIN`, `KEY`, `MATCHING`, `MAX`, `MIN`, `MINUS`, `NE`, `NOT`, `ON`, `OR`, `POSSREP`, `RELATION`, `RENAME`, `SET`, `SORT`, `STARTS_WITH`, `SUBSET`, `SUBSET_OF`, `SUM`, `SUMMARIZE`, `SUPERSET`, `SUPERSET_OF`, `SYS`, `TABLE_DEE`, `TABLE_DUM`, `TCLOSE`, `TEXT`, `THE`, `THEN`, `TIMES`, `TO`, `TOP`, `TRUE`, `TUPLE`, `TYPE`, `UNGROUP`, `UNION`, `UNWRAP`, `UPDATE`, `USER_VERSION`, `VIEW`, `WHEN`, `WHERE`, `WITH`, `WRAP`.
+`ALL`, `AND`, `AS`, `BOOL`, `BUT`, `BY`, `BYTES`, `CASE`, `CAST`, `CHECK`, `CONSTRAINT`, `COUNT`, `DATABASE`, `DEC`, `DELETE`, `DISTINCT`, `DROP`, `ELSE`, `END`, `EQ`, `EXISTS`, `EXPLAIN`, `EXTEND`, `FALSE`, `GROUP`, `IF`, `INDEX`, `INSERT`, `INT`, `INTERSECT`, `IS`, `JOIN`, `KEY`, `MATCHING`, `MAX`, `MIN`, `MINUS`, `NE`, `NOT`, `ON`, `OPERATOR`, `OR`, `POSSREP`, `RELATION`, `RENAME`, `RETURNS`, `SET`, `SORT`, `STARTS_WITH`, `SUBSET`, `SUBSET_OF`, `SUM`, `SUMMARIZE`, `SUPERSET`, `SUPERSET_OF`, `SYS`, `TABLE_DEE`, `TABLE_DUM`, `TCLOSE`, `TEXT`, `THE`, `THEN`, `TIMES`, `TO`, `TOP`, `TRUE`, `TUPLE`, `TYPE`, `UNGROUP`, `UNION`, `UNWRAP`, `UPDATE`, `USER_VERSION`, `VIEW`, `WHEN`, `WHERE`, `WITH`, `WRAP`.
 
 ## Grammar
 
@@ -32,7 +32,7 @@ This is the grammar the parser implements. `EXPLAIN` parses in front of the stat
 
 ```text
 script         := statement*
-statement      := ( type_def | rel_def | view_def | index_def | constraint_def
+statement      := ( type_def | rel_def | view_def | operator_def | index_def | constraint_def
                   | drop | rename | set_user | writes | check | explain
                   | rel_expr )
                   ";"
@@ -52,10 +52,14 @@ rel_def        := "RELATION" name "{" attr ("," attr)* "}" "{" key ("," key)* "}
 attr           := ident type_ref
 key            := "KEY" "{" ident ("," ident)* "}"
 view_def       := "VIEW" name "AS" rel_expr
+operator_def   := "OPERATOR" ident "(" [ param ("," param)* ] ")" "RETURNS" return_type ";" operator_body
+return_type    := type_ref | "RELATION" "{" attr ("," attr)* "}"
+param          := ident type_ref
+operator_body  := bool_expr | scalar | rel_expr
 index_def      := "INDEX" ident "ON" name "{" ident ("," ident)* "}" [index_clause]
 index_clause   := ["DISTINCT" | "SORT"] "BY" text
 constraint_def := "CONSTRAINT" ident bool_expr
-drop           := "DROP" ("RELATION" | "VIEW" | "INDEX" | "CONSTRAINT" | "TYPE") name
+drop           := "DROP" ("RELATION" | "VIEW" | "INDEX" | "CONSTRAINT" | "TYPE" | "OPERATOR") name
 rename         := "RENAME" "RELATION" name "TO" name
 set_user       := "SET" "USER_VERSION" int
 check          := "CHECK" "DATABASE"
@@ -95,7 +99,7 @@ postfix_tail   := "WHERE" bool_expr
                 | "WRAP" "{" attr_list "}" "AS" ident
                 | "UNWRAP" ident
                 | "TOP" scalar [ "TO" scalar ] "BY" "{" attr_list "}" [ "AS" ident ]
-primary        := name | "TABLE_DEE" | "TABLE_DUM" | "TUPLE"
+primary        := name | name "(" [ scalar ("," scalar)* ] ")" | "TABLE_DEE" | "TABLE_DUM" | "TUPLE"
                 | "RELATION" heading "{" [ tuple ("," tuple)* ] "}"
                 | "RELATION" "{" tuple ("," tuple)* "}"
                 | "(" rel_expr ")"
@@ -112,6 +116,7 @@ not_expr       := "NOT" not_expr | bool_atom
 bool_atom      := "(" bool_expr ")"
                 | "EXISTS" "(" rel_expr ")"
                 | "TRUE" | "FALSE"
+                | ident "(" [ scalar ("," scalar)* ] ")"
                 | "CASE" scalar bool_arm+ "END"
                 | rel_expr rel_cmp_op rel_expr
                 | scalar "IS" ident [ type_args ] "::" ident
@@ -139,7 +144,7 @@ scalar_primary := "CASE" scalar case_arm+ "END"
                 | relation_scalar
                 | construct
                 | ident [ "." ident ]
-                | ident "(" scalar ")"
+                | ident "(" [ scalar ("," scalar)* ] ")"
 construct      := ident [ type_args ] "::" ident [ "{" field_init ("," field_init)* "}" ]
 field_init     := ident scalar
 case_arm       := "WHEN" pat [ "IF" bool_expr ] "THEN" scalar
@@ -348,7 +353,27 @@ Join attributes keep the left attribute's slot. Disjoint `JOIN` is a Cartesian p
 
 A qualified attribute such as `SP.sno` is parsed and rejected (`qualified attribute is not implemented`). A name that exists only on an outer tuple is rejected with `correlation is not implemented`. Bare `TUPLE` is legal in an `EXTEND` value, a `WHERE` condition, and an aggregate argument, and it is a type error when no tuple is in scope. `SP MATCHING TUPLE` keeps the shipments that share names with the current supplier. A supplier with no shipments gets the empty relation and stays in the result. One `EXTEND` item that does not read `TUPLE` is computed once. Uncorrelated `EXISTS (r)` is true when `r` is non-empty. `EXISTS (SP MATCHING TUPLE)` is true when that image has a tuple.
 
-Recursive `WITH` does not parse. A recursive view is a type error. View inlining deeper than 16 is `Limits(PlanNodes)`.
+Recursive `WITH` does not parse. A recursive view is a type error. View inlining deeper than 16 is `Limits(PlanNodes)`. Operator inlining uses that same limit on its own stack.
+
+`OPERATOR` stores a read-only function and inlines each call when a query, a view, or a constraint is bound. `RETURNS BOOL` parses a predicate. `RETURNS RELATION { ... }` parses a relation expression. Any other return type parses a scalar. The semicolon after the return type is part of the statement, and the statement still ends with `;`. A parameter name hides an attribute of the same name. A call with no comparison is a predicate when the operator returns `BOOL`. One argument in scalar position uses the selector spelling; zero or several arguments are a call. A name that is also a possrep, a sum, or `Bool`, `Int`, `Text`, `Bytes`, or `Option` cannot be an operator. A call in relation position is an error when that name is also a relation. `DROP OPERATOR` is refused while a view or a constraint still mentions the name.
+
+```rel
+RELATION SP { sno TEXT, city TEXT } { KEY { sno } };
+OPERATOR positive(n INT) RETURNS BOOL;
+  n > 0
+;
+OPERATOR supplied(wanted TEXT) RETURNS RELATION { sno TEXT, city TEXT };
+  SP WHERE city = wanted
+;
+```
+
+```rel-query
+TABLE_DEE EXTEND { ok := positive(1) };
+```
+
+```rel-value
+RELATION { ok BOOL } { TUPLE { ok TRUE } };
+```
 
 ## Statements
 
@@ -357,9 +382,10 @@ Recursive `WITH` does not parse. A recursive view is a type error. View inlining
 | `TYPE` | Defines a possrep or a sum. Bumps the schema version |
 | `RELATION` | Creates a base relation and its keys. The first `KEY` is the clustered index. Each further `KEY` is a unique secondary index. Key names in the catalog are `key_0`, `key_1`, … |
 | `VIEW name AS expr` | Stores the expression and inlines it on use |
+| `OPERATOR name(...) RETURNS type;` body | Stores a read-only operator and inlines each call |
 | `INDEX name ON rel { attrs }` | Creates a non-unique secondary index and fills it from the tuples already stored. `DISTINCT BY "HASH"` stores a count per group |
 | `CONSTRAINT name pred` | Stores the predicate. See Constraints |
-| `DROP RELATION` / `VIEW` / `INDEX` / `CONSTRAINT` / `TYPE` | Removes that object |
+| `DROP RELATION` / `VIEW` / `INDEX` / `CONSTRAINT` / `TYPE` / `OPERATOR` | Removes that object |
 | `RENAME RELATION a TO b` | Renames a base relation |
 | `SET USER_VERSION n` | Stores a non-negative integer on the file. It is not part of a dump |
 | `CHECK DATABASE` | Returns `{ kind TEXT, detail TEXT }` |
@@ -524,6 +550,7 @@ These relations are readable. They are not base relations, so a write is rejecte
 | `sys.IndexAttrs` | `index_name TEXT`, `position INT`, `attr_name TEXT` | `index_name`, `position` |
 | `sys.Constraints` | `name TEXT`, `constraint_id INT`, `bound BYTES`, `src TEXT` | `name` |
 | `sys.Views` | `name TEXT`, `bound BYTES`, `src TEXT` | `name` |
+| `sys.Operators` | `name TEXT`, `bound BYTES`, `src TEXT` | `name` |
 | `sys.Variants` | `type_name TEXT`, `variant_name TEXT`, `ordinal INT` | `type_name`, `variant_name` |
 | `sys.VariantFields` | `type_name TEXT`, `variant_name TEXT`, `position INT`, `field_name TEXT`, `field_type TEXT`, `field_kind TEXT` | `type_name`, `variant_name`, `position` |
 | `sys.TypeParams` | `type_name TEXT`, `position INT`, `param_name TEXT` | `type_name`, `position` |

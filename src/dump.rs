@@ -1,16 +1,16 @@
 //! Logical dump. Load the script with `Database::execute_script` on an empty database.
 //!
-//! Types come first, then empty base relations, indexes, constraints, one
-//! assignment of every base relation, then views. Nested tuples and relations
+//! Types come first, then empty base relations, operators, indexes, constraints,
+//! one assignment of every base relation, then views. Nested tuples and relations
 //! are literals. A decimal of scale 0 through 18 stays exact integer arithmetic.
 //! Scale 19 and above is a `digits.digits` literal.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::ast::print::{expr_to_string, scalar_to_string, statement_to_string};
 use crate::ast::{
-    AggItem, BinOp, BoolExpr, CaseArm, CaseBody, Literal, Pattern, RelExpr, RelationDef,
-    ScalarExpr, Statement, TupleLit, TypeDef, UnaryOp, Write,
+    AggItem, BinOp, BoolExpr, CaseArm, CaseBody, Literal, OperatorBody, Pattern, RelExpr,
+    RelationDef, ScalarExpr, Statement, TupleLit, TypeDef, UnaryOp, Write,
 };
 use crate::catalog::{catalog_rows, load_snapshot, load_type_env, scan_rel};
 use crate::error::{Error, ErrorKind, Result};
@@ -30,6 +30,9 @@ pub(crate) fn script<S: Storage>(pager: &mut Pager<S>) -> Result<String> {
     let bases = bases(&snap);
     for (name, rel) in &bases {
         push(&mut out, &relation_statement(name, rel)?);
+    }
+    for statement in operator_statements(&snap)? {
+        push(&mut out, &statement);
     }
     for statement in index_statements(pager, &snap)? {
         push(&mut out, &statement);
@@ -76,6 +79,212 @@ pub(crate) fn value_source(env: &TypeEnv, ty: &TypeRef, value: &Value) -> Result
 fn push(out: &mut String, statement: &Statement) {
     out.push_str(&statement_to_string(statement));
     out.push_str(";\n");
+}
+
+/// Callees before callers. Ready names come out in order. A cycle is corrupt:
+/// a definition cannot call itself.
+fn operator_statements(snap: &CatalogSnapshot) -> Result<Vec<Statement>> {
+    let names: BTreeSet<Ident> = snap.operators.keys().cloned().collect();
+    let mut pending: BTreeMap<Ident, BTreeSet<Ident>> = BTreeMap::new();
+    for (name, op) in &snap.operators {
+        pending.insert(name.clone(), operator_deps(&op.body, &names));
+    }
+    let mut out = Vec::with_capacity(pending.len());
+    while !pending.is_empty() {
+        let ready: Vec<Ident> = pending
+            .iter()
+            .filter(|(_, deps)| deps.is_empty())
+            .map(|(name, _)| name.clone())
+            .collect();
+        if ready.is_empty() {
+            return Err(corrupt("catalog operator"));
+        }
+        let name = ready[0].clone();
+        pending.remove(&name);
+        for deps in pending.values_mut() {
+            deps.remove(&name);
+        }
+        let Some(op) = snap.operators.get(&name) else {
+            return Err(corrupt("catalog operator"));
+        };
+        out.push(Statement::OperatorDef {
+            name,
+            params: op.params.clone(),
+            returns: op.returns.clone(),
+            body: op.body.clone(),
+        });
+    }
+    Ok(out)
+}
+
+fn operator_deps(body: &OperatorBody, names: &BTreeSet<Ident>) -> BTreeSet<Ident> {
+    let mut deps = BTreeSet::new();
+    match body {
+        OperatorBody::Scalar(expr) => note_operator_scalar(expr, names, &mut deps),
+        OperatorBody::Bool(expr) => note_operator_bool(expr, names, &mut deps),
+        OperatorBody::Rel(expr) => note_operator_rel(expr, names, &mut deps),
+    }
+    deps
+}
+
+fn note_operator_name(name: &Ident, names: &BTreeSet<Ident>, deps: &mut BTreeSet<Ident>) {
+    if names.contains(name) {
+        deps.insert(name.clone());
+    }
+}
+
+fn note_operator_bool(expr: &BoolExpr, names: &BTreeSet<Ident>, deps: &mut BTreeSet<Ident>) {
+    match expr {
+        BoolExpr::Lit(_) => {}
+        BoolExpr::Value(scalar) => note_operator_scalar(scalar, names, deps),
+        BoolExpr::Not(inner) => note_operator_bool(inner, names, deps),
+        BoolExpr::And(left, right) | BoolExpr::Or(left, right) => {
+            note_operator_bool(left, names, deps);
+            note_operator_bool(right, names, deps);
+        }
+        BoolExpr::Cmp(left, _, right) | BoolExpr::StartsWith(left, right) => {
+            note_operator_scalar(left, names, deps);
+            note_operator_scalar(right, names, deps);
+        }
+        BoolExpr::RelCmp(left, _, right) => {
+            note_operator_rel(left, names, deps);
+            note_operator_rel(right, names, deps);
+        }
+        BoolExpr::Exists(inner) => note_operator_rel(inner, names, deps),
+        BoolExpr::Is { scrutinee, .. } => note_operator_scalar(scrutinee, names, deps),
+        BoolExpr::Case { scrutinee, arms } => {
+            note_operator_scalar(scrutinee, names, deps);
+            for arm in arms {
+                if let Some(guard) = &arm.guard {
+                    note_operator_bool(guard, names, deps);
+                }
+                match &arm.body {
+                    CaseBody::Scalar(expr) => note_operator_scalar(expr, names, deps),
+                    CaseBody::Bool(expr) => note_operator_bool(expr, names, deps),
+                }
+            }
+        }
+    }
+}
+
+fn note_operator_scalar(expr: &ScalarExpr, names: &BTreeSet<Ident>, deps: &mut BTreeSet<Ident>) {
+    match expr {
+        ScalarExpr::Attr { .. }
+        | ScalarExpr::Lit(_)
+        | ScalarExpr::ParamPos(_)
+        | ScalarExpr::ParamNamed(_) => {}
+        ScalarExpr::Selector { ty, arg } => {
+            note_operator_name(ty, names, deps);
+            note_operator_scalar(arg, names, deps);
+        }
+        ScalarExpr::Apply { name, args } => {
+            note_operator_name(name, names, deps);
+            for arg in args {
+                note_operator_scalar(arg, names, deps);
+            }
+        }
+        ScalarExpr::The(inner) | ScalarExpr::Unary { expr: inner, .. } => {
+            note_operator_scalar(inner, names, deps);
+        }
+        ScalarExpr::Cast { expr, .. } => note_operator_scalar(expr, names, deps),
+        ScalarExpr::Binary { left, right, .. } => {
+            note_operator_scalar(left, names, deps);
+            note_operator_scalar(right, names, deps);
+        }
+        ScalarExpr::If { cond, then_, else_ } => {
+            note_operator_bool(cond, names, deps);
+            note_operator_scalar(then_, names, deps);
+            note_operator_scalar(else_, names, deps);
+        }
+        ScalarExpr::Construct { fields, .. } => {
+            for (_, field) in fields {
+                note_operator_scalar(field, names, deps);
+            }
+        }
+        ScalarExpr::Case { scrutinee, arms } => {
+            note_operator_scalar(scrutinee, names, deps);
+            for arm in arms {
+                if let Some(guard) = &arm.guard {
+                    note_operator_bool(guard, names, deps);
+                }
+                match &arm.body {
+                    CaseBody::Scalar(body) => note_operator_scalar(body, names, deps),
+                    CaseBody::Bool(body) => note_operator_bool(body, names, deps),
+                }
+            }
+        }
+        ScalarExpr::Tuple(fields) => {
+            for (_, field) in fields {
+                note_operator_scalar(field, names, deps);
+            }
+        }
+        ScalarExpr::Rel(expr) => note_operator_rel(expr, names, deps),
+    }
+}
+
+fn note_operator_rel(expr: &RelExpr, names: &BTreeSet<Ident>, deps: &mut BTreeSet<Ident>) {
+    match expr {
+        RelExpr::Var(_) | RelExpr::Dee | RelExpr::Dum | RelExpr::Current => {}
+        RelExpr::Apply { name, args } => {
+            note_operator_name(name, names, deps);
+            for arg in args {
+                note_operator_scalar(arg, names, deps);
+            }
+        }
+        RelExpr::Literal { tuples, .. } => {
+            for tuple in tuples {
+                for (_, field) in &tuple.fields {
+                    note_operator_scalar(field, names, deps);
+                }
+            }
+        }
+        RelExpr::Let { value, body, .. } => {
+            note_operator_rel(value, names, deps);
+            note_operator_rel(body, names, deps);
+        }
+        RelExpr::Project { input, .. }
+        | RelExpr::Rename { input, .. }
+        | RelExpr::Group { input, .. }
+        | RelExpr::Ungroup { input, .. }
+        | RelExpr::Wrap { input, .. }
+        | RelExpr::Unwrap { input, .. }
+        | RelExpr::TClose { input, .. } => note_operator_rel(input, names, deps),
+        RelExpr::Top {
+            input, from, to, ..
+        } => {
+            note_operator_rel(input, names, deps);
+            note_operator_scalar(from, names, deps);
+            note_operator_scalar(to, names, deps);
+        }
+        RelExpr::Restrict { input, pred } => {
+            note_operator_rel(input, names, deps);
+            note_operator_bool(pred, names, deps);
+        }
+        RelExpr::Join(left, right)
+        | RelExpr::Times(left, right)
+        | RelExpr::Union(left, right)
+        | RelExpr::Minus(left, right)
+        | RelExpr::Intersect(left, right)
+        | RelExpr::Matching(left, right)
+        | RelExpr::NotMatching(left, right) => {
+            note_operator_rel(left, names, deps);
+            note_operator_rel(right, names, deps);
+        }
+        RelExpr::Extend { input, items } => {
+            note_operator_rel(input, names, deps);
+            for (_, item) in items {
+                note_operator_scalar(item, names, deps);
+            }
+        }
+        RelExpr::Summarize { input, aggs, .. } => {
+            note_operator_rel(input, names, deps);
+            for agg in aggs {
+                if let Some(arg) = &agg.arg {
+                    note_operator_scalar(arg, names, deps);
+                }
+            }
+        }
+    }
 }
 
 struct TypeNode {
@@ -227,6 +436,7 @@ fn walk_bool(
 ) {
     match expr {
         BoolExpr::Lit(_) => {}
+        BoolExpr::Value(scalar) => walk_scalar(scalar, self_name, params, known, deps),
         BoolExpr::Not(inner) => walk_bool(inner, self_name, params, known, deps),
         BoolExpr::And(left, right) | BoolExpr::Or(left, right) => {
             walk_bool(left, self_name, params, known, deps);
@@ -327,6 +537,12 @@ fn walk_scalar(
             note(ty, self_name, params, known, deps);
             walk_scalar(arg, self_name, params, known, deps);
         }
+        ScalarExpr::Apply { name, args } => {
+            note(name, self_name, params, known, deps);
+            for arg in args {
+                walk_scalar(arg, self_name, params, known, deps);
+            }
+        }
         ScalarExpr::The(inner) => walk_scalar(inner, self_name, params, known, deps),
         ScalarExpr::Cast { expr, ty } => {
             walk_scalar(expr, self_name, params, known, deps);
@@ -377,6 +593,12 @@ fn walk_rel(
 ) {
     match expr {
         RelExpr::Var(_) | RelExpr::Dee | RelExpr::Dum | RelExpr::Current => {}
+        RelExpr::Apply { name, args } => {
+            note(name, self_name, params, known, deps);
+            for arg in args {
+                walk_scalar(arg, self_name, params, known, deps);
+            }
+        }
         RelExpr::Literal { heading, tuples } => {
             if let Some(heading) = heading {
                 for attr in heading.attrs() {

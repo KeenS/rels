@@ -581,6 +581,7 @@ fn has_param_scalar(expr: &ScalarExpr) -> bool {
         }
         ScalarExpr::Tuple(fields) => fields.iter().any(|(_, expr)| has_param_scalar(expr)),
         ScalarExpr::Rel(expr) => has_param_rel(expr),
+        ScalarExpr::Apply { args, .. } => args.iter().any(has_param_scalar),
     }
 }
 
@@ -588,6 +589,7 @@ fn has_param_bool(expr: &crate::ast::BoolExpr) -> bool {
     use crate::ast::BoolExpr;
     match expr {
         BoolExpr::Lit(_) => false,
+        BoolExpr::Value(scalar) => has_param_scalar(scalar),
         BoolExpr::Not(inner) => has_param_bool(inner),
         BoolExpr::And(left, right) | BoolExpr::Or(left, right) => {
             has_param_bool(left) || has_param_bool(right)
@@ -616,6 +618,7 @@ fn has_param_bool(expr: &crate::ast::BoolExpr) -> bool {
 fn has_param_rel(expr: &RelExpr) -> bool {
     match expr {
         RelExpr::Var(_) | RelExpr::Dee | RelExpr::Dum | RelExpr::Current => false,
+        RelExpr::Apply { args, .. } => args.iter().any(has_param_scalar),
         RelExpr::Literal { tuples, .. } => tuples
             .iter()
             .any(|tuple| tuple.fields.iter().any(|(_, expr)| has_param_scalar(expr))),

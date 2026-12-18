@@ -129,6 +129,9 @@ impl<'a> Parser<'a> {
         if self.at_kw(Kw::View) {
             return self.parse_view();
         }
+        if self.at_kw(Kw::Operator) {
+            return self.parse_operator();
+        }
         if self.at_kw(Kw::Index) {
             return self.parse_index();
         }
@@ -309,6 +312,61 @@ impl<'a> Parser<'a> {
         Ok(Statement::ViewDef { name, query })
     }
 
+    fn parse_operator(&mut self) -> Result<Statement> {
+        self.expect_kw(Kw::Operator)?;
+        let name = self.parse_ident()?;
+        self.expect_punct(TokenKind::LParen)?;
+        let mut params = Vec::new();
+        if !self.at_punct(TokenKind::RParen) {
+            params.push(self.parse_param()?);
+            while self.eat_punct(TokenKind::Comma)? {
+                params.push(self.parse_param()?);
+            }
+        }
+        self.expect_punct(TokenKind::RParen)?;
+        let mut seen = std::collections::BTreeSet::new();
+        for (param, _) in &params {
+            if !seen.insert(param.clone()) {
+                return Err(Error::type_error(format!("duplicate parameter `{param}`")));
+            }
+        }
+        self.expect_kw(Kw::Returns)?;
+        let returns = self.parse_operator_return()?;
+        self.expect_punct(TokenKind::Semi)?;
+        let body = match &returns {
+            crate::ast::OperatorReturn::Relation(_) => {
+                crate::ast::OperatorBody::Rel(self.parse_rel()?.expr)
+            }
+            crate::ast::OperatorReturn::Scalar(ty) if is_bool_type(ty) => {
+                crate::ast::OperatorBody::Bool(self.parse_or()?)
+            }
+            crate::ast::OperatorReturn::Scalar(_) => {
+                crate::ast::OperatorBody::Scalar(self.parse_scalar()?)
+            }
+        };
+        Ok(Statement::OperatorDef {
+            name,
+            params,
+            returns,
+            body,
+        })
+    }
+
+    fn parse_param(&mut self) -> Result<(crate::value::Ident, crate::value::TypeRef)> {
+        let name = self.parse_ident()?;
+        let ty = self.parse_type_ref()?;
+        Ok((name, ty))
+    }
+
+    fn parse_operator_return(&mut self) -> Result<crate::ast::OperatorReturn> {
+        if self.eat_kw(Kw::Relation)? {
+            let attrs = self.parse_brace_fields()?;
+            let heading = crate::value::Heading::try_new(attrs).map_err(|err| self.located(err))?;
+            return Ok(crate::ast::OperatorReturn::Relation(heading));
+        }
+        Ok(crate::ast::OperatorReturn::Scalar(self.parse_type_ref()?))
+    }
+
     fn parse_index(&mut self) -> Result<Statement> {
         self.expect_kw(Kw::Index)?;
         let name = self.parse_ident()?;
@@ -371,8 +429,10 @@ impl<'a> Parser<'a> {
             DropKind::Constraint
         } else if self.eat_kw(Kw::Type)? {
             DropKind::Type
+        } else if self.eat_kw(Kw::Operator)? {
+            DropKind::Operator
         } else {
-            return Err(self.error("expected RELATION, VIEW, INDEX, CONSTRAINT, or TYPE"));
+            return Err(self.error("expected RELATION, VIEW, INDEX, CONSTRAINT, TYPE, or OPERATOR"));
         };
         let name = self.parse_name()?;
         Ok(Statement::Drop { kind, name })
@@ -800,8 +860,16 @@ impl<'a> Parser<'a> {
             return Ok(inner);
         }
         if self.at_name() {
+            let name = self.parse_name()?;
+            if self.eat_punct(TokenKind::LParen)? {
+                let args = self.parse_call_args()?;
+                return Ok(RelParsed {
+                    expr: RelExpr::Apply { name, args },
+                    relational: true,
+                });
+            }
             return Ok(RelParsed {
-                expr: RelExpr::Var(self.parse_name()?),
+                expr: RelExpr::Var(name),
                 relational: false,
             });
         }
@@ -861,6 +929,22 @@ impl<'a> Parser<'a> {
         }
         self.expect_punct(TokenKind::RBrace)?;
         Ok(TupleLit { fields })
+    }
+
+    fn parse_call_args(&mut self) -> Result<Vec<ScalarExpr>> {
+        let mut args = Vec::new();
+        if !self.at_punct(TokenKind::RParen) {
+            args.push(self.parse_scalar()?);
+            while self.eat_punct(TokenKind::Comma)? {
+                args.push(self.parse_scalar()?);
+            }
+        }
+        self.expect_punct(TokenKind::RParen)?;
+        Ok(args)
+    }
+
+    fn at_ident_call(&self) -> bool {
+        matches!(self.cur.kind, TokenKind::Ident(_)) && self.peek_punct(TokenKind::LParen)
     }
 
     fn parse_field_init(&mut self) -> Result<(Ident, ScalarExpr)> {
@@ -941,6 +1025,18 @@ impl<'a> Parser<'a> {
         if self.forced_rel() || self.at_current_tuple() || self.name_starts_relation()? {
             let rel = self.parse_rel()?;
             return self.finish_rel_predicate(rel);
+        }
+        if self.at_ident_call() {
+            let mark = self.mark();
+            if let Ok(rel) = self.parse_rel()
+                && rel.relational
+                && (self.cur.kind.is_rel_cmp_kw()
+                    || self.at_punct(TokenKind::Eq)
+                    || self.at_punct(TokenKind::Ne))
+            {
+                return self.finish_rel_predicate(rel);
+            }
+            self.restore(mark);
         }
         let scalar = self.parse_scalar()?;
         self.finish_scalar_predicate(scalar)
@@ -1033,6 +1129,13 @@ impl<'a> Parser<'a> {
     }
 
     fn finish_scalar_predicate(&mut self, left: ScalarExpr) -> Result<BoolExpr> {
+        if matches!(left, ScalarExpr::Selector { .. } | ScalarExpr::Apply { .. })
+            && !self.cur.kind.is_cmp()
+            && !self.at_kw(Kw::Is)
+            && !self.at_kw(Kw::StartsWith)
+        {
+            return Ok(BoolExpr::Value(left));
+        }
         if self.eat_kw(Kw::Is)? {
             let pred = self.parse_is_tail(left)?;
             if self.cur.kind.is_cmp() || self.at_kw(Kw::Is) || self.at_kw(Kw::StartsWith) {
@@ -1264,12 +1367,17 @@ impl<'a> Parser<'a> {
             return self.parse_construct_rest(name, Vec::new());
         }
         if self.eat_punct(TokenKind::LParen)? {
-            let arg = self.parse_scalar()?;
-            self.expect_punct(TokenKind::RParen)?;
-            return Ok(ScalarExpr::Selector {
-                ty: name,
-                arg: Box::new(arg),
-            });
+            let args = self.parse_call_args()?;
+            if args.len() == 1 {
+                let Some(arg) = args.into_iter().next() else {
+                    return Err(self.error("expected a scalar expression"));
+                };
+                return Ok(ScalarExpr::Selector {
+                    ty: name,
+                    arg: Box::new(arg),
+                });
+            }
+            return Ok(ScalarExpr::Apply { name, args });
         }
         if self.eat_punct(TokenKind::Dot)? {
             return self.finish_qualified(name);
@@ -1910,6 +2018,10 @@ enum JoinOp {
     NotMatching,
 }
 
+fn is_bool_type(ty: &crate::value::TypeRef) -> bool {
+    matches!(ty, crate::value::TypeRef::Named { name, args } if args.is_empty() && name.as_str() == "Bool")
+}
+
 fn kw_name(kw: Kw) -> &'static str {
     match kw {
         Kw::All => "ALL",
@@ -1952,10 +2064,12 @@ fn kw_name(kw: Kw) -> &'static str {
         Kw::Ne => "NE",
         Kw::Not => "NOT",
         Kw::On => "ON",
+        Kw::Operator => "OPERATOR",
         Kw::Or => "OR",
         Kw::Possrep => "POSSREP",
         Kw::Relation => "RELATION",
         Kw::Rename => "RENAME",
+        Kw::Returns => "RETURNS",
         Kw::Set => "SET",
         Kw::Sort => "SORT",
         Kw::StartsWith => "STARTS_WITH",

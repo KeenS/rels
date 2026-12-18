@@ -30,8 +30,9 @@ const VARIANTS: usize = 10;
 const VARIANT_FIELDS: usize = 11;
 const TYPE_PARAMS: usize = 12;
 const TYPE_ARGS: usize = 13;
+const OPERATORS: usize = 14;
 
-const SLOTS: [usize; 14] = [
+const SLOTS: [usize; 15] = [
     RELATIONS,
     ATTRIBUTES,
     SCALAR_TYPES,
@@ -46,9 +47,10 @@ const SLOTS: [usize; 14] = [
     VARIANT_FIELDS,
     TYPE_PARAMS,
     TYPE_ARGS,
+    OPERATORS,
 ];
 
-const SLOT_NAMES: [&str; 14] = [
+const SLOT_NAMES: [&str; 15] = [
     "sys.Relations",
     "sys.Attributes",
     "sys.ScalarTypes",
@@ -63,6 +65,7 @@ const SLOT_NAMES: [&str; 14] = [
     "sys.VariantFields",
     "sys.TypeParams",
     "sys.TypeArgs",
+    "sys.Operators",
 ];
 
 #[derive(Clone, Copy)]
@@ -74,7 +77,7 @@ struct RelSpec {
     key: &'static [&'static str],
 }
 
-const SPECS: [RelSpec; 14] = [
+const SPECS: [RelSpec; 15] = [
     RelSpec {
         name: "sys.Relations",
         attrs: &[
@@ -208,6 +211,11 @@ const SPECS: [RelSpec; 14] = [
             ("arg_type", "Text"),
         ],
         key: &["type_name", "position"],
+    },
+    RelSpec {
+        name: "sys.Operators",
+        attrs: &[("name", "Text"), ("bound", "Bytes"), ("src", "Text")],
+        key: &["name"],
     },
 ];
 
@@ -525,6 +533,7 @@ fn roots_of(trees: &[Tree]) -> Result<CatalogRoots> {
         variant_fields: root_named(trees, "sys.VariantFields")?,
         type_params: root_named(trees, "sys.TypeParams")?,
         type_args: root_named(trees, "sys.TypeArgs")?,
+        operators: root_named(trees, "sys.Operators")?,
     })
 }
 
@@ -568,6 +577,9 @@ pub(crate) fn catalog_rows<S: Storage>(pager: &mut Pager<S>, name: &str) -> Resu
     let index = slot_named(name)?;
     let columns = layouts_of(&SPECS[index])?;
     let root = load_trees(pager)?[index].root;
+    if root == 0 {
+        return Ok(Vec::new());
+    }
     let mut rows = Vec::new();
     for (_key, payload) in btree::scan(pager, root)? {
         rows.push(decode_tuple(&payload, &columns)?);
@@ -624,7 +636,7 @@ fn load_trees<S: Storage>(pager: &mut Pager<S>) -> Result<Vec<Tree>> {
     let mut trees = Vec::with_capacity(SPECS.len());
     for (index, spec) in SPECS.iter().enumerate() {
         let root = roots[index];
-        if root == 0 {
+        if root == 0 && index != OPERATORS {
             return Err(Error::new(
                 ErrorKind::Corruption { page_id: Some(0) },
                 "system root is zero",
@@ -640,7 +652,46 @@ fn load_trees<S: Storage>(pager: &mut Pager<S>) -> Result<Vec<Tree>> {
             recorded_root: root,
         });
     }
+    if trees[OPERATORS].root != 0 {
+        adopt_operator_ids(pager, &mut trees)?;
+    }
     Ok(trees)
+}
+
+/// `sys.Operators` is appended, so an old file allocates its ids from the counters.
+/// A zero root means the catalog is absent and keeps the placeholder ids.
+fn adopt_operator_ids<S: Storage>(pager: &mut Pager<S>, trees: &mut [Tree]) -> Result<()> {
+    trees[OPERATORS].rel_id = scanned_int(pager, &trees[RELATIONS], 0, "sys.Operators", 1)?;
+    trees[OPERATORS].index_id = scanned_int(pager, &trees[INDEXES], 2, "sys.Operators", 1)?;
+    Ok(())
+}
+
+fn scanned_int<S: Storage>(
+    pager: &mut Pager<S>,
+    tree: &Tree,
+    match_at: usize,
+    want: &str,
+    take: usize,
+) -> Result<i64> {
+    let columns = layouts_of(&tree.spec)?;
+    for (_key, payload) in btree::scan(pager, tree.root)? {
+        let tuple = decode_tuple(&payload, &columns)?;
+        let values = tuple.values();
+        let Some(Value::Text(text)) = values.get(match_at) else {
+            return Err(internal("catalog tuple"));
+        };
+        if text != want {
+            continue;
+        }
+        let Some(Value::Int(id)) = values.get(take) else {
+            return Err(internal("catalog tuple"));
+        };
+        return Ok(*id);
+    }
+    Err(Error::new(
+        ErrorKind::Corruption { page_id: Some(0) },
+        "catalog operator",
+    ))
 }
 
 fn store_roots<S: Storage>(pager: &mut Pager<S>, trees: &[Tree]) -> Result<()> {
@@ -660,7 +711,7 @@ fn layouts_of(spec: &RelSpec) -> Result<Vec<Layout>> {
     spec.attrs.iter().map(|(_, ty)| value_layout(ty)).collect()
 }
 
-fn root_list(roots: &CatalogRoots) -> [u32; 14] {
+fn root_list(roots: &CatalogRoots) -> [u32; 15] {
     [
         roots.relations,
         roots.attributes,
@@ -676,6 +727,7 @@ fn root_list(roots: &CatalogRoots) -> [u32; 14] {
         roots.variant_fields,
         roots.type_params,
         roots.type_args,
+        roots.operators,
     ]
 }
 
@@ -754,8 +806,8 @@ mod tests {
         let header = pager.header().expect("header");
         assert_eq!(header.roots, roots);
         assert_eq!(header.next_type_id, 100);
-        assert_eq!(header.next_rel_id, 15);
-        assert_eq!(header.next_index_id, 15);
+        assert_eq!(header.next_rel_id, 16);
+        assert_eq!(header.next_index_id, 16);
         assert_eq!(header.next_constraint_id, 1);
 
         let slots = [
@@ -773,6 +825,7 @@ mod tests {
             header.roots.variant_fields,
             header.roots.type_params,
             header.roots.type_args,
+            header.roots.operators,
         ];
         let mut unique = slots.to_vec();
         unique.sort_unstable();
@@ -804,11 +857,12 @@ mod tests {
                 "sys.VariantFields" => header.roots.variant_fields,
                 "sys.TypeParams" => header.roots.type_params,
                 "sys.TypeArgs" => header.roots.type_args,
+                "sys.Operators" => header.roots.operators,
                 other => panic!("unexpected relation {other}"),
             };
             assert_eq!(root, i64::from(slot));
         }
-        assert_eq!(by_name.len(), 14);
+        assert_eq!(by_name.len(), 15);
 
         let heading = system_heading("sys.Relations").expect("heading");
         let heading_names: Vec<_> = heading
@@ -875,7 +929,7 @@ mod tests {
         );
 
         let indexes = load(&mut pager, header.roots.indexes, "sys.Indexes");
-        assert_eq!(indexes.len(), 14);
+        assert_eq!(indexes.len(), 15);
         for tuple in &indexes {
             assert!(bool_at(tuple, 4));
             assert!(bool_at(tuple, 5));

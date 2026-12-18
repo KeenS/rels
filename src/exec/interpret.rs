@@ -141,6 +141,7 @@ pub fn interpret(env: &mut Env, expr: &RelExpr) -> Result<RelationValue> {
         rels,
         types: env.types.clone(),
         params,
+        operators: std::collections::BTreeMap::new(),
     };
     let bound = bind_query(&mut snap, expr);
     env.types = snap.types;
@@ -165,6 +166,7 @@ pub fn interpret_writes(env: &mut Env, writes: &[Write]) -> Result<RelationValue
         rels,
         types: env.types.clone(),
         params,
+        operators: std::collections::BTreeMap::new(),
     };
     let bound = bind_writes(&mut snap, writes);
     env.types = snap.types;
@@ -597,10 +599,10 @@ impl Eval<'_> {
             BoundKind::Summarize { input, group, aggs } => {
                 self.eval_summarize(input, group, aggs, heading, depth)
             }
+            BoundKind::Group { input, cols } => self.eval_group(input, cols, heading, depth),
             BoundKind::TClose { input, from, to } => {
                 self.eval_tclose(input, *from, *to, heading, depth)
             }
-            BoundKind::Group { input, cols } => self.eval_group(input, cols, heading, depth),
             BoundKind::Top { .. } => self.eval_top(bound, depth),
             BoundKind::Ungroup { input, attr } => self.eval_ungroup(input, *attr, heading, depth),
             BoundKind::Wrap { input, cols } => self.eval_wrap(input, cols, heading, depth),
@@ -2478,14 +2480,14 @@ fn as_bound_kind(kind: &OpKind) -> Result<BoundKind> {
             group: group.clone(),
             aggs: aggs.clone(),
         },
+        OpKind::Group { input, cols } => BoundKind::Group {
+            input: Box::new(as_bound(input)?),
+            cols: cols.clone(),
+        },
         OpKind::TClose { input, from, to } => BoundKind::TClose {
             input: Box::new(as_bound(input)?),
             from: *from,
             to: *to,
-        },
-        OpKind::Group { input, cols } => BoundKind::Group {
-            input: Box::new(as_bound(input)?),
-            cols: cols.clone(),
         },
         OpKind::Ungroup { input, attr } => BoundKind::Ungroup {
             input: Box::new(as_bound(input)?),
@@ -4151,6 +4153,7 @@ mod tests {
             rels,
             types: env.types.clone(),
             params,
+            operators: std::collections::BTreeMap::new(),
         };
         let bound = bind_query(&mut snap, expr)?;
         env.types = snap.types;
@@ -4211,8 +4214,8 @@ mod tests {
             | OpKind::Restrict { input, .. }
             | OpKind::Rename { input }
             | OpKind::Summarize { input, .. }
-            | OpKind::TClose { input, .. }
             | OpKind::Group { input, .. }
+            | OpKind::TClose { input, .. }
             | OpKind::Ungroup { input, .. }
             | OpKind::Wrap { input, .. }
             | OpKind::Unwrap { input, .. } => plan_has_div(input),

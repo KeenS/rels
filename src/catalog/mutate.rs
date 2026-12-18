@@ -1251,8 +1251,8 @@ mod tests {
         pager.commit_frames().expect("commit relation");
         let header = pager.header().expect("header");
         assert_eq!(header.schema_version, 1);
-        assert_eq!(header.next_rel_id, 16);
-        assert_eq!(header.next_index_id, 18);
+        assert_eq!(header.next_rel_id, 17);
+        assert_eq!(header.next_index_id, 19);
         let relations = catalog_rows(&mut pager, "sys.Relations").expect("relations");
         let stored = relations
             .iter()

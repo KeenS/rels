@@ -1605,6 +1605,7 @@ fn infer_scalar(heading: &Heading, expr: &ScalarExpr) -> Result<TypeRef> {
         ScalarExpr::Rel(_) => Err(Error::type_error(
             "the builder does not check a relation inside a scalar; prepare does",
         )),
+        ScalarExpr::Apply { .. } => Err(Error::type_error("operator calls are checked at prepare")),
     }
 }
 
@@ -1686,6 +1687,10 @@ fn check_bool_closed(heading: &Heading, expr: &BoolExpr) -> Result<()> {
             }
             Ok(())
         }
+        BoolExpr::Value(scalar) => {
+            let _ = infer_scalar(heading, scalar)?;
+            Ok(())
+        }
     }
 }
 
@@ -1720,12 +1725,14 @@ fn scalar_refs(expr: &ScalarExpr, names: &BTreeSet<Ident>) -> bool {
         }
         ScalarExpr::Tuple(fields) => fields.iter().any(|(_, expr)| scalar_refs(expr, names)),
         ScalarExpr::Rel(expr) => rel_refs(expr, names),
+        ScalarExpr::Apply { args, .. } => args.iter().any(|arg| scalar_refs(arg, names)),
     }
 }
 
 fn rel_refs(expr: &RelExpr, names: &BTreeSet<Ident>) -> bool {
     match expr {
         RelExpr::Var(_) | RelExpr::Dee | RelExpr::Dum | RelExpr::Current => false,
+        RelExpr::Apply { args, .. } => args.iter().any(|arg| scalar_refs(arg, names)),
         RelExpr::Literal { tuples, .. } => tuples.iter().any(|tuple| {
             tuple
                 .fields
@@ -1766,6 +1773,7 @@ fn rel_refs(expr: &RelExpr, names: &BTreeSet<Ident>) -> bool {
 fn bool_refs(expr: &BoolExpr, names: &BTreeSet<Ident>) -> bool {
     match expr {
         BoolExpr::Lit(_) => false,
+        BoolExpr::Value(scalar) => scalar_refs(scalar, names),
         BoolExpr::Not(inner) => bool_refs(inner, names),
         BoolExpr::And(left, right) | BoolExpr::Or(left, right) => {
             bool_refs(left, names) || bool_refs(right, names)

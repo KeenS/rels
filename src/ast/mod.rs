@@ -27,6 +27,21 @@ pub enum Statement {
         /// Defining expression.
         query: RelExpr,
     },
+    /// `OPERATOR name(params) RETURNS type; body`.
+    ///
+    /// The semicolon after the return type is part of this statement. The
+    /// body's own semicolon is the statement terminator.
+    OperatorDef {
+        /// Operator name.
+        name: Ident,
+        /// Parameter names and types, in source order.
+        params: Vec<(Ident, TypeRef)>,
+        /// Declared result.
+        returns: OperatorReturn,
+        /// Body. A `BOOL` return is a predicate. `RELATION` is a relation
+        /// expression. Any other return is a scalar.
+        body: OperatorBody,
+    },
     /// `INDEX name ON rel { attrs }` with an optional property and representation.
     IndexDef {
         /// Index name.
@@ -42,7 +57,7 @@ pub enum Statement {
     ConstraintDef {
         /// Constraint name.
         name: Ident,
-        /// The predicate as written. v1 stores it and evaluates inclusion shapes only.
+        /// The predicate as written. It is stored and checked after the statement.
         pred: BoolExpr,
     },
     /// `DROP`.
@@ -107,6 +122,28 @@ pub enum DropKind {
     Constraint,
     /// A possrep or a sum template.
     Type,
+    /// A read-only operator.
+    Operator,
+}
+
+/// Declared result of [`Statement::OperatorDef`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum OperatorReturn {
+    /// A scalar type, including `BOOL`.
+    Scalar(TypeRef),
+    /// `RELATION { ... }`.
+    Relation(Heading),
+}
+
+/// Body of [`Statement::OperatorDef`]. The return clause chooses the variant.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum OperatorBody {
+    /// Scalar expression. The return type is not `BOOL` and not a relation.
+    Scalar(ScalarExpr),
+    /// Predicate. The return type is `BOOL`.
+    Bool(BoolExpr),
+    /// Relation expression.
+    Rel(RelExpr),
 }
 
 /// A base relation. Key names are not in the grammar; the catalog synthesizes `key_0`, `key_1`, ….
@@ -160,6 +197,13 @@ pub enum Write {
 pub enum RelExpr {
     /// A stored name or a `WITH` binding.
     Var(Ident),
+    /// `name(args)` in relation position.
+    Apply {
+        /// Operator name.
+        name: Ident,
+        /// Arguments in source order.
+        args: Vec<ScalarExpr>,
+    },
     /// The relation with one empty tuple.
     Dee,
     /// The empty relation of the empty heading.
@@ -345,6 +389,8 @@ pub enum AggFunc {
 pub enum BoolExpr {
     /// `TRUE` or `FALSE` in boolean position. The same words are also [`Literal`]s.
     Lit(bool),
+    /// A scalar call used as a predicate, with no comparison after it.
+    Value(ScalarExpr),
     /// `NOT`.
     Not(Box<BoolExpr>),
     /// `AND`.
@@ -435,12 +481,21 @@ pub enum ScalarExpr {
     ParamPos(u32),
     /// `:name`, lowered to [`ScalarExpr::ParamPos`] at bind.
     ParamNamed(Ident),
-    /// Possrep selector `Sno(expr)`.
+    /// Possrep selector `Sno(expr)`, or a one-argument operator call.
+    ///
+    /// Bind reports a type error when the name is both a selector and an operator.
     Selector {
-        /// Possrep name.
+        /// Possrep or operator name.
         ty: Ident,
         /// The single representation argument.
         arg: Box<ScalarExpr>,
+    },
+    /// `name()` or `name(a, b, ...)`. One argument stays a [`ScalarExpr::Selector`].
+    Apply {
+        /// Operator name.
+        name: Ident,
+        /// Arguments in source order. Empty is a call with no parameters.
+        args: Vec<ScalarExpr>,
     },
     /// `THE(expr)`.
     The(Box<ScalarExpr>),

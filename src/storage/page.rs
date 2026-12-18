@@ -16,7 +16,8 @@ const CRC_LEN: usize = 4;
 const TRAILER_LEN: usize = 8;
 const FLAG_CLEANLY_CLOSED: u32 = 1;
 const FLAG_CHECKPOINT_COVERS_WAL: u32 = 2;
-const RESERVED_ROOTS: usize = 12;
+/// Words after the operator root that stay zero. Offset 124 through 164.
+const RESERVED_ROOTS: usize = 11;
 
 /// Catalog root page ids stored in page 0. Zero means the tree does not exist yet.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -49,6 +50,11 @@ pub struct CatalogRoots {
     pub type_params: u32,
     /// `sys.TypeArgs`.
     pub type_args: u32,
+    /// `sys.Operators`. Zero means the file has no operator catalog.
+    ///
+    /// This word lives at offset 120, the first formerly reserved slot.
+    /// A zero word still opens. The following eleven words stay zero.
+    pub operators: u32,
 }
 
 /// Page 0. The bytes after `next_txn_id` are zero until the trailer.
@@ -139,6 +145,7 @@ impl Page0 {
         for (index, root) in root_words(&self.roots).into_iter().enumerate() {
             write_u32(&mut page, 64 + index * 4, root)?;
         }
+        write_u32(&mut page, 120, self.roots.operators)?;
         write_u64(&mut page, 168, self.wal_salt)?;
         write_u64(&mut page, 176, self.next_txn_id)?;
         seal(0, &mut page)?;
@@ -216,8 +223,9 @@ fn decode_checked(page: &[u8]) -> Result<Page0> {
     for (index, root) in roots.iter_mut().enumerate() {
         *root = read_u32(page, 64 + index * 4)?;
     }
+    let operators = read_u32(page, 120)?;
     for index in 0..RESERVED_ROOTS {
-        if read_u32(page, 120 + index * 4)? != 0 {
+        if read_u32(page, 124 + index * 4)? != 0 {
             return Err(corrupt(0, "reserved header field is not zero"));
         }
     }
@@ -248,6 +256,7 @@ fn decode_checked(page: &[u8]) -> Result<Page0> {
             variant_fields: roots[11],
             type_params: roots[12],
             type_args: roots[13],
+            operators,
         },
         wal_salt: read_u64(page, 168)?,
         next_txn_id: read_u64(page, 176)?,
@@ -371,6 +380,18 @@ mod tests {
         let header = sample();
         let page = header.encode().expect("encode");
         assert_eq!(Page0::decode(&page).expect("decode"), header);
+    }
+
+    #[test]
+    fn an_operator_root_roundtrips_and_the_next_word_stays_reserved() {
+        let mut header = sample();
+        header.roots.operators = 9;
+        let page = header.encode().expect("encode");
+        assert_eq!(Page0::decode(&page).expect("decode").roots.operators, 9);
+        let mut bad = page.clone();
+        bad[124..128].copy_from_slice(&1u32.to_le_bytes());
+        seal(0, &mut bad).expect("seal");
+        assert!(Page0::decode(&bad).is_err());
     }
 
     #[test]
