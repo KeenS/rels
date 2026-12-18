@@ -16,10 +16,6 @@ Inline a scalar or relation operator at bind, the way a view is inlined, so a co
 
 Hash tables error at the memory cap. Spill is the later physical step named in DESIGN.md.
 
-### Join key inference
-
-Key inference does not yet keep a key that survives a join as `(KL ∪ KR) − J`. A projection after that join pays for a distinct.
-
 ### `rel!` macro
 
 A separate crate can wrap `Program::parse`. It lowers to the same AST.

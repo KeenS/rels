@@ -2,7 +2,8 @@
 //!
 //! `None` is unknown. `Some` is the candidate keys that the rule produces, in
 //! result ordinals. The empty key (`[[]]`) is the key of a one-tuple result.
-//! Join never builds `(KL ∪ KR) − J`.
+//! A join also keeps `(KL ∪ KR) − J` when that set's closure under the two
+//! key dependencies is the whole heading. A smaller set is not a key.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -18,7 +19,6 @@ pub(crate) fn infer_keys(kind: &BoundKind) -> Option<Vec<Vec<u16>>> {
         | BoundKind::Dum
         | BoundKind::Let { .. }
         | BoundKind::WithRef { .. }
-        | BoundKind::Times { .. }
         | BoundKind::Union(_, _)
         | BoundKind::Ungroup { .. }
         | BoundKind::Unwrap { .. }
@@ -27,6 +27,9 @@ pub(crate) fn infer_keys(kind: &BoundKind) -> Option<Vec<Vec<u16>>> {
         | BoundKind::Update { .. }
         | BoundKind::Assign { .. }
         | BoundKind::Writes { .. } => None,
+        BoundKind::Times { left, right } => {
+            join_keys(&left.keys, &left.heading, &right.keys, &right.heading, &[])
+        }
         BoundKind::Dee | BoundKind::Image => Some(vec![vec![]]),
         BoundKind::Project { input, keep } => project_keys(&input.keys, keep),
         BoundKind::Restrict { input, .. }
@@ -59,7 +62,6 @@ pub(crate) fn infer_op(op: &Op) -> Option<Vec<Vec<u16>>> {
         | OpKind::Dum
         | OpKind::Let { .. }
         | OpKind::WithRef { .. }
-        | OpKind::Times { .. }
         | OpKind::Union(_, _)
         | OpKind::Ungroup { .. }
         | OpKind::Unwrap { .. }
@@ -70,6 +72,9 @@ pub(crate) fn infer_op(op: &Op) -> Option<Vec<Vec<u16>>> {
         | OpKind::DeltaUpdate { .. }
         | OpKind::Replace { .. }
         | OpKind::MultiWrite { .. } => None,
+        OpKind::Times { left, right } => {
+            join_keys(&left.keys, &left.heading, &right.keys, &right.heading, &[])
+        }
         OpKind::Dee => Some(vec![vec![]]),
         OpKind::Project { input, keep } => project_keys(&input.keys, keep),
         OpKind::Restrict { input, .. }
@@ -176,24 +181,133 @@ fn join_keys(
 ) -> Option<Vec<Vec<u16>>> {
     let left_shared: BTreeSet<u16> = on.iter().map(|(ord, _)| *ord).collect();
     let right_shared: BTreeSet<u16> = on.iter().map(|(_, ord)| *ord).collect();
-    let take_left = right_keys
-        .as_ref()
-        .is_some_and(|keys| contains_key(&right_shared, keys));
-    let take_right = left_keys
-        .as_ref()
-        .is_some_and(|keys| contains_key(&left_shared, keys));
-    if !take_left && !take_right {
-        return None;
-    }
     let mut out = Vec::new();
-    if take_left {
+    if right_keys
+        .as_ref()
+        .is_some_and(|keys| contains_key(&right_shared, keys))
+    {
         out.extend(left_keys.clone()?);
     }
-    if take_right {
-        let mapped = map_right_keys(right_keys.as_ref()?, right_heading, on, left_heading.len())?;
-        out.extend(mapped);
+    if left_keys
+        .as_ref()
+        .is_some_and(|keys| contains_key(&left_shared, keys))
+    {
+        out.extend(map_right_keys(
+            right_keys.as_ref()?,
+            right_heading,
+            on,
+            left_heading.len(),
+        )?);
     }
-    Some(canon(out))
+    if let (Some(left_list), Some(right_list)) = (left_keys, right_keys) {
+        for left_key in left_list {
+            for right_key in right_list {
+                let mapped = map_right_keys(
+                    std::slice::from_ref(right_key),
+                    right_heading,
+                    on,
+                    left_heading.len(),
+                )?;
+                let mut reduced: BTreeSet<u16> = left_key
+                    .iter()
+                    .copied()
+                    .chain(mapped[0].iter().copied())
+                    .collect();
+                for ord in &left_shared {
+                    reduced.remove(ord);
+                }
+                if reduced_key_holds(
+                    &reduced,
+                    left_list,
+                    right_list,
+                    left_heading,
+                    right_heading,
+                    on,
+                )? {
+                    out.push(reduced.into_iter().collect());
+                }
+            }
+        }
+    }
+    if out.is_empty() {
+        None
+    } else {
+        Some(canon(out))
+    }
+}
+
+/// `X` is a superkey when the key dependencies and the join equalities close it
+/// over both headings. `{pno}` fails that test; `{city, pno}` passes it.
+fn reduced_key_holds(
+    seed: &BTreeSet<u16>,
+    left_keys: &[Vec<u16>],
+    right_keys: &[Vec<u16>],
+    left: &Heading,
+    right: &Heading,
+    on: &[(u16, u16)],
+) -> Option<bool> {
+    let shared: BTreeMap<u16, u16> = on
+        .iter()
+        .copied()
+        .map(|(left_ord, right_ord)| (right_ord, left_ord))
+        .collect();
+    let mut right_at = BTreeMap::new();
+    let mut next = left.len();
+    for attr in right.attrs() {
+        if shared.contains_key(&attr.ordinal) {
+            continue;
+        }
+        right_at.insert(u16::try_from(next).ok()?, attr.ordinal);
+        next += 1;
+    }
+    let mut left_have = BTreeSet::new();
+    let mut right_have = BTreeSet::new();
+    for ord in seed {
+        if usize::from(*ord) < left.len() {
+            left_have.insert(*ord);
+        } else {
+            right_have.insert(*right_at.get(ord)?);
+        }
+    }
+    loop {
+        let before = left_have.len() + right_have.len();
+        for &(left_ord, right_ord) in on {
+            if left_have.contains(&left_ord) {
+                right_have.insert(right_ord);
+            }
+            if right_have.contains(&right_ord) {
+                left_have.insert(left_ord);
+            }
+        }
+        if left_keys
+            .iter()
+            .any(|key| key.iter().all(|ord| left_have.contains(ord)))
+        {
+            for attr in left.attrs() {
+                left_have.insert(attr.ordinal);
+            }
+        }
+        if right_keys
+            .iter()
+            .any(|key| key.iter().all(|ord| right_have.contains(ord)))
+        {
+            for attr in right.attrs() {
+                right_have.insert(attr.ordinal);
+            }
+        }
+        if left_have.len() + right_have.len() == before {
+            break;
+        }
+    }
+    Some(
+        left.attrs()
+            .iter()
+            .all(|attr| left_have.contains(&attr.ordinal))
+            && right
+                .attrs()
+                .iter()
+                .all(|attr| right_have.contains(&attr.ordinal)),
+    )
 }
 
 fn intersect_keys(
@@ -403,14 +517,21 @@ mod tests {
         let joined = bound(&mut snap, rel("S").join(rel("SP")));
         assert_eq!(names(&joined), ["sno", "city", "pno", "qty"]);
         // Shared `sno` contains S's key, so SP's key survives as {sno, pno}.
-        // `{pno}` is `(KL ∪ KR) − J` and is not a key.
+        // `{pno}` is `(KL ∪ KR) − J` and its closure is not the heading.
         assert_eq!(joined.keys, Some(vec![vec![0, 2]]));
+        let only_pno = bound(&mut snap, rel("S").join(rel("SP")).project(["pno"]));
+        assert!(only_pno.keys.is_none());
+        assert!(needs_distinct(&only_pno.keys));
 
         let mut snap = CatalogSnapshot::new();
         base(&mut snap, "S", ints(&["sno", "city"]), &[&[1]]);
         base(&mut snap, "SP", ints(&["sno", "pno", "qty"]), &[&[1]]);
-        let missed = bound(&mut snap, rel("S").join(rel("SP")));
-        assert!(missed.keys.is_none());
+        let kept = bound(&mut snap, rel("S").join(rel("SP")));
+        assert_eq!(names(&kept), ["sno", "city", "pno", "qty"]);
+        assert_eq!(kept.keys, Some(vec![vec![1, 2]]));
+        let projected = bound(&mut snap, rel("S").join(rel("SP")).project(["city", "pno"]));
+        assert_eq!(projected.keys, Some(vec![vec![0, 1]]));
+        assert!(!needs_distinct(&projected.keys));
     }
 
     #[test]
@@ -482,7 +603,7 @@ mod tests {
 
         let product = bound(&mut snap, rel("S").times(rel("P")));
         assert_eq!(names(&product), ["sno", "city", "pno"]);
-        assert!(product.keys.is_none());
+        assert_eq!(product.keys, Some(vec![vec![0, 2]]));
         let with_dee = bound(&mut snap, rel("S").join(dee()));
         assert_eq!(names(&with_dee), ["sno", "city"]);
         assert_eq!(with_dee.keys, Some(vec![vec![0]]));
