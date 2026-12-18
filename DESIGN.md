@@ -4,14 +4,27 @@
 | --- | --- |
 | Author | [placeholder] |
 | Date | 2026-10-25 |
-| Status | Draft |
+| Status | Implemented in 0.2.0 |
 | Product | rels |
 | Language | Rel (rels query language) |
 | Implementation | Rust, edition 2024, library-first |
-| Crate today | `/home/shun/Rust/rels`, package `rels` 0.1.0, edition 2024, no dependencies |
-| Verified tree | `Cargo.toml`, `.gitignore` (`/target` only), `src/main.rs` (hello world). No `src/lib.rs`, no modules, no tests. Initial commit `b99fd74` (2026-10-25). Toolchain observed: rustc 1.98.1, cargo 1.98.1. |
+| Crate | package `rels` 0.2.0, edition 2024, no dependencies. Format version 1 is stable. |
+| Workspace | `rels-macros` checks a script literal with `rel!`. It does not change the file format. |
 
-This document is a design for a system that does not exist yet. Every module path below is **proposed**. Nothing in `src/` besides `main.rs` is implemented.
+0.2.0 freezes format version 1. A later on-disk change bumps that version and migrates through a logical dump. The sections below this note, including the PR plan, are the original design and stay as history. Where they disagree with this note, this note is the product.
+
+Shipped beyond the original v1 cut:
+
+- A general boolean `CONSTRAINT` is evaluated. A false predicate restores the statement.
+- `TOP`, tuple images, `DISTINCT BY "HASH"`, and `SORT BY "BTREE"`.
+- CSV import and export, and the interactive shell.
+- Join keys keep `(KL ∪ KR) − J` when the functional-dependency closure of that set is the whole heading.
+- Hash tables spill to disk at `hash_memory`. Sort already spilled.
+- `TCLOSE` is a prefix operator. Fuel caps it. Recursive views and `WHILE` stay out.
+- `OPERATOR` is read-only and inlined at bind, the way a view is. `CALL`, `EXECUTE`, and control flow stay out.
+- `rels-macros::rel!` takes one string literal, checks it with `Program::parse`, and emits that same call.
+
+The tree on 2026-10-25 was `Cargo.toml`, `.gitignore`, and a hello-world `src/main.rs` (commit `b99fd74`, rustc 1.98.1). That is not the tree this release builds.
 
 ---
 
@@ -144,7 +157,7 @@ CRC32C is an accident detector, not a MAC. A hostile file that recomputes checks
 
 25. **Errors are not values, and folds must not swallow them.** `AND` / `OR` short-circuit left to right, and the optimizer must not reorder conjuncts. Dee/Dum folding and `x MINUS x` folding are allowed only when the discarded input is a literal or has been proved error-free. Hash-join build/probe swap does **not** promise left-to-right error order across the two inputs; it must still execute an input that can fail, not delete it. A `CASE` evaluates only the selected arm and its guard. The rewriter must not drop an arm that can still be selected and must not reorder arms. Scalar overflow, inexact `Dec` division, division by zero, selector failure, and a constructor's type-constraint failure are `Error::Arithmetic` for the arithmetic cases and `Error::Constraint` of kind `Type` for the constructor. A non-exhaustive `CASE` is `Error::Type` at bind.
 
-26. **Format version is 1 and unstable through 0.1.x.** Logical `dump` / `load` is the migration path. Physical `backup` is a page copy after checkpoint, valid only for the same format version.
+26. **Format version is 1.** It was unstable through 0.1.x. Release 0.2.0 freezes it. A later layout change bumps `format_version` and migrates through a logical dump. Physical `backup` is a page copy after checkpoint, valid only for the same format version.
 
 27. **Clean close leaves one file.** Commit appends to `foo.rels-wal`. Checkpoint copies committed images into `foo.rels`, sets `checkpoint_covers_wal` on that page 0, and truncates the WAL. Close checkpoints, unlinks the zero-length WAL, and does not write page 0. `cleanly_closed` is not a recovery input. Copying the database file while a process has it open is not a supported backup; call `backup`. This question is closed: `backup` on the live `Database`, plus logical dump and load, is enough for v1. There is no second-process hot backup. Copying the file while another rels process holds the lock stays unsupported.
 

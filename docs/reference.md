@@ -1,6 +1,6 @@
 # Rel reference
 
-This is the query language rels 0.1 executes. The tutorial is [tutorial.md](tutorial.md). The file format is unstable before 0.2.0. A logical dump is the migration path.
+This is the query language rels 0.2.0 executes. The tutorial is [tutorial.md](tutorial.md). Format version 1 is stable. A change to the file format bumps that version, and a logical dump is the migration path.
 
 A relation is a set of tuples. A tuple is a set of named, typed attributes. Duplicate tuples are one tuple. Attribute order is not part of heading equality. Result order is not part of the language. There is no null.
 

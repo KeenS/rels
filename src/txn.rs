@@ -129,7 +129,7 @@ impl Default for OpenOptions {
 /// recovers that file. [`Database::close`] checkpoints, unlinks a zero-length
 /// WAL, and does not write page 0.
 ///
-/// The file format is unstable before 0.2.0. A logical dump is the migration path.
+/// Format version 1 is stable as of 0.2.0. A later change bumps that version, and a logical dump is the migration path.
 ///
 /// Keys, inclusion dependencies, and every other stored `CONSTRAINT` hold after
 /// each successful statement. A false predicate restores that statement.
