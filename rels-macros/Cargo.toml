@@ -1,0 +1,11 @@
+[package]
+name = "rels-macros"
+version = "0.1.0"
+edition = "2024"
+description = "Compile-time check for Rel scripts"
+
+[lib]
+proc-macro = true
+
+[dependencies]
+rels = { path = ".." }
